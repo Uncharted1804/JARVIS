@@ -1,0 +1,25 @@
+# JARVIS Roadmap
+
+One verified milestone at a time. A phase is done only when its acceptance
+test has been run and the evidence reviewed.
+
+| Phase | Goal | Acceptance | Status |
+|---|---|---|---|
+| 0 | Environment audit, architecture, docs | Audit report reviewed; stack confirmed; repo bootstrapped | **In progress** (docs drafted; laptop audit pending) |
+| 1 | Working foundation: Python Bridge, React shell, Claude streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed Claude reply; cancel works; tests pass | Not started |
+| 2 | Voice: push-to-talk + hotkey, STT, TTS, "Hey JARVIS", barge-in, reactor states | Speak, hear reply, interrupt it | Not started |
+| 3 | Controlled computer operation + permission engine + approval UI + audit log | A safe multi-step task completes and is verified; an L2 action blocks until approved | Not started |
+| 4 | Memory (SQLite, FTS5; vectors only if justified), inspect/edit/delete | Retrieve a saved preference across sessions | Not started |
+| 5 | MCP framework, capability registry, GitHub, research, Google Workspace | Detect a missing integration, guide setup, verify it | Not started |
+| 6 | Task engine + orchestrator (specialist agents only where justified) | Multi-step task across several tools with persistence and recovery | Not started |
+| 7 | Scheduler, notifications, briefings | A recurring task runs, records, notifies | Not started |
+| 8 | Polish, reliability, backups, remote access (after security review) | Reliable daily use | Not started |
+
+## Changes from the master prompt
+- **Permission engine moved earlier, into Phase 3 as a prerequisite**, not a
+  later add-on: no tool that writes or executes ships without it.
+- **Audit log starts in Phase 1** (chat events only), so the format is stable
+  before tools exist.
+- **Cost tracking in Phase 1**: every response's token usage and estimated $
+  are shown in the UI and logged.
+- Directory structure is created per phase as subpackages of `backend/jarvis/`.

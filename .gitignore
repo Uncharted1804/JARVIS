@@ -1,0 +1,37 @@
+# secrets and local config
+.env
+.env.*
+!.env.example
+config/*.local.toml
+*.pem
+*.key
+*.pfx
+
+# runtime data (may contain personal info)
+data/
+logs/
+*.db
+*.sqlite*
+screenshots/
+recordings/
+models/
+
+# python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+
+# node
+node_modules/
+frontend/dist/
+
+# os / editors
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
