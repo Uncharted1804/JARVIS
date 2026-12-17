@@ -1,8 +1,15 @@
 # Phase 0 — Environment audit + repo bootstrap (paste into Claude Code)
 
-**Where to run:** On your Windows laptop, open PowerShell, `cd` into the JARVIS
-folder that contains these docs (README.md, ROADMAP.md, docs/…), run `claude`,
-and paste everything below the line.
+**Where to run:** On your Windows laptop, in PowerShell:
+
+```powershell
+cd C:\dev            # or wherever you keep projects
+git clone https://github.com/Uncharted1804/JARVIS.git
+cd JARVIS
+claude
+```
+
+Then paste everything below the line.
 
 ---
 
@@ -33,7 +40,8 @@ git bootstrap**. Do not build any application code in this session.
    reading `~/.claude.json` or settings files, report server names, commands,
    and transport only; redact `env` values and headers.
 3. Do not overwrite existing docs except where this prompt says to update them.
-4. Git: initialise locally and commit. **Do not add a remote and do not push.**
+4. Git: this folder is a clone of my private repo `Uncharted1804/JARVIS`.
+   Commit locally. **Do not push** until I explicitly approve in this session.
 5. **No Claude attribution in git.** Commit messages must not contain
    `Co-Authored-By: Claude`, "Generated with Claude Code", or any other
    AI/Claude trailer or footer. Commits are authored by me only.
@@ -108,22 +116,23 @@ Structure:
   Blockers.
 - `CHANGELOG.md`: add "Environment audit report" under Unreleased/Added.
 
-## Part D — Git bootstrap
-1. `git init -b main` (only if not already a repo).
-2. Run `git status` and show me the file list. Confirm `.env`, `logs/`,
+## Part D — Git
+1. Confirm `git remote -v` shows `Uncharted1804/JARVIS` and you're on `main`.
+2. Run `git status` and show me the changed files. Confirm `.env`, `logs/`,
    `data/` are ignored and that no file contains a secret (grep the tree for
    `sk-ant-`, `ghp_`, `github_pat_`, `AKIA`, `-----BEGIN`; report matches by
-   file path only).
-3. Commit: `chore: Phase 0 docs and environment audit` (no Claude co-author
-   trailer or footer). Then run `git log -1 --format=%B` and confirm the
-   message contains no `Co-Authored-By` line.
-4. Do not add a remote. Do not push.
+   file path only; the docs mention these patterns as examples, which is fine).
+3. Commit: `docs: Phase 0 environment audit` (no Claude co-author trailer or
+   footer). Then run `git log -1 --format=%B` and confirm the message contains
+   no `Co-Authored-By` line.
+4. Show me `git show --stat HEAD` and **ask me before pushing**. Push only
+   after I say yes.
 
 ## Acceptance criteria
 - `docs/ENVIRONMENT_AUDIT.md` exists and covers Parts A1–A8.
 - No secret values appear in the report, terminal output summary, or commit.
 - Nothing was installed or reconfigured.
-- One local commit on `main`; no remote.
+- One new commit on `main`, pushed only after my approval.
 
 ## What to send back to me
 1. The full contents of `docs/ENVIRONMENT_AUDIT.md`.
