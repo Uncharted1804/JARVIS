@@ -1,0 +1,54 @@
+# JARVIS Bridge configuration (no secrets here).
+# Override locally in config/jarvis.local.toml (git-ignored) or with JARVIS_* env vars,
+# e.g. JARVIS_DAILY_SPEND_CAP_USD=2.5 or JARVIS_AUDIT__LOG_CONTENT=true.
+
+host = "127.0.0.1"          # loopback only; anything else refuses to start
+port = 8765
+system_prompt_path = "config/system_prompt.md"
+daily_spend_cap_usd = 5.00   # only enforced for a paid provider (claude)
+allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
+max_input_chars = 20000
+max_history_messages = 40   # user+assistant messages kept per session
+
+[llm]
+provider = "ollama"         # "ollama" (default, local, free) | "claude" (optional; needs `uv sync --extra claude` + credential)
+model = "qwen3:8b"          # model for the active provider; for claude e.g. "claude-opus-5-5"
+base_url = "http://127.0.0.1:11434"   # loopback only; anything else refuses to start
+think = false               # qwen3 thinking mode; thinking text is never shown as the answer
+num_ctx = 8192
+keep_alive = "10m"
+request_timeout_s = 120
+# claude only:
+effort = "medium"           # low | medium | high | xhigh | max
+max_tokens = 16000
+
+[audit]
+log_content = false         # never log message text unless you turn this on
+
+# Claude prices, USD per 1M tokens (used only when llm.provider = "claude").
+# cache_write defaults to 1.25 x input.
+[prices.claude-opus-5-5]
+input = 4.00
+output = 20.00
+cache_read = 0.20
+
+[prices.claude-sonnet-5-5]
+input = 2.00
+output = 10.00
+cache_read = 0.10
+
+[prices.claude-haiku-5-5]
+input = 0.10
+output = 0.50
+cache_read = 0.01
+
+# Possible server-side refusal-fallback targets
+[prices.claude-opus-5]
+input = 5.00
+output = 25.00
+cache_read = 0.50
+
+[prices.claude-opus-4-8]
+input = 5.00
+output = 25.00
+cache_read = 0.50

@@ -6,7 +6,7 @@ test has been run and the evidence reviewed.
 | Phase | Goal | Acceptance | Status |
 |---|---|---|---|
 | 0 | Environment audit, architecture, docs | Audit report reviewed; stack confirmed; repo bootstrapped | **Done** (2026-12-17) |
-| 1 | Working foundation: Python Bridge, React shell, local LLM (Ollama) streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed reply from the local model; cancel works; tests pass | Next |
+| 1 | Working foundation: Python Bridge, React shell, local LLM (Ollama) streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed reply from the local model; cancel works; tests pass | **In progress** (Bridge + Face built on `feat/phase1-foundation`; switching brain to Ollama per ADR-0005) |
 | 2 | Voice: push-to-talk + hotkey, STT, TTS, "Hey JARVIS", barge-in, reactor states | Speak, hear reply, interrupt it | Not started |
 | 3 | Controlled computer operation + permission engine + approval UI + audit log | A safe multi-step task completes and is verified; an L2 action blocks until approved | Not started |
 | 4 | Memory (SQLite, FTS5; vectors only if justified), inspect/edit/delete | Retrieve a saved preference across sessions | Not started |

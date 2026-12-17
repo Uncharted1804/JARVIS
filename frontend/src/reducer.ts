@@ -1,0 +1,236 @@
+import type { LlmHealth, ReactorState, ServerMessage, SessionSummary } from "./protocol";
+
+export type ConnState = "connecting" | "open" | "closed" | "unauthorized";
+
+export interface ChatMessage {
+  id: string;
+  role: "user" | "assistant" | "notice";
+  text: string;
+  streaming?: boolean;
+  meta?: string;
+  error?: boolean;
+}
+
+export interface AppState {
+  conn: ConnState;
+  model: string | null;
+  provider: string | null;
+  // Paid provider (Claude): show cost. Free/local (Ollama): show speed, never "$".
+  paid: boolean;
+  todayCost: number;
+  dailyCap: number | null;
+  lastTokensPerS: number | null;
+  reactor: ReactorState;
+  sessions: SessionSummary[];
+  activeId: string | null;
+  transcripts: Record<string, ChatMessage[]>;
+  busy: Record<string, boolean>;
+  // Brain problem with a fix (Ollama down, model not pulled, no Claude credential).
+  llmBanner: string | null;
+  // Anything else worth a banner (rejected token, sessions failed to load).
+  banner: string | null;
+}
+
+export const initialState: AppState = {
+  conn: "connecting",
+  model: null,
+  provider: null,
+  paid: false,
+  todayCost: 0,
+  dailyCap: null,
+  lastTokensPerS: null,
+  reactor: "idle",
+  sessions: [],
+  activeId: null,
+  transcripts: {},
+  busy: {},
+  llmBanner: null,
+  banner: null,
+};
+
+export type Action =
+  | { kind: "conn"; conn: ConnState }
+  | { kind: "health"; llm: LlmHealth }
+  | { kind: "sessions"; sessions: SessionSummary[]; todayCost?: number }
+  | { kind: "created"; session: SessionSummary }
+  | { kind: "deleted"; id: string }
+  | { kind: "select"; id: string }
+  | { kind: "sent"; sessionId: string; text: string }
+  | { kind: "banner"; text: string | null }
+  | { kind: "server"; msg: ServerMessage };
+
+export const OLLAMA_DOWN = "Ollama isn't running. Start the Ollama app and try again.";
+export const NO_CREDENTIAL =
+  "No Claude credential found. Run `ant auth login` (or set ANTHROPIC_API_KEY as a user environment variable), then restart JARVIS.";
+
+export function modelMissing(model: string): string {
+  return `Model ${model} isn't downloaded. Run: ollama pull ${model}`;
+}
+
+/** The banner text for a health report, or null when the brain is ready. */
+export function llmBannerFor(llm: LlmHealth): string | null {
+  if (llm.provider === "claude") {
+    return llm.credential_present === false ? NO_CREDENTIAL : null;
+  }
+  if (llm.reachable === false) return OLLAMA_DOWN;
+  if (llm.model_present === false) return modelMissing(llm.model);
+  return null;
+}
+
+// Error codes that describe the brain's state, so they also drive the banner.
+const BRAIN_ERRORS = new Set(["llm_unavailable", "model_missing", "no_credential"]);
+
+let counter = 0;
+const nextId = () => `m${++counter}`;
+
+function updateTranscript(
+  state: AppState,
+  sid: string,
+  fn: (msgs: ChatMessage[]) => ChatMessage[],
+): AppState {
+  return { ...state, transcripts: { ...state.transcripts, [sid]: fn(state.transcripts[sid] ?? []) } };
+}
+
+function closeStreaming(msgs: ChatMessage[], meta?: string): ChatMessage[] {
+  const last = msgs[msgs.length - 1];
+  if (last && last.role === "assistant" && last.streaming) {
+    const closed: ChatMessage = { ...last, streaming: false };
+    if (meta !== undefined) closed.meta = meta;
+    return [...msgs.slice(0, -1), closed];
+  }
+  return msgs;
+}
+
+export function formatUsd(n: number): string {
+  return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
+}
+
+export function formatTps(n: number | null): string {
+  return n === null ? "— tok/s" : `${n.toFixed(1)} tok/s`;
+}
+
+function doneMeta(msg: Extract<ServerMessage, { type: "chat.done" }>): string {
+  const parts: string[] = [];
+  if (msg.prompt_tokens != null && msg.output_tokens != null) {
+    parts.push(`${msg.prompt_tokens} in / ${msg.output_tokens} out`);
+  }
+  if (msg.tokens_per_s != null) parts.push(formatTps(msg.tokens_per_s));
+  if (msg.cost_usd != null) parts.push(formatUsd(msg.cost_usd));
+  if (msg.stop_reason === "cancelled") parts.push("stopped");
+  return parts.join(" · ");
+}
+
+function reduceServer(state: AppState, msg: ServerMessage): AppState {
+  switch (msg.type) {
+    case "hello":
+      return {
+        ...state,
+        model: msg.model,
+        provider: msg.provider,
+        paid: msg.paid,
+        todayCost: msg.today_cost_usd ?? state.todayCost,
+        dailyCap: msg.daily_cap_usd ?? null,
+      };
+    case "state":
+      return { ...state, reactor: msg.state };
+    case "chat.delta":
+      return updateTranscript(state, msg.session_id, (msgs) => {
+        const last = msgs[msgs.length - 1];
+        if (last && last.role === "assistant" && last.streaming) {
+          return [...msgs.slice(0, -1), { ...last, text: last.text + msg.text }];
+        }
+        return [...msgs, { id: nextId(), role: "assistant", text: msg.text, streaming: true }];
+      });
+    case "chat.done": {
+      let next = updateTranscript(state, msg.session_id, (msgs) => {
+        const closed = closeStreaming(msgs, doneMeta(msg));
+        if (msg.detail) {
+          const notice: ChatMessage = {
+            id: nextId(),
+            role: "notice",
+            text: msg.detail,
+            error: msg.stop_reason === "refusal" || msg.stop_reason === "max_tokens",
+          };
+          return [...closed, notice];
+        }
+        return closed;
+      });
+      next = {
+        ...next,
+        todayCost: msg.today_cost_usd ?? next.todayCost,
+        lastTokensPerS: msg.tokens_per_s ?? next.lastTokensPerS,
+        busy: { ...next.busy, [msg.session_id]: false },
+        // A completed reply proves the brain works again.
+        llmBanner: msg.stop_reason === "cancelled" ? next.llmBanner : null,
+      };
+      return next;
+    }
+    case "chat.error": {
+      let next: AppState = state;
+      if (BRAIN_ERRORS.has(msg.code)) next = { ...next, llmBanner: msg.message };
+      const sid = msg.session_id;
+      if (!sid) return { ...next, banner: next.banner ?? msg.message };
+      next = updateTranscript(next, sid, (msgs) => [
+        ...closeStreaming(msgs),
+        { id: nextId(), role: "notice", text: msg.message, error: true },
+      ]);
+      // "busy" means the earlier request is still running; don't clear its flag.
+      if (msg.code !== "busy") next = { ...next, busy: { ...next.busy, [sid]: false } };
+      return next;
+    }
+  }
+}
+
+export function reducer(state: AppState, action: Action): AppState {
+  switch (action.kind) {
+    case "conn":
+      return { ...state, conn: action.conn, reactor: action.conn === "open" ? state.reactor : "idle" };
+    case "health":
+      return {
+        ...state,
+        model: state.model ?? action.llm.model,
+        provider: state.provider ?? action.llm.provider,
+        llmBanner: llmBannerFor(action.llm),
+      };
+    case "sessions": {
+      const activeId =
+        state.activeId && action.sessions.some((s) => s.id === state.activeId)
+          ? state.activeId
+          : (action.sessions[action.sessions.length - 1]?.id ?? null);
+      return {
+        ...state,
+        sessions: action.sessions,
+        activeId,
+        todayCost: action.todayCost ?? state.todayCost,
+      };
+    }
+    case "created":
+      return { ...state, sessions: [...state.sessions, action.session], activeId: action.session.id };
+    case "deleted": {
+      const sessions = state.sessions.filter((s) => s.id !== action.id);
+      const transcripts = { ...state.transcripts };
+      delete transcripts[action.id];
+      const activeId =
+        state.activeId === action.id ? (sessions[sessions.length - 1]?.id ?? null) : state.activeId;
+      return { ...state, sessions, transcripts, activeId };
+    }
+    case "select":
+      return { ...state, activeId: action.id };
+    case "sent": {
+      const next = updateTranscript(state, action.sessionId, (msgs) => [
+        ...msgs,
+        { id: nextId(), role: "user", text: action.text },
+      ]);
+      const sessions = next.sessions.map((s) =>
+        s.id === action.sessionId && s.message_count === 0 && s.title === "New chat"
+          ? { ...s, title: action.text.split("\n")[0]!.slice(0, 48), message_count: 1 }
+          : s,
+      );
+      return { ...next, sessions, busy: { ...next.busy, [action.sessionId]: true } };
+    }
+    case "banner":
+      return { ...state, banner: action.text };
+    case "server":
+      return reduceServer(state, action.msg);
+  }
+}

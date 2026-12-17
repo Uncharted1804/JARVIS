@@ -1,6 +1,6 @@
 # JARVIS Architecture (v0.1, Phase 0 draft)
 
-Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Anything marked
+Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Section 4 reflects the built protocol. Anything marked
 _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
 
 ## 1. Shape of the system
@@ -78,22 +78,104 @@ about $0.022. 100 such turns a day is ~$2.20/day before prompt caching, which
 cuts repeated system-prompt cost substantially. Agentic tasks with many tool
 calls cost several times more per task. Phase 1 shows token counts and tokens/second instead of dollars.
 
-Provider abstraction: a thin `LLMProvider` protocol (`stream_chat(messages)
--> AsyncIterator[Event]`) with one implementation (`OllamaProvider`) in
-Phase 1. A second implementation is added only when there is a real use case.
+Provider abstraction (as built): a thin `LLMProvider` protocol in
+`brain/provider.py` with `name`, `model`, `paid`, `stream_chat(messages, *,
+cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
+`brain/factory.py` picks the implementation from `llm.provider` at startup:
 
-## 4. Bridge protocol (Phase 1)
+- `OllamaProvider` (`brain/ollama_provider.py`), **default**: `ollama.AsyncClient`
+  on `llm.base_url` (loopback only; config refuses anything else), `think=false`,
+  `options.num_ctx=8192`, `keep_alive="10m"`, a request timeout (connect 5 s).
+  Only `message.content` is streamed; `message.thinking` is never shown.
+  tokens/s = `eval_count / (eval_duration / 1e9)` from the final chunk. Stop
+  closes the HTTP stream, which makes Ollama abort generation. `health()` calls
+  `/api/tags` only (never loads the model). Errors: `llm_unavailable`
+  (connection refused), `model_missing` (404 / "not found"), `llm_timeout`,
+  `llm_error` (anything else, redacted, no internals).
+- `ClaudeProvider` (`brain/claude.py`): **implemented, not verified live, not
+  used by default.** Needs `uv sync --extra claude`; `anthropic` is imported
+  lazily, so the default install works without it. Only this provider is
+  `paid`, so only it gets the cost meter and daily cap.
 
-- HTTP: `GET /health` (no auth, returns version + uptime + provider status
-  without secrets), `GET /api/sessions`, `POST /api/sessions`.
-- WebSocket `/ws?token=…`: one connection per UI. Messages are JSON with a
-  `type` field and a schema version.
-  - client → server: `chat.send {session_id, text}`, `chat.cancel {session_id}`
-  - server → client: `chat.delta {text}`, `chat.done {usage, tokens_per_s}`,
-    `chat.error {code, message}`, `state {idle|thinking|speaking|executing|error}`
-- Binding: `127.0.0.1` only. A random token is generated per launch, written
-  to a user-only file, and handed to the UI by the launcher. Origin header is
-  checked against the Vite/dev origin allowlist.
+## 4. Bridge protocol (Phase 1, as built)
+
+- HTTP:
+  - `GET /health` (no auth): `{status, version, uptime_s, llm: {provider, model,
+    reachable, model_present}}`. For Ollama, `reachable`/`model_present` come
+    from `/api/tags` (`model_present` is `null` when unreachable). For Claude
+    both are `null` and `llm.credential_present` (bool) is added: the SDK is
+    asked whether it can resolve a credential; no network call, no value.
+  - `GET /api/sessions` → `{sessions, model, provider, paid}` plus
+    `today_cost_usd, daily_cap_usd` only when `paid`,
+    `POST /api/sessions` (optional `{title}`) → 201 + summary,
+    `DELETE /api/sessions/{id}` → 204 / 404. All need `Authorization: Bearer <token>`.
+  - CORS allows only the configured UI origins.
+- WebSocket `/ws?token=…`. Bad/missing token → close `4401`; missing or
+  non-allowlisted `Origin` → close `4403` (the socket is accepted first so the
+  client sees the code). Every server message carries `"v": 1`.
+  - client → server (validated with pydantic; text capped at `max_input_chars`):
+    `chat.send {session_id, text}`, `chat.cancel {session_id}`
+  - server → client:
+    - `hello {model, provider, paid}` on connect, plus `today_cost_usd,
+      daily_cap_usd` when `paid`
+    - `state {state: idle|thinking|speaking|error, session_id?}`
+      (`executing` arrives with tools in Phase 3)
+    - `chat.delta {session_id, text}`
+    - `chat.done {session_id, stop_reason, model, prompt_tokens, output_tokens, detail, …}`
+      - Ollama adds `tokens_per_s` and `done_reason`; Claude adds `usage`,
+        `cost_usd`, `today_cost_usd`. After Stop the counts are `null`.
+      - **Naming:** `stop_reason` is the normalised field the UI uses, in the
+        Claude vocabulary (`end_turn`, `max_tokens`, `refusal`, …, or
+        `cancelled` after Stop). Ollama's `done_reason` is mapped
+        `stop → end_turn`, `length → max_tokens`, and the raw value is also
+        sent as `done_reason` (informational; `null` for Claude and after Stop).
+    - `chat.error {session_id, code, message}`; Ollama codes:
+      `llm_unavailable` ("Ollama isn't running. Start the Ollama app and try
+      again."), `model_missing` ("Model X isn't downloaded. Run: ollama pull X"),
+      `llm_timeout`, `llm_error`; Claude codes: `no_credential`,
+      `auth_failed`, `permission_denied`, `rate_limited`, `overloaded`,
+      `bad_request`, `timeout`, `connection`, `api_error`, `internal`, `busy`,
+      `daily_cap` (Claude only); Bridge codes: `internal`, `busy`, `too_long`,
+      `bad_message`, `not_found`
+  - One in-flight request per session; sessions run independently.
+  - Stop cancels the stream task immediately (also during the silent thinking
+    phase). A partial reply is kept in history marked `[interrupted]`; an
+    empty one rolls the user turn back so roles still alternate.
+- Binding: loopback only; `config.py` refuses to start on any non-loopback
+  host. The per-launch token (`secrets.token_urlsafe(32)`) is written to
+  `%LOCALAPPDATA%\JARVIS\session.token` (inherited ACLs removed, current user
+  only, best effort) and compared with `hmac.compare_digest`. The token is
+  redacted from uvicorn's access log.
+- Dev-only token handoff: `scripts/start-dev.ps1` reads the token file and
+  starts Vite with `VITE_JARVIS_TOKEN` in that child process's environment.
+  Vite inlines it into the dev bundle served on loopback. Tauri packaging
+  replaces this (SUGGESTIONS S5).
+
+### Claude request settings (`brain/claude.py`)
+Optional, dormant (ADR-0005): implemented, not verified live, not used by default.
+- `anthropic.AsyncAnthropic()` with no key argument; SDK 2.x (extra `claude`).
+- `client.beta.messages.stream(...)` with `model`, `max_tokens`,
+  `output_config={"effort": ...}`, system prompt as a text block with
+  `cache_control: ephemeral`, adaptive thinking, and betas
+  `server-side-fallback-2026-07-01` (`fallbacks="default"`: on a policy
+  refusal the API retries on a server-chosen model, and cost is summed per
+  attempt from `usage.iterations`) and `thinking-binding-controls-2026-08-01`
+  with `prefix_mismatch_behavior: "drop_block"`. The second is needed because
+  history trimming drops old turns, and Opus 5.5 ties thinking blocks to the
+  exact prefix that produced them; `drop_block` makes the API drop those
+  blocks instead of possibly returning a 400.
+- Assistant turns are stored as the full response content (thinking blocks
+  included, per the API's guidance), minus blocks that must not be echoed
+  from before a mid-output fallback boundary.
+- The system prompt (~200 tokens) is under Opus 5.5's 512-token minimum
+  cacheable prefix, so the cache breakpoint is currently a no-op; it starts
+  paying off once the prompt or tool list grows.
+
+_Per ADR-0005 the default brain is local Ollama; the Claude provider above stays in the code as an optional, dormant provider (see section 3)._
+
+Config note: the Phase 1 spec names `chat.max_input_chars` /
+`chat.max_history_messages`; as built they are top-level `max_input_chars` /
+`max_history_messages` in `config/jarvis.toml` (unchanged from the first build).
 
 ## 5. Data and storage
 
@@ -143,8 +225,12 @@ JARVIS/
   scripts/               # start-dev.ps1, check-env.ps1
   docs/  (ARCHITECTURE, INTEGRATIONS, SUGGESTIONS, DECISIONS/)
   README.md ROADMAP.md PROJECT_STATUS.md CHANGELOG.md SECURITY.md
-  .env.example .gitignore pyproject.toml
+  .env.example .gitignore pyproject.toml uv.lock .python-version
 ```
+
+`pyproject.toml` lives at the repo root (one `uv sync` from the root; the
+`uv_build` backend maps the `jarvis` package to `backend/jarvis`). Tests run
+with `uv run pytest` from the root.
 
 Other directories from the master prompt (voice/, computer_control/, memory/,
 task_engine/, mcp/ …) are created when their phase starts, as subpackages of

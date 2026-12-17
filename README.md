@@ -4,7 +4,8 @@ A personal, voice-first AI operating system for a Windows 11 laptop, powered by
 a local LLM (Ollama) with an optional Claude upgrade path. It understands instructions, plans, asks for approval when needed,
 acts through permissioned tools, verifies results, and reports honestly.
 
-> Status: Phase 0 done; Phase 1 (foundation) next. Nothing runs yet.
+> Status: Phase 1 (foundation) in progress: local streamed text chat. The brain
+> is a local model through Ollama (ADR-0005). No voice, tools or memory yet.
 > See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs
@@ -16,10 +17,100 @@ acts through permissioned tools, verifies results, and reports honestly.
 - [Decisions (ADRs)](docs/DECISIONS/)
 
 ## Quick start
-Added in Phase 1.
 
 ## Brain and credentials
 Phase 1 uses a local model through Ollama, so there is no API key and no
-cost. If a Claude provider is added later it needs a Claude Console API
-account (a claude.ai subscription does not cover it). Never commit keys; see
+cost, and chats never leave the laptop. A Claude provider exists in the code
+but is optional and dormant: implemented, not verified live, not used by
+default. It needs a Claude Console API account (a claude.ai subscription does
+not cover it). Never commit keys; see [SECURITY.md](SECURITY.md).
+
+### 1. Prerequisites
+- [uv](https://docs.astral.sh/uv/getting-started/installation/). It provides
+  Python 3.13 for the project; don't rely on bare `python`, which is 3.11 on
+  this laptop.
+- [Node.js LTS](https://nodejs.org/) (v20 or newer) with npm
+- Git
+- [Ollama](https://ollama.com/download) running (the Ollama app), with the model pulled:
+  ```powershell
+  ollama pull qwen3:8b
+  ```
+  (~5.2 GB, one time). Leave `OLLAMA_HOST` unset or on `127.0.0.1` so Ollama
+  is not reachable from the network.
+
+Check them with `powershell -ExecutionPolicy Bypass -File scripts\check-env.ps1`.
+It prints versions, the configured provider and model, whether Ollama answers,
+whether the model is pulled, and warns if `OLLAMA_HOST` is not loopback. A
+Claude credential is checked (yes/no only) only when the provider is `claude`.
+
+### 2. Optional: Claude provider (not needed by default)
+Install the optional extra with `uv sync --extra claude` and set
+`provider = "claude"` and a `claude-*` model (see Configuration). The Claude provider
+calls the Claude API and needs a **Claude Console** account (pay per
+use). This is separate from claude.ai: a Pro/Max subscription does not power
+the JARVIS runtime.
+
+1. **Preferred:** install Anthropic's `ant` CLI (see the
+   [CLI quickstart](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart)),
+   then run `ant auth login` in your own terminal and approve the sign-in in the
+   browser tab it opens. No key to copy. The SDK picks up the profile automatically.
+2. **Or:** create an API key in the Console and set it as a *user* environment
+   variable (System Properties → Environment Variables → User variables →
+   `ANTHROPIC_API_KEY`), then open a new terminal.
+
+Never put a key in a file in this repo, `.env`, or `config/`. See
 [SECURITY.md](SECURITY.md).
+
+### 3. Run
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start-dev.ps1
+```
+The script installs project-local dependencies (`uv sync`, `npm ci`), checks
+that Ollama answers on `127.0.0.1:11434` (it exits with "Start the Ollama app"
+if not; it never installs or launches Ollama), starts the
+Bridge on `http://127.0.0.1:8765`, waits for `/health`, starts the UI on
+`http://127.0.0.1:5173` and opens the browser. **Ctrl+C stops both.** It needs
+no admin rights and does not change your execution policy; the `-ExecutionPolicy
+Bypass` flag applies to that one invocation only. Options: `-NoBrowser`, `-SkipInstall`.
+
+The UI gets the Bridge's per-launch token through `VITE_JARVIS_TOKEN`, set only
+in the Vite child process. This is a **dev-only** mechanism; packaging (Tauri)
+will replace it.
+
+Run the Bridge alone with `uv run python -m jarvis`.
+
+### Configuration
+`config/jarvis.toml` holds the `[llm]` table (provider `ollama`, model
+`qwen3:8b`, `base_url`, `think`, `num_ctx`, `keep_alive`, `request_timeout_s`;
+`effort`/`max_tokens` apply to Claude only), Claude prices and the daily spend
+cap (enforced only for the paid Claude provider), allowed UI origins and history
+length. Override settings in `config/jarvis.local.toml` (git-ignored) or with
+`JARVIS_*` environment variables (nested with `__`, e.g. `JARVIS_LLM__MODEL`).
+
+Switch model (any model you have pulled):
+```toml
+# config/jarvis.local.toml
+[llm]
+model = "qwen3:4b-instruct"
+```
+Switch provider to Claude (after `uv sync --extra claude` and `ant auth login`):
+```toml
+[llm]
+provider = "claude"
+model = "claude-opus-5-5"
+```
+The Bridge refuses to start on a non-loopback host, and refuses an
+`llm.base_url` that is not loopback: chats are never sent to a remote Ollama.
+
+The audit log goes to `logs/audit-YYYYMMDD.jsonl` (git-ignored). It records
+events and token counts (plus tokens/s for Ollama, cost for Claude), and never
+message text unless you set `[audit] log_content = true`.
+
+### Tests
+```powershell
+uv run pytest                      # backend; fake provider and mocked Ollama, no network
+uv run ruff check backend; uv run ruff format --check backend
+$env:JARVIS_LIVE_TESTS = "1"; uv run pytest -m live   # real local Ollama; Claude test skips
+uv sync --extra claude; uv run pytest backend/tests/test_claude_provider.py; uv sync  # optional
+cd frontend; npm run lint; npm test; npm run build
+```
