@@ -98,6 +98,7 @@ class FasterWhisperSTT:
         self._model = None
         self._device = device
         self._lock = threading.Lock()  # one model, one transcription at a time
+        self._warm_input = None  # encoder input of silence for keep_warm()
 
     @property
     def device(self) -> str:
@@ -163,9 +164,35 @@ class FasterWhisperSTT:
                 vad_filter=True,
                 vad_parameters={"min_silence_duration_ms": 500},
                 condition_on_previous_text=False,
+                # Push-to-talk utterances need no timestamps: ~25% faster, same text.
+                without_timestamps=True,
             )
             text = " ".join(s.text.strip() for s in segments).strip()
         return Transcript(text, int((time.perf_counter() - t) * 1000), round(audio_s, 2))
+
+    def keep_warm(self) -> None:
+        """One encoder pass on silence, so the GPU stays clocked up while the user speaks.
+
+        A laptop GPU clocks down within seconds of idling, and the first transcription
+        after that took ~390 ms instead of ~170 ms here. No-op on the CPU, before the
+        model is loaded, or while a transcription holds the model.
+        """
+        if self._model is None or self._device != "cuda":
+            return
+        if not self._lock.acquire(blocking=False):
+            return  # transcribing: the GPU is busy anyway
+        try:
+            if self._warm_input is None:
+                import ctranslate2
+
+                feats = self._model.feature_extractor(np.zeros(STT_RATE, np.float32))
+                feats = np.pad(feats, ((0, 0), (0, max(0, 3000 - feats.shape[1]))))[:, :3000]
+                self._warm_input = ctranslate2.StorageView.from_array(
+                    np.ascontiguousarray(feats[None], dtype=np.float32)
+                )
+            self._model.model.encode(self._warm_input, to_cpu=False)
+        finally:
+            self._lock.release()
 
     async def transcribe(self, audio: np.ndarray) -> Transcript:
         try:

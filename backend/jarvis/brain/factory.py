@@ -15,12 +15,17 @@ class ProviderConfigError(ValueError):
 def make_provider(settings: Settings) -> LLMProvider:
     llm = settings.llm
     system_prompt = settings.load_system_prompt()
+    try:
+        examples = settings.load_persona_examples()
+    except ValueError as e:
+        raise ProviderConfigError(f"persona examples: {e}") from e
     if llm.provider == "ollama":
         from jarvis.brain.ollama_provider import OllamaProvider
 
         return OllamaProvider(
             model=llm.model,
             system_prompt=system_prompt,
+            examples=examples,
             base_url=llm.base_url,
             think=llm.think,
             num_ctx=llm.num_ctx,
@@ -44,5 +49,6 @@ def make_provider(settings: Settings) -> LLMProvider:
             effort=llm.effort,
             max_tokens=llm.max_tokens,
             system_prompt=system_prompt,
+            examples=examples,
         )
     raise ProviderConfigError(f"unknown llm.provider {llm.provider!r}")

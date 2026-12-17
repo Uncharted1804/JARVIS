@@ -80,8 +80,9 @@ def test_config_loads_toml_defaults() -> None:
     assert s.daily_spend_cap_usd == 5.0
     assert s.prices["claude-opus-5-5"].input == 4.0
     prompt = s.load_system_prompt()
-    assert "JARVIS" in prompt and "local language model" in prompt
-    assert "Never claim an action was done" in prompt and "no tools" in prompt
+    assert "JARVIS" in prompt and "small local model" in prompt
+    assert "Never claim an action happened" in prompt and "no tools" in prompt
+    assert s.voice.tts.speed == 1.15
 
 
 def test_local_toml_overrides_base(tmp_path: Path, monkeypatch) -> None:

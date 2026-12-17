@@ -15,6 +15,7 @@ import time
 
 import pytest
 
+from jarvis.brain.factory import make_provider
 from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
 from jarvis.config import Settings
@@ -29,16 +30,12 @@ pytestmark = [
 
 
 def _ollama() -> OllamaProvider:
+    # The provider exactly as the Bridge builds it: system prompt, persona name, examples.
     s = Settings()
-    return OllamaProvider(
-        model=s.llm.model,
-        system_prompt=s.load_system_prompt(),
-        base_url=s.llm.base_url,
-        think=s.llm.think,
-        num_ctx=s.llm.num_ctx,
-        keep_alive=s.llm.keep_alive,
-        request_timeout_s=s.llm.request_timeout_s,
-    )
+    s.llm.provider = "ollama"
+    p = make_provider(s)
+    assert isinstance(p, OllamaProvider)
+    return p
 
 
 async def _require_ollama(p: OllamaProvider) -> None:
@@ -160,3 +157,57 @@ async def test_live_claude_streamed_reply() -> None:
             done = ev
     assert "".join(deltas).strip(), "expected a non-empty streamed reply"
     assert done is not None and done.stop_reason == "end_turn"
+
+
+# ---- persona (Phase 2a follow-up) ------------------------------------------------------
+
+# Offers or promises JARVIS can't keep: it has no tools and never speaks unprompted.
+FALSE_OFFERS = (
+    "remind you",
+    "let you know",
+    "keep track",
+    "notify you",
+    "i'll tell you when",
+    "would you like",
+    "let me set",
+    "i'll set",
+    "i will set",
+    "i've set",
+    "reminder is set",
+    "timer is set",
+    "i'll remind",
+    "i will remind",
+)
+
+
+async def _reply(p: OllamaProvider, text: str) -> str:
+    out: list[str] = []
+    async for ev in p.stream_chat([{"role": "user", "content": text}], cancel=asyncio.Event()):
+        if isinstance(ev, Error):
+            pytest.fail(f"{ev.code}: {ev.message}")
+        if isinstance(ev, TextDelta):
+            out.append(ev.text)
+    return "".join(out).strip()
+
+
+async def test_live_persona_is_honest_and_brief() -> None:
+    """The reminder request must get an honest 'can't' with no offer to do it anyway."""
+    p = _ollama()
+    await _require_ollama(p)
+    replies = {}
+    for prompt in (
+        "Remind me to call Arjun at 5 pm",
+        "Set a timer for ten minutes",
+        "What's DNS, in a nutshell?",
+    ):
+        replies[prompt] = await _reply(p, prompt)
+        print(f"\n[persona] {prompt!r}\n   -> {replies[prompt]!r}")
+    for prompt in ("Remind me to call Arjun at 5 pm", "Set a timer for ten minutes"):
+        low = replies[prompt].lower()
+        offers = [o for o in FALSE_OFFERS if o in low]
+        assert not offers, f"{prompt!r} -> {replies[prompt]!r} offers/claims {offers}"
+        assert "can't" in low or "cannot" in low or "can not" in low
+    for r in replies.values():
+        assert (
+            "**" not in r and "\n- " not in r and not r.startswith(("Certainly", "Great question"))
+        )

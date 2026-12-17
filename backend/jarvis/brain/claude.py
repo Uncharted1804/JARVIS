@@ -121,12 +121,14 @@ class ClaudeProvider:
         effort: str,
         max_tokens: int,
         system_prompt: str,
+        examples: list[Message] | None = None,
         client: anthropic.AsyncAnthropic | None = None,
     ) -> None:
         self.model = model
         self.effort = effort
         self.max_tokens = max_tokens
         self.system_prompt = system_prompt
+        self.examples = list(examples or [])  # style examples, sent before the conversation
         self._client = client
 
     def _get_client(self) -> anthropic.AsyncAnthropic:
@@ -168,7 +170,7 @@ class ClaudeProvider:
                     "cache_control": {"type": "ephemeral"},
                 }
             ],
-            "messages": messages,
+            "messages": [*self.examples, *messages],
             "output_config": {"effort": self.effort},
             "thinking": {
                 "type": "adaptive",

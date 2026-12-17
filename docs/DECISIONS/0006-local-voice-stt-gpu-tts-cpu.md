@@ -45,7 +45,8 @@ qwen3:8b loaded.
   stack and compete for VRAM. Not needed at RTF 0.37.
 - Default voice `bm_george` (British English, `en-gb`); 54 voices, 8 British.
 - Speech is chunked into sentences while the reply streams. The first chunk may
-  end at a clause (≥ 4 words) because Kokoro synthesises a whole chunk before
+  end at a clause (≥ 3 words, or before but/so/because… after 40 characters)
+  because Kokoro synthesises a whole chunk before
   any of it plays. Code blocks are replaced by "I've put the code on screen."
 
 ### Model files: explicit, pinned, verified
@@ -81,5 +82,8 @@ qwen3:8b loaded.
   `start-dev.ps1` now syncs with `--inexact` so the extra is not removed.
 - `requires-python` is `>=3.12,<3.14` because kokoro-onnx declares `<3.14`.
 - ~800 MB of model files on disk (Whisper small 484 MB, Kokoro 326 + 28 MB).
-- Release to first audio is ~1.5 s, dominated by the LLM's time to its first
-  clause. Streaming STT and a smaller first-response model are 2b options.
+- Release to first audio is ~0.95 s warm (follow-up, 2026-12-17: was ~1.5 s);
+  Kokoro on the first clause is now the largest share (~0.54 s). Speech speed
+  defaults to 1.15 (same RTF; ~8% less audio to synthesise). A laptop GPU
+  clocks down while the user speaks, so a small encoder pass runs each second
+  while the mic is open (`voice.stt.keep_gpu_warm`).

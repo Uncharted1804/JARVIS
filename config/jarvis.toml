@@ -10,6 +10,10 @@ allowed_origins = ["http://localhost:5173", "http://127.0.0.1:5173"]
 max_input_chars = 20000
 max_history_messages = 40   # user+assistant messages kept per session
 
+[persona]
+user_name = "Shaurya"       # used for {user_name} in system_prompt.md and the examples
+examples_path = "config/persona_examples.toml"   # style examples sent before every chat
+
 [llm]
 provider = "ollama"         # "ollama" (default, local, free) | "claude" (optional; needs `uv sync --extra claude` + credential)
 model = "qwen3:8b"          # model for the active provider; for claude e.g. "claude-opus-5-5"
@@ -40,11 +44,12 @@ model = "small"             # base | small | medium (faster-whisper, CTranslate2
 device = "auto"             # auto (GPU, else CPU) | cuda | cpu
 compute_type = "auto"       # auto = float16 on GPU, int8 on CPU
 language = "en"             # or "auto" to detect
-beam_size = 5
+keep_gpu_warm = true        # small GPU pass each second while the mic is open: ~180 ms faster STT
+beam_size = 5               # 1 = greedy: ~10 ms faster on short phrases, less robust on noisy speech
 
 [voice.tts]
 voice = "bm_george"         # Kokoro voice; British: bf_alice bf_emma bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis
-speed = 1.0
+speed = 1.15                # 0.5-2.0 (kokoro-onnx); 1.0 is Kokoro's natural pace
 cpu_threads = 0             # 0 = half the logical CPUs; synthesis runs on the CPU only
 
 # Claude prices, USD per 1M tokens (used only when llm.provider = "claude").

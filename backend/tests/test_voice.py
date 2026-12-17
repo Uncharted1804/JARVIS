@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -244,13 +246,39 @@ def test_disconnect_while_listening_closes_the_mic(make_client) -> None:
         greet(ws)
         ws.send_json({"type": "voice.ptt_start", "session_id": sid})
         recv(ws, is_type("state"))
-    for _ in range(50):
-        if not rec.active:
-            break
-        import time
-
-        time.sleep(0.02)
+    deadline = time.monotonic() + 3
+    while (rec.active or rec.stops < 1) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert not rec.active and rec.stops == 1
+
+
+class _SlowStartRecorder(FakeRecorder):
+    """start() blocks until the test releases it (the mic takes a while to open)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def start(self) -> None:
+        self.entered.set()
+        assert self.release.wait(5)
+        super().start()
+
+
+def test_disconnect_while_the_mic_is_opening_closes_it(make_client) -> None:
+    rec = _SlowStartRecorder()
+    c = make_client(voice=make_voice(recorder=rec))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.ptt_start", "session_id": sid})
+        assert rec.entered.wait(2)
+    time.sleep(0.2)  # the Bridge has seen the disconnect while start() is still blocked
+    rec.release.set()
+    deadline = time.monotonic() + 3
+    while (rec.active or rec.stops < 1) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert rec.starts == 1 and rec.stops == 1 and not rec.active
 
 
 # ---- speaking -------------------------------------------------------------------------------
@@ -438,6 +466,25 @@ def test_chunker_speaks_a_long_first_sentence_from_its_first_clause() -> None:
         "Yes, sir.",
         "All systems, as far as I know, are fine.",
     ]
+    # three words are enough for a first clause
+    assert _chunk("No timers yet, and I can't keep time either. Ten minutes.") == [
+        "No timers yet,",
+        "and I can't keep time either.",
+        "Ten minutes.",
+    ]
+    assert _chunk("Evening, Shaurya. What now?") == ["Evening, Shaurya.", "What now?"]
+
+
+def test_chunker_breaks_a_run_on_first_sentence_before_a_clause_conjunction() -> None:
+    run_on = "The word queue comes from an old French word for a tail because lines look like one."
+    assert _chunk(run_on) == [
+        "The word queue comes from an old French word for a tail",
+        "because lines look like one.",
+    ]
+    # "and"/"or" often join nouns, and short openings never break
+    noun = "A GPU is a specialised processor for graphics and heavy calculations."
+    assert _chunk(noun) == [noun]
+    assert _chunk("I see so many options.") == ["I see so many options."]
 
 
 def test_chunker_keeps_abbreviations_and_decimals() -> None:
@@ -508,3 +555,72 @@ def test_status_command_never_downloads(tmp_path, monkeypatch, capsys) -> None:
 def test_sessions_api_unaffected_by_voice(make_client) -> None:
     c = make_client(voice=make_voice())
     assert c.get("/api/sessions", headers=auth()).status_code == 200
+
+
+# ---- warm-up at startup -----------------------------------------------------------------
+
+
+class _WarmProvider(FakeProvider):
+    def __init__(self) -> None:
+        super().__init__()
+        self.warmed = threading.Event()
+
+    async def warmup(self) -> None:
+        self.warmed.set()
+
+
+def test_startup_warms_voice_models_and_the_llm(make_client, settings) -> None:
+    p = _WarmProvider()
+    v = make_voice(warmup=True)
+    settings.voice = settings.voice.model_copy(update={"enabled": True, "warmup": True})
+    make_client(p, v)
+    assert p.warmed.wait(2)
+    deadline = time.monotonic() + 2
+    while not (v.stt.loaded and v.tts.loaded) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert v.stt.loaded and v.tts.loaded
+
+
+def test_no_llm_warmup_when_voice_is_off(make_client) -> None:
+    p = _WarmProvider()
+    make_client(p)  # tests' default: voice disabled
+    assert not p.warmed.wait(0.3)
+
+
+def test_gpu_kept_warm_only_while_listening(make_client, monkeypatch) -> None:
+    import jarvis.voice.manager as mgr
+
+    monkeypatch.setattr(mgr, "GPU_WARM_EVERY_S", 0.05)
+    stt = FakeSTT()
+    c = make_client(voice=make_voice(stt=stt))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        assert stt.warm_pings == 0
+        ws.send_json({"type": "voice.ptt_start", "session_id": sid})
+        recv(ws, is_type("state"))
+        time.sleep(0.3)
+        ws.send_json({"type": "voice.ptt_stop", "session_id": sid})
+        recv(ws, is_type("voice.transcript"))
+        during = stt.warm_pings
+        time.sleep(0.3)
+        assert during >= 2 and stt.warm_pings == during  # stopped at release
+
+
+def test_gpu_keep_warm_can_be_turned_off(make_client, monkeypatch) -> None:
+    import jarvis.voice.manager as mgr
+
+    monkeypatch.setattr(mgr, "GPU_WARM_EVERY_S", 0.05)
+    stt = FakeSTT()
+    v = make_voice(stt=stt)
+    v.cfg.stt.keep_gpu_warm = False
+    c = make_client(voice=v)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.ptt_start", "session_id": sid})
+        recv(ws, is_type("state"))
+        time.sleep(0.2)
+        ws.send_json({"type": "voice.ptt_stop", "session_id": sid})
+        recv(ws, is_type("voice.transcript"))
+    assert stt.warm_pings == 0

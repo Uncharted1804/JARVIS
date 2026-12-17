@@ -79,17 +79,25 @@ def _split_sentences(text: str) -> tuple[list[str], int]:
 # Kokoro synthesises a whole chunk before any of it plays, so a short first clause starts
 # the audio sooner. Later chunks stay whole sentences (better prosody).
 _CLAUSE = re.compile(r"[,;:\u2014](?=\s)")
-FIRST_CLAUSE_MIN_WORDS = 4
+# A run-on first sentence may also break before a clause-level conjunction ("and"/"or"
+# often join nouns: "graphics and math"), once there is enough to say.
+_CONJUNCTION = re.compile(r"\s(?=(?:but|so|because|which|while|though)\s)")
+FIRST_CLAUSE_MIN_WORDS = 3
+FIRST_BREAK_MIN_CHARS = 40  # a conjunction break needs at least this much before it
 
 
 def _first_clause(text: str) -> int:
     """Offset just after the first clause of `text` worth speaking on its own, or 0."""
-    for m in _CLAUSE.finditer(text):
-        head = text[: m.end()]
-        if _split_sentences(head)[0]:
+    cuts = [
+        m.end()
+        for m in _CLAUSE.finditer(text)
+        if len(text[: m.end()].split()) >= FIRST_CLAUSE_MIN_WORDS
+    ]
+    cuts += [m.start() for m in _CONJUNCTION.finditer(text) if m.start() >= FIRST_BREAK_MIN_CHARS]
+    for cut in sorted(cuts):
+        if _split_sentences(text[:cut])[0]:
             return 0  # a sentence ends first: the normal split handles it
-        if len(head.split()) >= FIRST_CLAUSE_MIN_WORDS:
-            return m.end()
+        return cut
     return 0
 
 
@@ -287,6 +295,8 @@ class Speaker:
         self._mark: float | None = None
         self.first_audio_ms: int | None = None
         self.owner: object | None = None  # the connection whose reply is being spoken
+        # Monotonic times of the steps to first audio, for the latency breakdown.
+        self.timeline: dict[str, float] = {}
 
     @property
     def speaking(self) -> bool:
@@ -315,6 +325,7 @@ class Speaker:
         self._emit, self._session_id, self.owner = emit, session_id, owner
         self._chunker = SentenceChunker()
         self._chars, self._audio_s, self._mark, self.first_audio_ms = 0, 0.0, mark, None
+        self.timeline = {"release": mark} if mark is not None else {}
         self._ensure_workers()
         # Open the output now, before synthesis loads the CPU (~70 ms instead of ~735 ms).
         try:
@@ -322,12 +333,29 @@ class Speaker:
         except Exception as e:  # reported again when the first chunk is played
             log.warning("could not pre-open audio output: %s", e)
 
+    def note(self, step: str, at: float | None = None) -> None:
+        """Record when a step towards the first audio happened (first time only)."""
+        self.timeline.setdefault(step, time.monotonic() if at is None else at)
+
+    def breakdown(self) -> dict[str, int]:
+        """Milliseconds per step from release to first audio (only steps that happened)."""
+        t, out, prev = self.timeline, {}, None
+        for step in ("release", "stt_done", "first_token", "first_chunk", "first_synth", "audio"):
+            if step in t:
+                if prev is not None:
+                    out[f"{prev}->{step}"] = int((t[step] - t[prev]) * 1000)
+                prev = step
+        return out
+
     def feed(self, text: str) -> None:
+        self.note("first_token")
         for sentence in self._chunker.feed(text):
+            self.note("first_chunk")
             self._text_q.put_nowait((self.gen, sentence))
 
     def end(self) -> None:
         for sentence in self._chunker.flush():
+            self.note("first_chunk")
             self._text_q.put_nowait((self.gen, sentence))
         self._text_q.put_nowait((self.gen, _END))
 
@@ -386,6 +414,7 @@ class Speaker:
                     await self.stop(reason="tts_failed")
                 continue
             if gen == self.gen:
+                self.note("first_synth")
                 self._chars += len(item)
                 await self._audio_q.put((gen, (samples, sr)))
 
@@ -409,6 +438,7 @@ class Speaker:
                             chars=self._chars,
                             audio_s=round(self._audio_s, 2),
                             first_audio_ms=self.first_audio_ms,
+                            timing_ms=self.breakdown() if self._mark is not None else None,
                         )
                     await self._send(
                         {"type": "voice.speaking", "active": False, "session_id": self._session_id}
@@ -438,9 +468,12 @@ class Speaker:
                     "session_id": self._session_id,
                 }
                 if self._mark is not None:
-                    self.first_audio_ms = int((time.monotonic() - self._mark) * 1000)
+                    self.note("audio")
+                    self.first_audio_ms = int((self.timeline["audio"] - self._mark) * 1000)
                     msg["release_to_audio_ms"] = self.first_audio_ms
-                    log.info("release -> first audio: %d ms", self.first_audio_ms)
+                    log.info(
+                        "release -> first audio: %d ms %s", self.first_audio_ms, self.breakdown()
+                    )
                 await self._send(msg)
 
     async def close(self) -> None:
