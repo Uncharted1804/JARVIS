@@ -1,7 +1,7 @@
 # ADR-0007: "Hey JARVIS" with openWakeWord, voice barge-in, pynput hotkeys
 
-Status: accepted (Phase 2b, 2026-12-17). Recall and false triggers on the owner's
-own voice and room are still to be measured; see "Open" below.
+Status: accepted (Phase 2b, 2026-12-17). Shipped at threshold 0.5 with no custom
+verifier (2026-12-18). On the owner's voice, recall is 7–8/10; see "Tuning results".
 
 ## Context
 Phase 2b adds hands-free use: a wake word, interrupting JARVIS by voice while it
@@ -127,13 +127,86 @@ arrived while Chrome was in the foreground.
   - End of speech → first audio: 1.2–1.3 s.
   - Endpoint → first audio: 0.67–0.78 s, the same path as push-to-talk.
 
+## Tuning results (2026-12-17/18, owner's voice, laptop mic array)
+
+**Measured live by the owner with `scripts/wake_spike.py`, at threshold 0.5:**
+- recall 7/10 and 8/10 in two runs (bar: 8/10);
+- 0 false triggers in 5 minutes;
+- 0 self-triggers;
+- the UI checks all passed: minimised browser, barge-in, the three hotkeys, and
+  the Windows mic icon turning off.
+
+**Diagnostics** (`recall --save-clips`, `negatives`, offline `sweep`): the clips
+are 16 kHz WAVs in `%LOCALAPPDATA%\JARVIS\wake_clips`, outside the repo. The data
+is 2 runs × 10 attempts and 12.9 min of the owner talking normally, plus 71 s of
+Kokoro `bm_george` saying "Jarvis" (verifier only).
+- Replayed through a freshly reset model, the best scores per attempt are
+  **bimodal**:
+  - 15 of 20 attempts score 0.42–1.00 (13 of them above 0.86);
+  - 5 score 0.000, 0.026, 0.027, 0.070 and 0.083.
+- The offline replay is a little stricter than live: 13/20 at 0.5, against 15/20
+  live.
+
+**Threshold sweep** (offline; false triggers are on the 12.9 min of talk, 2 s
+cooldown):
+
+| threshold | run 1 | run 2 | all | false | false/min |
+|---|---|---|---|---|---|
+| 0.05 | 8/10 | 9/10 | 17/20 | 43 | 3.32 |
+| 0.10 | 7/10 | 8/10 | 15/20 | 10 | 0.77 |
+| 0.15 | 7/10 | 8/10 | 15/20 | 4 | 0.31 |
+| 0.20 | 7/10 | 8/10 | 15/20 | 3 | 0.23 |
+| 0.30 | 6/10 | 8/10 | 14/20 | 1 | 0.08 |
+| 0.40 | 6/10 | 8/10 | 14/20 | 0 | 0.00 |
+| 0.50 | 6/10 | 7/10 | 13/20 | 0 | 0.00 |
+
+Lowering the threshold gains almost nothing between 0.5 and 0.1. Below that, the
+false triggers rise faster than the hits.
+
+**Custom verifier** (`sweep --verifier`):
+- **Training.** openWakeWord's per-speaker logistic regression, trained by calling
+  `get_reference_clip_features` and `train_verifier_model` directly. The library
+  wrapper fixes the positive threshold at 0.5, so it was not used.
+  - Positive features come from frames with a base score ≥ 0.01 (N=5).
+  - Negative features come from every frame.
+- **Evaluation, held out.** Each recall run is left out in turn, and so is each
+  half of the negatives (4 trainings).
+  - The gate is `custom_verifier_threshold`, and `v_th` is the detection
+    threshold on the verifier's output.
+  - "Kokoro" counts detections on JARVIS's own voice.
+
+| gate | v_th | recall run 1 | recall run 2 | mean /10 | false/min | Kokoro |
+|---|---|---|---|---|---|---|
+| 0.01 | 0.3 | 9.0 | 9.0 | 9.0 | 9.46 | 16 |
+| 0.01 | 0.5 | 8.5 | 9.0 | 8.8 | 4.56 | 13 |
+| 0.01 | 0.7 | 8.0 | 8.0 | 8.0 | 0.73 | 8 |
+| 0.02 | 0.3 | 9.0 | 9.0 | 9.0 | 6.83 | 16 |
+| 0.02 | 0.5 | 8.5 | 9.0 | 8.8 | 3.20 | 13 |
+| 0.02 | 0.7 | 8.0 | 8.0 | 8.0 | 0.46 | 8 |
+| 0.05 | 0.3 | 8.0 | 8.0 | 8.0 | 3.13 | 13 |
+| 0.05 | 0.5 | 8.0 | 8.0 | 8.0 | 1.62 | 10 |
+| 0.05 | 0.7 | 8.0 | 8.0 | 8.0 | 0.27 | 6 |
+| 0.10 | 0.3 | 7.0 | 8.0 | 7.5 | 0.69 | 9 |
+| 0.10 | 0.5 | 7.0 | 8.0 | 7.5 | 0.39 | 7 |
+| 0.10 | 0.7 | 7.0 | 8.0 | 7.5 | 0.08 | 4 |
+
+No setting reached the bar: held-out recall ≥ 9/10 with ≤ 0.2 false
+triggers/min. Every setting with 9/10 recall gave 6.8–9.5 false triggers per
+minute, and every setting also fired on JARVIS's own voice.
+
+**Conclusion.** About 20% of the owner's attempts (4–5 of 20) score close to 0
+on the stock `hey_jarvis` model. A gate or a verifier can only re-score frames
+the base model has already flagged, so neither can recover those attempts: the
+model does not hear them as the wake phrase at all. The rest are detected
+reliably at 0.5 with no false triggers. **Decision (owner, 2026-12-18):** ship
+at threshold 0.5 with no verifier. Push-to-talk (button or Ctrl+Alt+J) covers
+the misses.
+- The diagnostics, `sweep` and `sweep --verifier` stay as dev tooling in
+  `scripts/wake_spike.py`.
+- Later (SUGGESTIONS S18): train a custom openWakeWord model on the RTX 4060
+  from synthetic TTS plus the owner's clips, or switch to Porcupine.
+
 ## Open
-- **Recall and false triggers on the owner's voice and room** have not been
-  measured yet. The laptop mic recorded digital silence during the final runs.
-  - `uv run python scripts/wake_spike.py recall`, then `... false 300`.
-  - If recall is below 7/10 or there is more than 1 false trigger per minute,
-    switch to Porcupine (needs the owner's OK and a free AccessKey).
-- Self-trigger over 5 long spoken replies on the real speakers.
 - Streaming STT was not needed for these numbers.
 
 ## Consequences

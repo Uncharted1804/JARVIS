@@ -97,6 +97,14 @@ request tools; the engine decides.
   `voice.listening_toggled` (on/off, source: ui, hotkey or error). Transcript
   text is never recorded unless `audit.log_content = true`, and audio is never
   recorded.
+- Wake-word tuning (dev only): `scripts/wake_spike.py recall --save-clips`,
+  `negatives` and `kokoro-negatives` write voice clips as WAVs. They run only by
+  hand, never from the Bridge.
+  - The clips go to `%LOCALAPPDATA%\JARVIS\wake_clips`, outside the repo.
+  - `purge` deletes them.
+  - `.gitignore` refuses `*.wav` (except the test fixtures) and `*.pkl` in case
+    copies land in the repo.
+  - No custom verifier (a pickle) is loaded by the app.
 - Global hotkeys use a low-level keyboard hook (pynput, no admin).
   - Every key event passes through the Bridge process, but only the three
     configured combinations are acted on.

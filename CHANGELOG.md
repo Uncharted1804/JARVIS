@@ -26,6 +26,12 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - The wake model files are in the pinned fetch manifest.
 - Persona style examples for messaging and calls.
 - Tests: 29 wake/hotkey/barge-in tests with fakes, and 3 live wake tests with Kokoro fixtures.
+- Wake-word tuning tools in `scripts/wake_spike.py` (dev only, not used by the app):
+  - device, host API and dBFS diagnostics;
+  - opt-in clip capture (`recall --save-clips`, `negatives`, `kokoro-negatives`, `purge`) to `%LOCALAPPDATA%\JARVIS\wake_clips`;
+  - an offline threshold `sweep`, and a held-out custom-verifier sweep (`sweep --verifier`).
+  - Result: shipped at threshold 0.5 with no verifier (ADR-0007, "Tuning results").
+- `.gitignore` refuses `*.wav` (except test fixtures) and `*.pkl`.
 - Phase 2a voice loop (ADR-0006): push-to-talk in the Face (hold the mic button, or hold Space outside the text box), local speech-to-text with faster-whisper `small` (GPU float16, CPU int8 fallback), the transcript sent through the normal chat pipeline, and replies spoken sentence by sentence with Kokoro (`bm_george`) while they stream. "Stop speaking" button and Esc; `chat.cancel` also stops speech.
 - Voice/text mode toggle (persisted); the reactor gains `listening` (follows the mic level) and `transcribing`, and speaking follows the playback level.
 - Protocol: `voice.ptt_start/ptt_stop/stop_speaking/mode` from the client; `voice.transcript/speaking/level/error` and the `listening`/`transcribing` states from the Bridge; `/health` gains `voice`.
