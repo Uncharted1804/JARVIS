@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from jarvis import __version__
 from jarvis.audit import AuditLog
-from jarvis.brain.claude import ClaudeProvider
+from jarvis.brain.factory import make_provider
 from jarvis.brain.provider import Done, Error, LLMProvider, TextDelta
 from jarvis.config import Settings
 from jarvis.cost import CostTracker, response_cost
@@ -67,12 +67,8 @@ def create_app(
 ) -> FastAPI:
     token = token or new_token()
     if provider is None:
-        provider = ClaudeProvider(
-            model=settings.model,
-            effort=settings.effort,
-            max_tokens=settings.max_tokens,
-            system_prompt=settings.load_system_prompt(),
-        )
+        provider = make_provider(settings)
+    paid = provider.paid  # cost meter + daily cap only for a paid provider (ADR-0005)
     store = SessionStore(settings.max_history_messages)
     audit = AuditLog(settings.audit.dir, log_content=settings.audit.log_content)
     costs = CostTracker(settings.daily_spend_cap_usd)
@@ -111,23 +107,29 @@ def create_app(
 
     # ---- HTTP ------------------------------------------------------------------------
 
+    def _cost_fields() -> dict[str, Any]:
+        if not paid:
+            return {}
+        return {"today_cost_usd": round(costs.today_usd, 6), "daily_cap_usd": costs.cap_usd}
+
     @app.get("/health")
     async def health() -> dict[str, Any]:
+        h = await provider.health()
         return {
             "status": "ok",
             "version": __version__,
             "uptime_s": round(time.monotonic() - started, 1),
-            "model": provider.model,
-            "credential_present": provider.credential_present(),
+            "llm": h.as_dict(),
         }
 
     @app.get("/api/sessions", dependencies=auth)
     async def list_sessions() -> dict[str, Any]:
         return {
             "sessions": [s.summary() for s in store.list()],
-            "today_cost_usd": round(costs.today_usd, 6),
-            "daily_cap_usd": costs.cap_usd,
             "model": provider.model,
+            "provider": provider.name,
+            "paid": paid,
+            **_cost_fields(),
         }
 
     @app.post("/api/sessions", dependencies=auth, status_code=201)
@@ -160,8 +162,9 @@ def create_app(
             {
                 "type": "hello",
                 "model": provider.model,
-                "today_cost_usd": round(costs.today_usd, 6),
-                "daily_cap_usd": costs.cap_usd,
+                "provider": provider.name,
+                "paid": paid,
+                **_cost_fields(),
             }
         )
         await conn.send({"type": "state", "state": "idle"})
@@ -207,7 +210,7 @@ def create_app(
         if s.busy:
             await conn.error(s.id, "busy", "JARVIS is still answering in this session.")
             return
-        if costs.over_cap():
+        if paid and costs.over_cap():
             await conn.error(
                 s.id,
                 "daily_cap",
@@ -235,8 +238,9 @@ def create_app(
             content=text,
         )
         await conn.send({"type": "state", "state": "thinking", "session_id": sid})
+        gen = provider.stream_chat(list(s.messages), cancel=s.cancel)
         try:
-            async for ev in provider.stream_chat(list(s.messages), cancel=s.cancel):
+            async for ev in gen:
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
@@ -256,41 +260,61 @@ def create_app(
         except asyncio.CancelledError:
             pass
         finally:
+            # Close the provider stream now (not at GC) so generation stops promptly.
+            with contextlib.suppress(Exception):
+                await gen.aclose()  # type: ignore[attr-defined]
             if not finished:
                 await _cancelled(conn, s, "".join(parts))
             s.busy = False
             s.task = None
 
     async def _finish(conn: _Connection, s: Session, ev: Done, text: str) -> None:
-        usd, estimated = response_cost(ev.usage, ev.model, settings.prices, settings.model)
-        today = costs.add(usd)
         if ev.stop_reason == "refusal":
             # Discard any partial output; the conversation continues without this turn.
             store.drop_last_user(s)
         else:
             store.add_assistant(s, ev.content or text)
-        audit.write(
-            "chat.done",
-            session_id=s.id,
-            model=ev.model,
-            stop_reason=ev.stop_reason,
-            **ev.usage.as_dict(),
-            cost_usd=round(usd, 6),
-            cost_estimated=estimated or None,
-            content=text,
-        )
-        await conn.send(
-            {
-                "type": "chat.done",
-                "session_id": s.id,
-                "stop_reason": ev.stop_reason,
-                "model": ev.model,
+        msg: dict[str, Any] = {
+            "type": "chat.done",
+            "session_id": s.id,
+            "stop_reason": ev.stop_reason,  # normalised: end_turn | max_tokens | refusal | ...
+            "model": ev.model,
+            "prompt_tokens": ev.usage.input_tokens,
+            "output_tokens": ev.usage.output_tokens,
+            "detail": ev.detail or _stop_detail(ev.stop_reason),
+        }
+        if paid:
+            usd, estimated = response_cost(ev.usage, ev.model, settings.prices, settings.llm.model)
+            today = costs.add(usd)
+            audit.write(
+                "chat.done",
+                session_id=s.id,
+                model=ev.model,
+                stop_reason=ev.stop_reason,
+                **ev.usage.as_dict(),
+                cost_usd=round(usd, 6),
+                cost_estimated=estimated or None,
+                content=text,
+            )
+            msg |= {
                 "usage": ev.usage.as_dict(),
                 "cost_usd": round(usd, 6),
                 "today_cost_usd": round(today, 6),
-                "detail": ev.detail or _stop_detail(ev.stop_reason),
             }
-        )
+        else:
+            audit.write(
+                "chat.done",
+                session_id=s.id,
+                model=ev.model,
+                stop_reason=ev.stop_reason,
+                done_reason=ev.done_reason,
+                prompt_tokens=ev.usage.input_tokens,
+                output_tokens=ev.usage.output_tokens,
+                tokens_per_s=ev.tokens_per_s,
+                content=text,
+            )
+            msg |= {"tokens_per_s": ev.tokens_per_s, "done_reason": ev.done_reason}
+        await conn.send(msg)
         await conn.send({"type": "state", "state": "idle", "session_id": s.id})
 
     async def _cancelled(conn: _Connection, s: Session, text: str) -> None:
@@ -299,18 +323,25 @@ def create_app(
         else:
             store.drop_last_user(s)
         audit.write("chat.cancel", session_id=s.id, model=provider.model, output_chars=len(text))
-        await conn.send(
-            {
-                "type": "chat.done",
-                "session_id": s.id,
-                "stop_reason": "cancelled",
-                "model": provider.model,
+        msg: dict[str, Any] = {
+            "type": "chat.done",
+            "session_id": s.id,
+            "stop_reason": "cancelled",
+            "model": provider.model,
+            "prompt_tokens": None,
+            "output_tokens": None,
+            "detail": "Stopped.",
+        }
+        if paid:
+            msg |= {
                 "usage": None,
                 "cost_usd": None,
                 "today_cost_usd": round(costs.today_usd, 6),
                 "detail": "Stopped. Tokens already generated are still billed but not counted.",
             }
-        )
+        else:
+            msg |= {"tokens_per_s": None, "done_reason": None}
+        await conn.send(msg)
         await conn.send({"type": "state", "state": "idle", "session_id": s.id})
 
     return app
@@ -318,7 +349,7 @@ def create_app(
 
 def _stop_detail(stop_reason: str | None) -> str | None:
     if stop_reason == "max_tokens":
-        return "Reply cut off at the max_tokens limit."
+        return "Reply cut off at the length limit (max_tokens / num_ctx)."
     if stop_reason in (None, "end_turn", "stop_sequence"):
         return None
     return f"Stopped for reason: {stop_reason}."

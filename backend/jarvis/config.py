@@ -1,9 +1,10 @@
 """Configuration: config/jarvis.toml, then config/jarvis.local.toml, then JARVIS_* env vars.
 
 Later sources override earlier ones. Nested fields use a double underscore in env
-vars, e.g. ``JARVIS_AUDIT__LOG_CONTENT=true``. Secrets never live here: the Claude
-credential is resolved by the ``anthropic`` SDK itself (``ant auth login`` profile or
-``ANTHROPIC_API_KEY``).
+vars, e.g. ``JARVIS_LLM__MODEL=qwen3:4b`` or ``JARVIS_AUDIT__LOG_CONTENT=true``.
+Secrets never live here. The default brain is a local Ollama model (ADR-0005) and needs
+none; the optional Claude provider's credential is resolved by the ``anthropic`` SDK
+itself (``ant auth login`` profile or ``ANTHROPIC_API_KEY``).
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ from __future__ import annotations
 import ipaddress
 import os
 from pathlib import Path
+from typing import Literal
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator
 from pydantic_settings import (
@@ -57,6 +60,49 @@ class AuditConfig(BaseModel):
     dir: Path = REPO_ROOT / "logs"
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+class LLMConfig(BaseModel):
+    """The brain. ``provider`` picks the implementation at startup (ADR-0005)."""
+
+    provider: Literal["ollama", "claude"] = "ollama"
+    # Model for the active provider, e.g. "qwen3:8b" (ollama) or "claude-opus-5-5" (claude).
+    model: str = "qwen3:8b"
+    # --- ollama ---
+    base_url: str = "http://127.0.0.1:11434"
+    think: bool = False
+    num_ctx: int = 8192
+    keep_alive: str = "10m"
+    request_timeout_s: float = 120.0
+    # --- claude (optional, dormant) ---
+    effort: str = "medium"
+    max_tokens: int = 16000
+
+    @field_validator("base_url")
+    @classmethod
+    def _loopback_base_url(cls, v: str) -> str:
+        u = urlparse(v)
+        if u.scheme not in ("http", "https") or not _is_loopback_host(u.hostname):
+            raise ValueError(
+                f"llm.base_url must be an http URL on a loopback address, got {v!r}; "
+                "JARVIS does not send chats to a remote model server"
+            )
+        return v.rstrip("/")
+
+    @property
+    def paid(self) -> bool:
+        return self.provider == "claude"
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="JARVIS_",
@@ -66,10 +112,9 @@ class Settings(BaseSettings):
 
     host: str = "127.0.0.1"
     port: int = 8765
-    model: str = "claude-opus-5-5"
-    effort: str = "medium"
-    max_tokens: int = 16000
+    llm: LLMConfig = Field(default_factory=LLMConfig)
     system_prompt_path: Path = REPO_ROOT / "config" / "system_prompt.md"
+    # Cost meter and daily cap apply only to a paid provider (llm.provider = "claude").
     prices: dict[str, ModelPrice] = Field(default_factory=_default_prices)
     daily_spend_cap_usd: float = 5.00
     allowed_origins: list[str] = Field(
@@ -83,13 +128,7 @@ class Settings(BaseSettings):
     @field_validator("host")
     @classmethod
     def _loopback_only(cls, v: str) -> str:
-        if v == "localhost":
-            return v
-        try:
-            ip = ipaddress.ip_address(v)
-        except ValueError as e:
-            raise ValueError(f"host must be a loopback address, got {v!r}") from e
-        if not ip.is_loopback:
+        if not _is_loopback_host(v):
             raise ValueError(
                 f"host must be a loopback address (127.0.0.1 or ::1), got {v!r}; "
                 "JARVIS never listens on the network"

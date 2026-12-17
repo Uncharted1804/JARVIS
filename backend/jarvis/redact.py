@@ -7,6 +7,9 @@ import re
 
 _PATTERNS = [
     (re.compile(r"sk-ant-[A-Za-z0-9_\-]+"), "sk-ant-[REDACTED]"),
+    # Safeguards for future providers (Phase 1 spec): generic sk- keys and GitHub tokens.
+    (re.compile(r"sk-(?!ant-\[REDACTED\])[A-Za-z0-9_\-]{16,}"), "sk-[REDACTED]"),
+    (re.compile(r"ghp_\w+"), "ghp_[REDACTED]"),
     (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=\-]+"), "Bearer [REDACTED]"),
     # The per-launch WebSocket token travels in the query string; keep it out of access logs.
     (re.compile(r"(?i)([?&]token=)[^&\s\"']+"), r"\1[REDACTED]"),

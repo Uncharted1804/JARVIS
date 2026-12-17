@@ -1,0 +1,179 @@
+"""OllamaProvider: streams one assistant turn from a local Ollama server (ADR-0005).
+
+Uses the official ``ollama`` library's ``AsyncClient``. Only loopback servers are
+allowed (enforced in config). Cancel closes the streaming HTTP response, which makes
+Ollama stop generating.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+import ollama
+
+from jarvis.brain.provider import (
+    BrainEvent,
+    Done,
+    Error,
+    Message,
+    ProviderHealth,
+    TextDelta,
+    Usage,
+)
+from jarvis.redact import redact
+
+log = logging.getLogger(__name__)
+
+_UNAVAILABLE_MSG = "Ollama isn't running. Start the Ollama app and try again."
+
+# Ollama's done_reason -> the Claude-style stop_reason the Bridge/UI already speak.
+_STOP_REASON = {"stop": "end_turn", "length": "max_tokens"}
+
+
+def model_missing_message(model: str) -> str:
+    return f"Model {model} isn't downloaded. Run: ollama pull {model}"
+
+
+def _with_tag(name: str) -> str:
+    return name if ":" in name else f"{name}:latest"
+
+
+def _text_of(content: Any) -> str:
+    """Flatten stored content (str or Claude-style blocks) to plain text for Ollama."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(
+            b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
+        )
+    return str(content)
+
+
+def tokens_per_second(eval_count: int | None, eval_duration_ns: int | None) -> float | None:
+    if not eval_count or not eval_duration_ns:
+        return None
+    return round(eval_count / (eval_duration_ns / 1e9), 1)
+
+
+def map_exception(e: BaseException, model: str) -> Error:
+    """Map library/transport exceptions to safe, actionable user-facing errors."""
+    if isinstance(e, ollama.ResponseError):
+        text = str(e.error).lower()
+        if e.status_code == 404 or ("model" in text and "not found" in text):
+            return Error("model_missing", model_missing_message(model))
+        return Error("llm_error", f"Ollama returned an error: {redact(str(e.error))[:200]}")
+    if isinstance(e, httpx.TimeoutException):
+        return Error("llm_timeout", "The local model took too long to respond. Try again.")
+    # Non-streaming calls raise the builtin ConnectionError; streaming ones raise httpx's.
+    if isinstance(e, (ConnectionError, httpx.ConnectError, httpx.RemoteProtocolError)):
+        return Error("llm_unavailable", _UNAVAILABLE_MSG)
+    return Error("llm_error", "Unexpected error from the local model. See the Bridge log.")
+
+
+class OllamaProvider:
+    name = "ollama"
+    paid = False
+
+    def __init__(
+        self,
+        *,
+        model: str,
+        system_prompt: str,
+        base_url: str = "http://127.0.0.1:11434",
+        think: bool = False,
+        num_ctx: int = 8192,
+        keep_alive: str = "10m",
+        request_timeout_s: float = 120.0,
+        client: ollama.AsyncClient | None = None,
+        health_client: ollama.AsyncClient | None = None,
+    ) -> None:
+        self.model = model
+        self.system_prompt = system_prompt
+        self.base_url = base_url
+        self.think = think
+        self.num_ctx = num_ctx
+        self.keep_alive = keep_alive
+        # kwargs are passed to httpx.AsyncClient; the read timeout bounds silence between
+        # chunks (first-token latency includes loading the model into VRAM).
+        self._client = client or ollama.AsyncClient(
+            host=base_url, timeout=httpx.Timeout(request_timeout_s, connect=5.0)
+        )
+        self._health_client = health_client or ollama.AsyncClient(
+            host=base_url, timeout=httpx.Timeout(3.0)
+        )
+
+    def _messages(self, messages: list[Message]) -> list[dict[str, str]]:
+        out = [{"role": "system", "content": self.system_prompt}]
+        out += [{"role": m["role"], "content": _text_of(m["content"])} for m in messages]
+        return out
+
+    async def health(self) -> ProviderHealth:
+        """Reachability + whether the model is pulled, via /api/tags (does not load it)."""
+        try:
+            listing = await self._health_client.list()
+        except Exception as e:
+            log.info("ollama health: unreachable (%s)", type(e).__name__)
+            return ProviderHealth(self.name, self.model, reachable=False, model_present=None)
+        names = {_with_tag(m.model or m.name or "") for m in listing.models}
+        present = _with_tag(self.model) in names
+        return ProviderHealth(self.name, self.model, reachable=True, model_present=present)
+
+    async def stream_chat(
+        self, messages: list[Message], *, cancel: asyncio.Event
+    ) -> AsyncIterator[BrainEvent]:
+        stream: AsyncIterator[ollama.ChatResponse] | None = None
+        final: ollama.ChatResponse | None = None
+        try:
+            stream = await self._client.chat(
+                model=self.model,
+                messages=self._messages(messages),
+                stream=True,
+                think=self.think,
+                keep_alive=self.keep_alive,
+                options={"num_ctx": self.num_ctx},
+            )
+            async for part in stream:
+                if cancel.is_set():
+                    return
+                # Thinking text (only when think=true) is never shown as the answer.
+                text = part.message.content if part.message else None
+                if text:
+                    yield TextDelta(text)
+                if part.done:
+                    final = part
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            err = map_exception(e, self.model)
+            log.warning("ollama request failed: %s (%s)", err.code, type(e).__name__)
+            yield err
+            return
+        finally:
+            # Close the HTTP response now (not at GC) so Ollama stops generating.
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                try:
+                    await aclose()
+                except Exception:
+                    log.debug("ollama stream close failed", exc_info=True)
+
+        if final is None:
+            if cancel.is_set():
+                return
+            yield Error("llm_error", "The local model ended the reply unexpectedly.")
+            return
+        yield Done(
+            usage=Usage(
+                input_tokens=final.prompt_eval_count or 0,
+                output_tokens=final.eval_count or 0,
+            ),
+            stop_reason=_STOP_REASON.get(final.done_reason or "", final.done_reason),
+            done_reason=final.done_reason,
+            model=final.model or self.model,
+            tokens_per_s=tokens_per_second(final.eval_count, final.eval_duration),
+        )

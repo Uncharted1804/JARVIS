@@ -3,6 +3,10 @@
 The client is built with no key argument, so the SDK resolves the credential itself
 (``ANTHROPIC_API_KEY`` / ``ANTHROPIC_AUTH_TOKEN`` env vars, then an ``ant auth login``
 profile). The credential value never passes through JARVIS code.
+
+Optional and dormant (ADR-0005): implemented and tested against a mocked transport, not
+verified live, not used by default. ``anthropic`` is an optional extra
+(``uv sync --extra claude``) and is imported lazily, so this module imports without it.
 """
 
 from __future__ import annotations
@@ -10,12 +14,13 @@ from __future__ import annotations
 import asyncio
 import logging
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import anthropic
-
-from jarvis.brain.provider import BrainEvent, Done, Error, Message, TextDelta, Usage
+from jarvis.brain.provider import BrainEvent, Done, Error, Message, ProviderHealth, TextDelta, Usage
 from jarvis.redact import redact
+
+if TYPE_CHECKING:
+    import anthropic
 
 log = logging.getLogger(__name__)
 
@@ -75,6 +80,8 @@ def _usage_from(u: Any) -> Usage:
 
 def map_exception(e: BaseException) -> Error:
     """Map SDK exceptions to safe, user-facing errors (most specific first)."""
+    import anthropic
+
     if isinstance(e, TypeError) and "Could not resolve authentication method" in str(e):
         return Error("no_credential", _NO_CREDENTIAL_MSG)
     if isinstance(e, anthropic.CredentialsError):
@@ -104,6 +111,9 @@ def map_exception(e: BaseException) -> Error:
 
 
 class ClaudeProvider:
+    name = "claude"
+    paid = True
+
     def __init__(
         self,
         *,
@@ -121,15 +131,29 @@ class ClaudeProvider:
 
     def _get_client(self) -> anthropic.AsyncAnthropic:
         if self._client is None:
+            import anthropic
+
             self._client = anthropic.AsyncAnthropic()
         return self._client
 
     def credential_present(self) -> bool:
         try:
+            import anthropic
+
             c = anthropic.AsyncAnthropic()
         except Exception:
             return False
         return bool(c.api_key or c.auth_token or getattr(c, "credentials", None))
+
+    async def health(self) -> ProviderHealth:
+        # No network call: reachability and model access are only known on a real request.
+        return ProviderHealth(
+            self.name,
+            self.model,
+            reachable=None,
+            model_present=None,
+            credential_present=self.credential_present(),
+        )
 
     def _request(self, messages: list[Message]) -> dict[str, Any]:
         return {

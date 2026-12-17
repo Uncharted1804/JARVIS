@@ -1,16 +1,21 @@
-"""ClaudeProvider through the real SDK, against a mocked HTTP transport (no network)."""
+"""ClaudeProvider through the real SDK, against a mocked HTTP transport (no network).
+
+The Claude provider is optional and dormant (ADR-0005). These tests skip cleanly unless
+the extra is installed: `uv sync --extra claude`.
+"""
 
 from __future__ import annotations
 
 import asyncio
 import json
 
-import anthropic
-import httpx2
 import pytest
 
-from jarvis.brain.claude import ClaudeProvider
-from jarvis.brain.provider import Done, Error, TextDelta
+anthropic = pytest.importorskip("anthropic")
+httpx2 = pytest.importorskip("httpx2")
+
+from jarvis.brain.claude import ClaudeProvider, map_exception  # noqa: E402
+from jarvis.brain.provider import Done, Error, TextDelta  # noqa: E402
 
 
 def _sse(events: list[dict]) -> bytes:
@@ -189,3 +194,27 @@ async def test_cancel_stops_stream() -> None:
             cancel.set()
     assert len(got) == 3
     assert not any(isinstance(e, Done) for e in got)
+
+
+def test_missing_credential_maps_to_clear_error() -> None:
+    err = map_exception(TypeError("Could not resolve authentication method. Expected one of"))
+    assert err.code == "no_credential"
+    assert "ant auth login" in err.message
+
+
+async def test_credential_check_and_health_without_network(monkeypatch, tmp_path) -> None:
+    for var in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(tmp_path))  # empty: no profile
+    p = ClaudeProvider(model="claude-opus-5-5", effort="medium", max_tokens=10, system_prompt="x")
+    assert p.credential_present() is False
+    h = await p.health()
+    assert h.as_dict() == {
+        "provider": "claude",
+        "model": "claude-opus-5-5",
+        "reachable": None,
+        "model_present": None,
+        "credential_present": False,
+    }
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-fake")
+    assert p.credential_present() is True

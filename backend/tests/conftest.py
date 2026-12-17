@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from jarvis.app import create_app
-from jarvis.brain.provider import BrainEvent, Done, Message, TextDelta, Usage
+from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
 from jarvis.config import AuditConfig, Settings
 
 TOKEN = "test-token-not-a-secret"
@@ -16,9 +16,11 @@ ORIGIN = "http://127.0.0.1:5173"
 
 
 class FakeProvider:
-    """No network, no cost. Streams canned deltas; can be made slow for cancel tests."""
+    """No network, no cost. Streams canned deltas; can be made slow for cancel tests.
 
-    model = "claude-opus-5-5"
+    Behaves like the local Ollama provider by default; ``paid=True`` makes it behave like
+    the Claude provider (cost meter and daily cap apply).
+    """
 
     def __init__(
         self,
@@ -27,7 +29,13 @@ class FakeProvider:
         usage: Usage | None = None,
         stop_reason: str = "end_turn",
         events: list[BrainEvent] | None = None,
+        paid: bool = False,
     ) -> None:
+        self.paid = paid
+        self.name = "claude" if paid else "ollama"
+        self.model = "claude-opus-5-5" if paid else "qwen3:8b"
+        self.reachable = True
+        self.model_present = True
         self.deltas = deltas if deltas is not None else ["Good ", "evening, ", "sir."]
         self.delay = delay
         self.usage = usage or Usage(input_tokens=1000, output_tokens=100)
@@ -36,8 +44,17 @@ class FakeProvider:
         self.calls: list[list[Message]] = []
         self.has_credential = True
 
-    def credential_present(self) -> bool:
-        return self.has_credential
+    async def health(self) -> ProviderHealth:
+        if self.paid:
+            return ProviderHealth(
+                self.name, self.model, None, None, credential_present=self.has_credential
+            )
+        return ProviderHealth(
+            self.name,
+            self.model,
+            self.reachable,
+            self.model_present if self.reachable else None,
+        )
 
     async def stream_chat(
         self, messages: list[Message], *, cancel: asyncio.Event
@@ -57,7 +74,9 @@ class FakeProvider:
             usage=self.usage,
             stop_reason=self.stop_reason,
             model=self.model,
-            content=[{"type": "text", "text": "".join(self.deltas)}],
+            content=[{"type": "text", "text": "".join(self.deltas)}] if self.paid else [],
+            tokens_per_s=None if self.paid else 42.5,
+            done_reason=None if self.paid else "stop",
         )
 
 

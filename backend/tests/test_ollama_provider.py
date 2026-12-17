@@ -1,0 +1,307 @@
+"""OllamaProvider through the real `ollama` library, against a mocked httpx transport.
+
+No Ollama server needed: `ollama.AsyncClient(host, **kwargs)` forwards kwargs to
+`httpx.AsyncClient`, so a `MockTransport` sees exactly what the library would send.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+
+import httpx
+import ollama
+import pytest
+
+from jarvis.brain.factory import ProviderConfigError, make_provider
+from jarvis.brain.ollama_provider import OllamaProvider, map_exception, tokens_per_second
+from jarvis.brain.provider import Done, Error, TextDelta
+from jarvis.config import Settings
+
+
+def _ndjson(chunks: list[dict]) -> bytes:
+    return "".join(json.dumps(c) + "\n" for c in chunks).encode()
+
+
+def _chunks(parts: list[str], *, thinking: list[str] | None = None, done_reason: str = "stop"):
+    out = []
+    for t in thinking or []:
+        out.append(
+            {
+                "model": "qwen3:8b",
+                "message": {"role": "assistant", "content": "", "thinking": t},
+                "done": False,
+            }
+        )
+    for p in parts:
+        out.append(
+            {"model": "qwen3:8b", "message": {"role": "assistant", "content": p}, "done": False}
+        )
+    out.append(
+        {
+            "model": "qwen3:8b",
+            "message": {"role": "assistant", "content": ""},
+            "done": True,
+            "done_reason": done_reason,
+            "prompt_eval_count": 57,
+            "prompt_eval_duration": 20_000_000,
+            "eval_count": 120,
+            "eval_duration": 2_000_000_000,
+            "total_duration": 2_100_000_000,
+        }
+    )
+    return out
+
+
+def _provider(handler, **kw) -> OllamaProvider:
+    client = ollama.AsyncClient(
+        host="http://127.0.0.1:11434", transport=httpx.MockTransport(handler)
+    )
+    return OllamaProvider(
+        model=kw.pop("model", "qwen3:8b"),
+        system_prompt="You are JARVIS.",
+        client=client,
+        health_client=client,
+        **kw,
+    )
+
+
+def _stream_handler(chunks, seen: dict | None = None):
+    def handler(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen["path"] = request.url.path
+            seen["body"] = json.loads(request.content)
+        return httpx.Response(
+            200, headers={"content-type": "application/x-ndjson"}, content=_ndjson(chunks)
+        )
+
+    return handler
+
+
+async def _collect(p: OllamaProvider, cancel: asyncio.Event | None = None) -> list:
+    history = [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": [{"type": "text", "text": "Hello."}]},
+        {"role": "user", "content": "again"},
+    ]
+    return [ev async for ev in p.stream_chat(history, cancel=cancel or asyncio.Event())]
+
+
+# ---- streaming -------------------------------------------------------------------------
+
+
+async def test_request_shape_streaming_and_done_metrics() -> None:
+    seen: dict = {}
+    p = _provider(_stream_handler(_chunks(["Good ", "evening, ", "sir."]), seen))
+    events = await _collect(p)
+
+    assert seen["path"] == "/api/chat"
+    body = seen["body"]
+    assert body["model"] == "qwen3:8b"
+    assert body["stream"] is True
+    assert body["think"] is False
+    assert body["keep_alive"] == "10m"
+    assert body["options"] == {"num_ctx": 8192}
+    # system prompt first; stored block content flattened to text
+    assert body["messages"] == [
+        {"role": "system", "content": "You are JARVIS."},
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "content": "Hello."},
+        {"role": "user", "content": "again"},
+    ]
+
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["Good ", "evening, ", "sir."]
+    done = events[-1]
+    assert isinstance(done, Done)
+    assert done.usage.input_tokens == 57 and done.usage.output_tokens == 120
+    assert done.tokens_per_s == pytest.approx(60.0)  # 120 tokens / 2.0 s
+    assert done.done_reason == "stop" and done.stop_reason == "end_turn"
+    assert done.model == "qwen3:8b"
+    assert done.content == []  # stored as plain text by the Bridge
+
+
+async def test_length_done_reason_maps_to_max_tokens() -> None:
+    p = _provider(_stream_handler(_chunks(["cut"], done_reason="length")))
+    done = (await _collect(p))[-1]
+    assert done.stop_reason == "max_tokens" and done.done_reason == "length"
+
+
+async def test_thinking_text_is_never_part_of_the_answer() -> None:
+    p = _provider(
+        _stream_handler(_chunks(["The answer."], thinking=["secret ", "reasoning"])), think=True
+    )
+    events = await _collect(p)
+    deltas = "".join(e.text for e in events if isinstance(e, TextDelta))
+    assert deltas == "The answer."
+    assert "reasoning" not in deltas
+
+
+def test_tokens_per_second_math() -> None:
+    assert tokens_per_second(120, 2_000_000_000) == 60.0
+    assert tokens_per_second(1, 3_000_000_000) == 0.3
+    assert tokens_per_second(0, 1_000) is None
+    assert tokens_per_second(10, 0) is None
+    assert tokens_per_second(None, None) is None
+
+
+async def test_cancel_stops_iteration_and_closes_stream() -> None:
+    p = _provider(_stream_handler(_chunks([f"w{i} " for i in range(200)])))
+    cancel = asyncio.Event()
+    got = []
+    async for ev in p.stream_chat([{"role": "user", "content": "hi"}], cancel=cancel):
+        got.append(ev)
+        if len(got) == 3:
+            cancel.set()
+    assert len(got) == 3
+    assert not any(isinstance(e, (Done, Error)) for e in got)
+
+
+async def test_task_cancellation_propagates_and_closes() -> None:
+    gate = asyncio.Event()
+
+    async def slow_body():
+        yield _ndjson(_chunks(["first "])[:1])
+        await gate.wait()  # never set: a model that keeps "thinking"
+        yield b""
+
+    def handler(request):
+        return httpx.Response(
+            200, headers={"content-type": "application/x-ndjson"}, content=slow_body()
+        )
+
+    p = _provider(handler)
+    got: list = []
+
+    async def consume():
+        async for ev in p.stream_chat([{"role": "user", "content": "hi"}], cancel=asyncio.Event()):
+            got.append(ev)
+
+    t = asyncio.create_task(consume())
+    for _ in range(100):
+        if got:
+            break
+        await asyncio.sleep(0.01)
+    t.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(t, timeout=2)
+    assert [e.text for e in got] == ["first "]
+
+
+# ---- error mapping ---------------------------------------------------------------------
+
+
+async def _single_error(handler, **kw) -> Error:
+    events = await _collect(_provider(handler, **kw))
+    assert len(events) == 1 and isinstance(events[0], Error), events
+    return events[0]
+
+
+async def test_unreachable_maps_to_llm_unavailable() -> None:
+    def handler(request):
+        raise httpx.ConnectError("connection refused")
+
+    err = await _single_error(handler)
+    assert err.code == "llm_unavailable"
+    assert err.message == "Ollama isn't running. Start the Ollama app and try again."
+
+
+async def test_model_not_found_maps_to_model_missing() -> None:
+    def handler(request):
+        return httpx.Response(404, json={"error": "model 'does-not-exist' not found"})
+
+    err = await _single_error(handler, model="does-not-exist")
+    assert err.code == "model_missing"
+    assert err.message == "Model does-not-exist isn't downloaded. Run: ollama pull does-not-exist"
+
+
+async def test_timeout_maps_to_llm_timeout() -> None:
+    def handler(request):
+        raise httpx.ReadTimeout("slow")
+
+    assert (await _single_error(handler)).code == "llm_timeout"
+
+
+async def test_server_error_maps_to_llm_error_without_internals() -> None:
+    def handler(request):
+        return httpx.Response(500, json={"error": "CUDA out of memory sk-testABCDEFGHIJKLMNOP"})
+
+    err = await _single_error(handler)
+    assert err.code == "llm_error"
+    assert "sk-testABCDEFGHIJKLMNOP" not in err.message
+    assert "Traceback" not in err.message
+
+
+async def test_error_inside_stream_maps_to_llm_error() -> None:
+    def handler(request):
+        return httpx.Response(
+            200,
+            headers={"content-type": "application/x-ndjson"},
+            content=_ndjson([{"error": "runner crashed"}]),
+        )
+
+    assert (await _single_error(handler)).code == "llm_error"
+
+
+def test_map_exception_builtin_connection_error() -> None:
+    assert map_exception(ConnectionError("x"), "qwen3:8b").code == "llm_unavailable"
+    assert map_exception(RuntimeError("x"), "qwen3:8b").code == "llm_error"
+
+
+# ---- health ----------------------------------------------------------------------------
+
+
+def _tags_handler(names: list[str]):
+    def handler(request):
+        assert request.url.path == "/api/tags"  # never /api/chat or /api/generate
+        return httpx.Response(200, json={"models": [{"name": n, "model": n} for n in names]})
+
+    return handler
+
+
+async def test_health_model_present() -> None:
+    h = await _provider(_tags_handler(["qwen3:8b", "llama3.1:latest"])).health()
+    assert h.as_dict() == {
+        "provider": "ollama",
+        "model": "qwen3:8b",
+        "reachable": True,
+        "model_present": True,
+    }
+
+
+async def test_health_model_missing_and_latest_tag() -> None:
+    assert (await _provider(_tags_handler(["llama3.1:latest"])).health()).model_present is False
+    p = _provider(_tags_handler(["llama3.1:latest"]), model="llama3.1")
+    assert (await p.health()).model_present is True
+
+
+async def test_health_unreachable() -> None:
+    def handler(request):
+        raise httpx.ConnectError("refused")
+
+    h = await _provider(handler).health()
+    assert h.reachable is False and h.model_present is None
+
+
+# ---- factory ---------------------------------------------------------------------------
+
+
+def test_factory_default_is_ollama() -> None:
+    p = make_provider(Settings())
+    assert isinstance(p, OllamaProvider)
+    assert p.name == "ollama" and p.paid is False and p.model == "qwen3:8b"
+
+
+def test_factory_claude_requires_claude_model() -> None:
+    with pytest.raises(ProviderConfigError):
+        make_provider(Settings(llm={"provider": "claude", "model": "qwen3:8b"}))
+
+
+def test_factory_claude() -> None:
+    s = Settings(llm={"provider": "claude", "model": "claude-opus-5-5"})
+    if importlib.util.find_spec("anthropic") is None:
+        with pytest.raises(ProviderConfigError, match="uv sync --extra claude"):
+            make_provider(s)
+    else:
+        p = make_provider(s)
+        assert p.name == "claude" and p.paid is True

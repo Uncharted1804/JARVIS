@@ -5,11 +5,16 @@ description = "JARVIS Bridge: local backend for a personal AI assistant"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "anthropic>=2.22.0",
     "fastapi>=0.168.1",
+    "ollama>=0.6.5",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
     "uvicorn[standard]>=0.58.0",
+]
+
+[project.optional-dependencies]
+claude = [
+    "anthropic>=2.22.0",
 ]
 
 [build-system]

@@ -29,15 +29,24 @@ def main() -> int:
         return 2
 
     from jarvis.app import create_app
+    from jarvis.brain.factory import ProviderConfigError
 
     try:
         app = create_app(settings)
+    except ProviderConfigError as e:
+        log.error("config error: %s", e)
+        log.error("refusing to start")
+        return 2
     except OSError as e:
         log.error("could not load system prompt: %s", e)
         return 2
 
     log.info(
-        "JARVIS Bridge on http://%s:%d (model %s)", settings.host, settings.port, settings.model
+        "JARVIS Bridge on http://%s:%d (provider %s, model %s)",
+        settings.host,
+        settings.port,
+        settings.llm.provider,
+        settings.llm.model,
     )
     # log_config=None keeps our handlers (and the redaction filter) for uvicorn's loggers.
     uvicorn.run(app, host=settings.host, port=settings.port, log_config=None, ws_max_size=1_048_576)

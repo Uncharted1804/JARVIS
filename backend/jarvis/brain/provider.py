@@ -13,6 +13,7 @@ Message = dict[str, Any]
 
 @dataclass(frozen=True)
 class Usage:
+    # For Ollama: input_tokens = prompt_eval_count, output_tokens = eval_count.
     input_tokens: int = 0
     output_tokens: int = 0
     cache_read_input_tokens: int = 0
@@ -37,12 +38,18 @@ class TextDelta:
 @dataclass(frozen=True)
 class Done:
     usage: Usage
+    # Normalised stop reason: end_turn | max_tokens | refusal | ... (Claude vocabulary).
     stop_reason: str | None
     model: str
     # Assistant content to store in history (already safe to send back to the API).
+    # Empty means "store the streamed text as a plain string".
     content: list[dict[str, Any]] = field(default_factory=list)
     # Extra human-readable detail for non-normal stop reasons (e.g. refusal category).
     detail: str | None = None
+    # Generation speed (output tokens / generation seconds), when the provider reports it.
+    tokens_per_s: float | None = None
+    # The provider's raw stop reason when it differs in vocabulary (Ollama: stop | length).
+    done_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -54,8 +61,31 @@ class Error:
 BrainEvent = TextDelta | Done | Error
 
 
-class LLMProvider(Protocol):
+@dataclass(frozen=True)
+class ProviderHealth:
+    provider: str
     model: str
+    # None = not checked for this provider (e.g. Claude: no network call in /health).
+    reachable: bool | None
+    model_present: bool | None
+    credential_present: bool | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        d: dict[str, Any] = {
+            "provider": self.provider,
+            "model": self.model,
+            "reachable": self.reachable,
+            "model_present": self.model_present,
+        }
+        if self.credential_present is not None:
+            d["credential_present"] = self.credential_present
+        return d
+
+
+class LLMProvider(Protocol):
+    name: str  # "ollama" | "claude"
+    model: str
+    paid: bool  # True: cost meter and daily spend cap apply
 
     def stream_chat(
         self, messages: list[Message], *, cancel: asyncio.Event
@@ -63,6 +93,6 @@ class LLMProvider(Protocol):
         """Stream one assistant turn. Must stop promptly once ``cancel`` is set."""
         ...
 
-    def credential_present(self) -> bool:
-        """Whether a credential can be resolved, without a network call or exposing it."""
+    async def health(self) -> ProviderHealth:
+        """Cheap status check: no generation, no model load, no secret values."""
         ...
