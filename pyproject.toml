@@ -9,8 +9,10 @@ dependencies = [
     "faster-whisper>=1.2.1",
     "kokoro-onnx>=0.6.1",
     "ollama>=0.6.5",
+    "openwakeword>=0.6.0",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
+    "pynput>=1.8.2",
     "sounddevice>=0.5.6",
     "uvicorn[standard]>=0.58.0",
 ]
@@ -28,6 +30,11 @@ voice-gpu = [
 [build-system]
 requires = ["uv_build>=0.9,<0.20"]
 build-backend = "uv_build"
+
+[tool.uv]
+# openwakeword 0.6.0 requires tflite-runtime on Linux, which has no wheels for
+# Python >= 3.12. JARVIS runs openWakeWord with ONNX only, so drop it everywhere.
+override-dependencies = ["tflite-runtime ; sys_platform == 'linux' and sys_platform != 'linux'"]
 
 [tool.uv.build-backend]
 module-name = "jarvis"
