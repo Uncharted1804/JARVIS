@@ -1,6 +1,6 @@
 # JARVIS Architecture (v0.1, Phase 0 draft)
 
-Status: **proposed**, pending the Windows environment audit. Anything marked
+Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Anything marked
 _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
 
 ## 1. Shape of the system
@@ -20,8 +20,8 @@ _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
  │                     ┌────────────────────────┘             └──────────┐      │
  │                     ▼                                                 ▼      │
  │        The Brain (provider interface)                      Tools / capabilities│
- │        ClaudeProvider → Anthropic API (cloud)              fs, shell, apps,   │
- │        (later: local provider via Ollama, only if useful)  browser, UIA, MCP  │
+ │        OllamaProvider → 127.0.0.1:11434 (local, Phase 1)   fs, shell, apps,   │
+ │        (later, optional: ClaudeProvider for hard tasks)    browser, UIA, MCP  │
  │                                                                              │
  │        Voice pipeline (P2, local by default):                                │
  │        mic → wake word → VAD → STT → Bridge → TTS → speaker                  │
@@ -45,7 +45,11 @@ for no gain. See ADR-0002.
 The frontend is TypeScript/React because that is where the UI ecosystem
 (Three.js via react-three-fiber, Framer Motion) lives.
 
-## 3. The Brain: which Claude surface
+## 3. The Brain
+
+**Phase 1 decision (ADR-0005): local model via Ollama, default `qwen3:8b`, zero cost, no data leaves the laptop.** The analysis below of Claude surfaces is kept for when a Claude provider is added for harder tasks.
+
+### Claude surfaces (reference)
 
 There are four ways to put Claude behind JARVIS. They differ in who owns the
 agent loop and how you pay.
@@ -61,7 +65,7 @@ Important consequence: **your Claude Pro/Max subscription cannot power the
 JARVIS runtime.** JARVIS needs a Claude Console (API) account. Building
 JARVIS *with* Claude Code can still use your subscription.
 
-Model defaults (configurable in `config/jarvis.toml`, not hard-coded):
+Claude model prices if/when a Claude provider is added:
 
 | Role | Model | Price in/out per 1M tokens (Dec 2026) |
 |---|---|---|
@@ -72,12 +76,11 @@ Model defaults (configurable in `config/jarvis.toml`, not hard-coded):
 Rough cost: a chat turn of ~3K input + ~500 output tokens on Opus 5.5 is
 about $0.022. 100 such turns a day is ~$2.20/day before prompt caching, which
 cuts repeated system-prompt cost substantially. Agentic tasks with many tool
-calls cost several times more per task. Cost tracking (from `response.usage`)
-is built in from Phase 1.
+calls cost several times more per task. Phase 1 shows token counts and tokens/second instead of dollars.
 
-Provider abstraction: a thin `LLMProvider` protocol (`stream_chat(messages,
-tools) -> AsyncIterator[Event]`) with one implementation. No second
-implementation until there is a real use case (ADR-0003).
+Provider abstraction: a thin `LLMProvider` protocol (`stream_chat(messages)
+-> AsyncIterator[Event]`) with one implementation (`OllamaProvider`) in
+Phase 1. A second implementation is added only when there is a real use case.
 
 ## 4. Bridge protocol (Phase 1)
 
@@ -86,7 +89,7 @@ implementation until there is a real use case (ADR-0003).
 - WebSocket `/ws?token=…`: one connection per UI. Messages are JSON with a
   `type` field and a schema version.
   - client → server: `chat.send {session_id, text}`, `chat.cancel {session_id}`
-  - server → client: `chat.delta {text}`, `chat.done {usage, cost_usd}`,
+  - server → client: `chat.delta {text}`, `chat.done {usage, tokens_per_s}`,
     `chat.error {code, message}`, `state {idle|thinking|speaking|executing|error}`
 - Binding: `127.0.0.1` only. A random token is generated per launch, written
   to a user-only file, and handed to the UI by the launcher. Origin header is

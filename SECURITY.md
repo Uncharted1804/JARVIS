@@ -55,15 +55,16 @@ request tools; the engine decides.
 
 ### Secrets
 - Never in source, `.env.example`, logs, memory, or the UI.
-- Preferred: `ant auth login` profile or env var `ANTHROPIC_API_KEY` set in the
-  user environment; later Windows Credential Manager via `keyring`.
+- Phase 1 needs no credential (local Ollama). Future cloud keys: user-scope
+  environment variable, later Windows Credential Manager via `keyring`.
+- Ollama's server must stay on loopback: `OLLAMA_HOST` unset or `127.0.0.1`.
 - Log redaction filter for key patterns (`sk-ant-…`, `ghp_…`, bearer tokens).
 - Secret scanning: `gitleaks` pre-commit hook + GitHub secret scanning.
 
 ### Data leaving the laptop
 | Data | Leaves? | To whom |
 |---|---|---|
-| Chat text, tool results sent to the model | Yes | Anthropic API |
+| Chat text, tool results sent to the model | No in Phase 1 (local Ollama). Yes, to Anthropic, only if a Claude provider is enabled later | — |
 | Raw microphone audio | No (local STT by default) | — |
 | Screenshots | Only if a computer-use step sends them to the model (L2 in Phase 3) | Anthropic API |
 | Memory DB, audit logs | No | — |

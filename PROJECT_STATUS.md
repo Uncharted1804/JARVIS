@@ -3,24 +3,24 @@
 _Last updated: 2026-12-17_
 
 ## Current phase
-Phase 0: environment audit and architecture.
+Phase 1: working foundation (not started).
 
 ## Done (verified)
-- Laptop environment audit (2026-12-17), see `docs/ENVIRONMENT_AUDIT.md`.
+- Phase 0: laptop environment audit (2026-12-17), see `docs/ENVIRONMENT_AUDIT.md`; architecture, security model, roadmap, ADR-0001..0005 reviewed.
 
-## Done (drafted, not verified)
-- Architecture, security model, roadmap, integration registry, suggestions backlog, ADR-0001..0004.
+## Decisions since Phase 0
+- ADR-0005: local Ollama (`qwen3:8b`) is the Phase 1 brain; no API key or cost.
 
 ## Next step
-Resolve the blockers below, then start Phase 1.
+Run `prompts/PHASE1_FOUNDATION_PROMPT.md` in Claude Code.
 
 ## Blockers / needs from you
-- Claude Console account + credential for the JARVIS runtime (`ANTHROPIC_API_KEY` not set, `ant` CLI not installed).
 - Install `uv` (https://docs.astral.sh/uv/getting-started/installation/).
-- Note: bare `python` resolves to 3.11; Phase 1 must use uv / `py -3.13`, not bare `python`.
+- Start Ollama and `ollama pull qwen3:8b`.
+- Note: bare `python` resolves to 3.11; Phase 1 must use uv, not bare `python`.
 
 ## Known issues
 - None.
 
 ## GitHub status
-- Private repo `Uncharted1804/JARVIS`, `main` has the Phase 0 docs commit.
+- Private repo `Uncharted1804/JARVIS`, `main` up to date with Phase 0.
