@@ -65,9 +65,27 @@ request tools; the engine decides.
 | Data | Leaves? | To whom |
 |---|---|---|
 | Chat text, tool results sent to the model | No in Phase 1 (local Ollama). Yes, to Anthropic, only if a Claude provider is enabled later | — |
-| Raw microphone audio | No (local STT by default) | — |
+| Raw microphone audio | No: local STT (faster-whisper); only the transcript text reaches the brain | — |
+| Spoken replies | No: local TTS (Kokoro) | — |
 | Screenshots | Only if a computer-use step sends them to the model (L2 in Phase 3) | Anthropic API |
 | Memory DB, audit logs | No | — |
+
+### Microphone and audio (Phase 2a)
+- The mic is opened only while push-to-talk is held: between `voice.ptt_start`
+  and `voice.ptt_stop`, capped at `voice.max_record_s` (30 s). Releasing the
+  button or Space, leaving the button, the window losing focus, or the WebSocket
+  closing all close it. There is no always-on capture in 2a. The reactor and the
+  mic button turn green while it is open.
+- Audio is kept in memory only for one utterance and is never written to disk;
+  no recordings, no audio cache. A test checks that no audio files are created.
+- The audit log records `voice.listen`, `voice.transcribed` (chars, STT ms,
+  audio length, device), `voice.spoken` (chars, audio length, first-audio ms) and
+  `voice.stopped`, never transcript text unless `audit.log_content = true`.
+- Model files are downloaded only by `scripts/fetch-voice-models.ps1`, from
+  pinned official URLs, and checked against published hashes (ADR-0006). The
+  Bridge never downloads at runtime.
+- A push-to-talk press comes from the page, which needs the session token;
+  other local processes cannot open the mic through the Bridge.
 
 ### Wake word ≠ identity
 Wake-word detection does not authenticate the speaker. Voice can never approve

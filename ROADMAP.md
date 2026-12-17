@@ -7,8 +7,8 @@ test has been run and the evidence reviewed.
 |---|---|---|---|
 | 0 | Environment audit, architecture, docs | Audit report reviewed; stack confirmed; repo bootstrapped | **Done** (2026-12-17) |
 | 1 | Working foundation: Python Bridge, React shell, local LLM (Ollama) streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed reply from the local model; cancel works; tests pass | **Done** (2026-12-17, PR #1) |
-| 2a | Voice loop: push-to-talk (button + in-page hotkey), local STT (faster-whisper), local TTS (Kokoro), stop speaking, voice/text mode | Hold to talk, hear the reply, stop it | **Next** |
-| 2b | Wake word "Hey JARVIS", barge-in, global hotkey, always-on privacy indicator | Say the wake word, speak, interrupt mid-reply | Not started |
+| 2a | Voice loop: push-to-talk (button + in-page hotkey), local STT (faster-whisper), local TTS (Kokoro), stop speaking, voice/text mode | Hold to talk, hear the reply, stop it | **Built, in review** (branch `feat/phase2a-voice-loop`); needs a test on your own voice |
+| 2b | Wake word "Hey JARVIS", VAD barge-in while speaking, global hotkey outside the page, always-on privacy indicator, streaming STT if latency needs it | Say the wake word, speak, interrupt mid-reply | Not started |
 | 3 | Controlled computer operation + permission engine + approval UI + audit log | A safe multi-step task completes and is verified; an L2 action blocks until approved | Not started |
 | 4 | Memory (SQLite, FTS5; vectors only if justified), inspect/edit/delete | Retrieve a saved preference across sessions | Not started |
 | 5 | MCP framework, capability registry, GitHub, research, Google Workspace | Detect a missing integration, guide setup, verify it | Not started |

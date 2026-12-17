@@ -1,6 +1,6 @@
 # JARVIS Architecture (v0.1, Phase 0 draft)
 
-Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Section 4 reflects the built protocol. Anything marked
+Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Section 4 reflects the built protocol; section 6 the Phase 2a voice loop as built (ADR-0006). Anything marked
 _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
 
 ## 1. Shape of the system
@@ -101,7 +101,9 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
 
 - HTTP:
   - `GET /health` (no auth): `{status, version, uptime_s, llm: {provider, model,
-    reachable, model_present}}`. For Ollama, `reachable`/`model_present` come
+    reachable, model_present}, voice: {enabled, stt: {model, device, loaded}, tts:
+    {voice, loaded}, models_present}}` (`stt.device` is the configured value until
+    the model loads, then the device actually used). For Ollama, `reachable`/`model_present` come
     from `/api/tags` (`model_present` is `null` when unreachable). For Claude
     both are `null` and `llm.credential_present` (bool) is added: the SDK is
     asked whether it can resolve a credential; no network call, no value.
@@ -114,12 +116,21 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
   non-allowlisted `Origin` → close `4403` (the socket is accepted first so the
   client sees the code). Every server message carries `"v": 1`.
   - client → server (validated with pydantic; text capped at `max_input_chars`):
-    `chat.send {session_id, text}`, `chat.cancel {session_id}`
+    `chat.send {session_id, text}`, `chat.cancel {session_id}` (also stops speech);
+    voice (Phase 2a): `voice.ptt_start {session_id}`, `voice.ptt_stop {session_id}`,
+    `voice.stop_speaking` (audio only; the text keeps streaming), `voice.mode {mode:
+    voice|text}` (only `voice` mode speaks replies; the Face sends it on every connect)
   - server → client:
     - `hello {model, provider, paid}` on connect, plus `today_cost_usd,
       daily_cap_usd` when `paid`
-    - `state {state: idle|thinking|speaking|error, session_id?}`
+    - `state {state: idle|listening|transcribing|thinking|speaking|error, session_id?}`
       (`executing` arrives with tools in Phase 3)
+    - voice: `voice.transcript {session_id, text, stt_ms, audio_s}` (empty `text` =
+      nothing understood, no chat request), `voice.speaking {active, session_id,
+      release_to_audio_ms?}`, `voice.level {rms}` (≤ 12 Hz while listening or
+      speaking), `voice.error {session_id, code, message}` with codes
+      `mic_unavailable`, `stt_failed`, `voice_models_missing`, `tts_failed`,
+      `voice_disabled`
     - `chat.delta {session_id, text}`
     - `chat.done {session_id, stop_reason, model, prompt_tokens, output_tokens, detail, …}`
       - Ollama adds `tokens_per_s` and `done_reason`; Claude adds `usage`,
@@ -188,21 +199,51 @@ Config note: the Phase 1 spec names `chat.max_input_chars` /
 | Memory | SQLite (`data/jarvis.db`, git-ignored), FTS5 first, vectors only if needed | 4 |
 | Task state | Same SQLite DB | 6 |
 
-## 6. Voice (Phase 2, audit-dependent)
+## 6. Voice (Phase 2a as built; 2b planned)
 
-Default plan is local-first, so audio never leaves the laptop until text is
-sent to Claude:
+Everything runs on the laptop: audio never leaves it, and only the transcript
+text goes to the brain. Decisions and measurements: ADR-0006.
 
-| Stage | Primary | Fallback / alternative | Notes |
-|---|---|---|---|
-| Wake word | openWakeWord, pretrained `hey_jarvis` | Picovoice Porcupine (built-in "Jarvis" keyword, needs free AccessKey) | openWakeWord's last release is v0.6.0 (Feb 2024) and its pretrained models are CC BY-NC-SA 4.0, fine for personal non-commercial use. On Windows it runs ONNX only. |
-| VAD | Silero VAD (bundled with faster-whisper) | webrtcvad | |
-| STT | faster-whisper 1.2.x (`small`/`medium` on GPU, `base`/`small` int8 on CPU) | Deepgram streaming (cloud, paid, lower latency) | GPU needs CUDA 12 + cuDNN 9. Indian English accuracy to be tested on your voice, not assumed. |
-| TTS | kokoro-onnx 0.6.x (MIT code, Apache-2.0 model, ~80 MB quantized) | ElevenLabs (cloud, paid) | |
-| Barge-in | Wake word / VAD while speaking stops playback immediately | | |
+```
+hold mic / Space ──voice.ptt_start──► Recorder (sounddevice, 16 kHz mono, ≤ max_record_s)
+release ─────────voice.ptt_stop───► faster-whisper small (GPU float16, VAD on)
+                                       │ transcript (text only)
+                                       ▼
+                                    same chat pipeline as typed text (qwen3:8b)
+                                       │ chat.delta stream
+                                       ▼
+                       SentenceChunker (Markdown → speakable; code → "I've put
+                       the code on screen"; first chunk may be a clause)
+                                       ▼
+                       Kokoro (CPU, onnxruntime) ─► 3-deep audio queue ─► Player
+Esc / Stop speaking ──voice.stop_speaking──► drop queues + abort the output stream
+```
 
-Push-to-talk and a global hotkey are always available, so the always-on mic is
-optional and visibly indicated.
+| Stage | 2a as built | Notes |
+|---|---|---|
+| Capture | `sounddevice` InputStream, opened on `ptt_start`, closed on `ptt_stop`, the max-length timer, disconnect or window blur | Tries 16 kHz, else the device rate + linear resample. No always-on capture. |
+| STT | faster-whisper 1.2.1 `small`, `device=auto` (CUDA float16, CPU int8 fallback), `beam_size 5`, `vad_filter`, `language="en"` | ~0.26–0.6 s for 4–5 s of speech on the RTX 4060. CPU int8: ~2.6 s. |
+| TTS | kokoro-onnx 0.6.1, full-precision `kokoro-v1.0.onnx`, voice `bm_george` (en-gb), CPU, 8 intra-op threads, no spinning | RTF ~0.38; the int8 model was 10× slower on this CPU. |
+| Playback | `sounddevice` OutputStream opened when a spoken reply begins, callback fed from a deque | Stop = clear queues + `abort()`: 9–26 ms measured. |
+| Barge-in | Pressing PTT while JARVIS speaks stops speech and any running reply | Wake word / VAD barge-in: Phase 2b. |
+
+**Latency (release → first audio, warm):** ~1.5 s in the UI = STT (~0.3–0.6 s) +
+time to the first clause from qwen3:8b + Kokoro on that clause (~0.4 s). The
+Bridge warms up PortAudio (~0.75 s with 69 endpoints), Whisper and Kokoro at
+startup so the first press doesn't pay for it.
+
+**VRAM budget (RTX 4060 Laptop, 8188 MiB):** qwen3:8b ~5.2 GB + Whisper small
+float16 ~0.76 GB → 5.9–6.2 GB used while speaking. `medium` (~1.5 GB) would still
+fit; Kokoro uses no VRAM.
+
+**Models:** `models/` (git-ignored), fetched only by
+`scripts/fetch-voice-models.ps1` from pinned official URLs and checked against
+published SHA-256 / git blob hashes. The Bridge never downloads; if files are
+missing, voice reports `voice_models_missing` with that command.
+
+**Phase 2b (planned):** wake word (openWakeWord `hey_jarvis` or Porcupine), VAD
+barge-in while speaking, global hotkey outside the page, streaming STT. The
+always-on mic stays optional and visibly indicated.
 
 ## 7. Computer control (Phase 3, preview)
 
@@ -218,11 +259,12 @@ release is old; we'll compare it with alternatives then).
 
 ```
 JARVIS/
-  backend/jarvis/        # python package: app.py, config.py, brain/, ws/, audit/
+  backend/jarvis/        # python package: app.py, config.py, brain/, voice/, audit/
+  models/                # voice model files, git-ignored, fetched by script
   backend/tests/
   frontend/              # vite + react + ts
   config/jarvis.toml
-  scripts/               # start-dev.ps1, check-env.ps1
+  scripts/               # start-dev.ps1, check-env.ps1, fetch-voice-models.ps1
   docs/  (ARCHITECTURE, INTEGRATIONS, SUGGESTIONS, DECISIONS/)
   README.md ROADMAP.md PROJECT_STATUS.md CHANGELOG.md SECURITY.md
   .env.example .gitignore pyproject.toml uv.lock .python-version
