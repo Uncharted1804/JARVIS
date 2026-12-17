@@ -1,4 +1,11 @@
-import type { LlmHealth, ReactorState, ServerMessage, SessionSummary } from "./protocol";
+import type {
+  LlmHealth,
+  ReactorState,
+  ServerMessage,
+  SessionSummary,
+  VoiceHealth,
+  VoiceMode,
+} from "./protocol";
 
 export type ConnState = "connecting" | "open" | "closed" | "unauthorized";
 
@@ -29,6 +36,14 @@ export interface AppState {
   llmBanner: string | null;
   // Anything else worth a banner (rejected token, sessions failed to load).
   banner: string | null;
+  // Voice (Phase 2a)
+  voiceMode: VoiceMode;
+  voiceEnabled: boolean;
+  speaking: boolean; // audio is playing (may outlast the text stream)
+  level: number; // 0..1, from voice.level while listening or speaking
+  lastReleaseToAudioMs: number | null;
+  // Voice problem with a fix (models missing, microphone blocked/muted).
+  voiceBanner: string | null;
 }
 
 export const initialState: AppState = {
@@ -46,11 +61,18 @@ export const initialState: AppState = {
   busy: {},
   llmBanner: null,
   banner: null,
+  voiceMode: "voice",
+  voiceEnabled: true,
+  speaking: false,
+  level: 0,
+  lastReleaseToAudioMs: null,
+  voiceBanner: null,
 };
 
 export type Action =
   | { kind: "conn"; conn: ConnState }
-  | { kind: "health"; llm: LlmHealth }
+  | { kind: "health"; llm: LlmHealth; voice?: VoiceHealth }
+  | { kind: "voiceMode"; mode: VoiceMode }
   | { kind: "sessions"; sessions: SessionSummary[]; todayCost?: number }
   | { kind: "created"; session: SessionSummary }
   | { kind: "deleted"; id: string }
@@ -60,6 +82,19 @@ export type Action =
   | { kind: "server"; msg: ServerMessage };
 
 export const OLLAMA_DOWN = "Ollama isn't running. Start the Ollama app and try again.";
+export const NO_SPEECH = "Didn't catch that. Hold the mic button (or Space) while you speak.";
+export const FETCH_VOICE_MODELS =
+  "Voice models aren't downloaded. Run: powershell -ExecutionPolicy Bypass -File scripts\\fetch-voice-models.ps1";
+// Voice errors that describe a lasting problem, so they also drive the voice banner.
+const VOICE_BANNER_ERRORS = new Set(["voice_models_missing", "mic_unavailable"]);
+
+/** The reactor shows "speaking" while audio plays, even after the text has finished. */
+export function reactorView(state: AppState): ReactorState {
+  if (state.speaking && (state.reactor === "idle" || state.reactor === "speaking")) {
+    return "speaking";
+  }
+  return state.reactor;
+}
 export const NO_CREDENTIAL =
   "No Claude credential found. Run `ant auth login` (or set ANTHROPIC_API_KEY as a user environment variable), then restart JARVIS.";
 
@@ -132,7 +167,46 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         dailyCap: msg.daily_cap_usd ?? null,
       };
     case "state":
-      return { ...state, reactor: msg.state };
+      return {
+        ...state,
+        reactor: msg.state,
+        level: msg.state === "listening" || state.speaking ? state.level : 0,
+      };
+    case "voice.level":
+      return { ...state, level: Math.max(0, Math.min(1, msg.rms)) };
+    case "voice.speaking":
+      return {
+        ...state,
+        speaking: msg.active,
+        level: msg.active ? state.level : 0,
+        lastReleaseToAudioMs: msg.release_to_audio_ms ?? state.lastReleaseToAudioMs,
+      };
+    case "voice.transcript": {
+      const sid = msg.session_id;
+      if (!msg.text) {
+        return updateTranscript(state, sid, (msgs) => [
+          ...msgs,
+          { id: nextId(), role: "notice", text: NO_SPEECH },
+        ]);
+      }
+      // The transcript becomes the user's message, exactly like a typed one.
+      const next = reducer(state, { kind: "sent", sessionId: sid, text: msg.text });
+      // A transcript proves the microphone works.
+      const micOk = next.voiceBanner?.startsWith("Couldn't open the microphone") ||
+        next.voiceBanner?.startsWith("Your microphone is sending");
+      return { ...next, voiceBanner: micOk ? null : next.voiceBanner };
+    }
+    case "voice.error": {
+      let next: AppState = { ...state, level: 0 };
+      if (VOICE_BANNER_ERRORS.has(msg.code)) next = { ...next, voiceBanner: msg.message };
+      if (msg.session_id && !VOICE_BANNER_ERRORS.has(msg.code)) {
+        next = updateTranscript(next, msg.session_id, (msgs) => [
+          ...msgs,
+          { id: nextId(), role: "notice", text: msg.message, error: true },
+        ]);
+      }
+      return next;
+    }
     case "chat.delta":
       return updateTranscript(state, msg.session_id, (msgs) => {
         const last = msgs[msgs.length - 1];
@@ -183,15 +257,37 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
 
 export function reducer(state: AppState, action: Action): AppState {
   switch (action.kind) {
-    case "conn":
-      return { ...state, conn: action.conn, reactor: action.conn === "open" ? state.reactor : "idle" };
-    case "health":
+    case "conn": {
+      const open = action.conn === "open";
+      return {
+        ...state,
+        conn: action.conn,
+        reactor: open ? state.reactor : "idle",
+        // The Bridge silences speech and closes the mic when a connection drops.
+        speaking: open ? state.speaking : false,
+        level: open ? state.level : 0,
+      };
+    }
+    case "health": {
+      const v = action.voice;
+      let voiceBanner = state.voiceBanner;
+      if (v) {
+        if (v.enabled && !v.models_present) voiceBanner = FETCH_VOICE_MODELS;
+        else if (voiceBanner === FETCH_VOICE_MODELS || voiceBanner?.startsWith("Voice models")) {
+          voiceBanner = null;
+        }
+      }
       return {
         ...state,
         model: state.model ?? action.llm.model,
         provider: state.provider ?? action.llm.provider,
         llmBanner: llmBannerFor(action.llm),
+        voiceEnabled: v ? v.enabled : state.voiceEnabled,
+        voiceBanner,
       };
+    }
+    case "voiceMode":
+      return { ...state, voiceMode: action.mode };
     case "sessions": {
       const activeId =
         state.activeId && action.sessions.some((s) => s.id === state.activeId)

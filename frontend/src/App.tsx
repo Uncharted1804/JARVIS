@@ -1,7 +1,8 @@
 import { Chat } from "./components/Chat";
 import { Reactor } from "./components/Reactor";
 import { SessionList } from "./components/SessionList";
-import { formatTps, formatUsd } from "./reducer";
+import { VoiceControls } from "./components/VoiceControls";
+import { formatTps, formatUsd, reactorView } from "./reducer";
 import { useBridge } from "./useBridge";
 
 const CONN_LABEL = {
@@ -12,7 +13,19 @@ const CONN_LABEL = {
 } as const;
 
 export function App() {
-  const { state, send, stop, newSession, deleteSession, select, hasToken } = useBridge();
+  const {
+    state,
+    send,
+    stop,
+    newSession,
+    deleteSession,
+    select,
+    pttStart,
+    pttStop,
+    stopSpeaking,
+    setMode,
+    hasToken,
+  } = useBridge();
   const active = state.activeId;
   const messages = active ? (state.transcripts[active] ?? []) : [];
   const busy = active ? Boolean(state.busy[active]) : false;
@@ -27,6 +40,20 @@ export function App() {
           {CONN_LABEL[state.conn]}
         </div>
         <div className="header__right">
+          <div className="mode" role="group" aria-label="Reply mode">
+            {(["voice", "text"] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                className={`mode__btn${state.voiceMode === m ? " mode__btn--on" : ""}`}
+                aria-pressed={state.voiceMode === m}
+                title={m === "voice" ? "Replies are spoken aloud" : "Replies are text only"}
+                onClick={() => setMode(m)}
+              >
+                {m === "voice" ? "Voice" : "Text"}
+              </button>
+            ))}
+          </div>
           <span className="pill" title={`Model (${state.provider ?? "…"})`}>
             {state.model ?? "—"}
           </span>
@@ -49,6 +76,7 @@ export function App() {
         </div>
       )}
       {state.llmBanner && <div className="banner banner--error">{state.llmBanner}</div>}
+      {state.voiceBanner && <div className="banner banner--error">{state.voiceBanner}</div>}
       {state.banner && <div className="banner banner--error">{state.banner}</div>}
 
       <main className="main">
@@ -61,7 +89,15 @@ export function App() {
           onDelete={(id) => void deleteSession(id)}
         />
         <div className="stage">
-          <Reactor state={state.reactor} offline={!online} />
+          <Reactor state={reactorView(state)} offline={!online} level={state.level} />
+          <VoiceControls
+            reactor={state.reactor}
+            speaking={state.speaking}
+            enabled={online && active !== null && state.voiceEnabled}
+            onStart={pttStart}
+            onStop={pttStop}
+            onStopSpeaking={stopSpeaking}
+          />
         </div>
         <Chat
           messages={messages}

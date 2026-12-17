@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { parseServerMessage, type ServerMessage } from "./protocol";
 import {
+  FETCH_VOICE_MODELS,
   initialState,
   llmBannerFor,
   NO_CREDENTIAL,
+  NO_SPEECH,
   OLLAMA_DOWN,
+  reactorView,
   reducer,
   type AppState,
 } from "./reducer";
@@ -160,5 +163,99 @@ describe("parseServerMessage", () => {
     expect(parseServerMessage(JSON.stringify({ v: 2, type: "state", state: "idle" }))).toBeNull();
     expect(parseServerMessage(JSON.stringify({ v: 1, type: "evil" }))).toBeNull();
     expect(parseServerMessage(JSON.stringify({ v: 1, type: "state", state: "idle" }))).not.toBeNull();
+  });
+});
+
+describe("voice (Phase 2a)", () => {
+  it("turns a transcript into the user's message and marks the session busy", () => {
+    let s = server(withSession(), { v: 1, type: "state", state: "listening", session_id: "s1" });
+    expect(s.reactor).toBe("listening");
+    s = server(s, { v: 1, type: "voice.level", rms: 0.2 });
+    expect(s.level).toBe(0.2);
+    s = server(s, { v: 1, type: "state", state: "transcribing", session_id: "s1" });
+    s = server(s, {
+      v: 1, type: "voice.transcript", session_id: "s1", text: "Good evening JARVIS", stt_ms: 280,
+    });
+    expect(s.transcripts.s1).toEqual([
+      expect.objectContaining({ role: "user", text: "Good evening JARVIS" }),
+    ]);
+    expect(s.busy.s1).toBe(true);
+    expect(s.sessions[0]!.title).toBe("Good evening JARVIS");
+  });
+
+  it("shows 'Didn't catch that' for an empty transcript and sends nothing", () => {
+    const s = server(withSession(), {
+      v: 1, type: "voice.transcript", session_id: "s1", text: "", stt_ms: 0,
+    });
+    expect(s.transcripts.s1).toEqual([expect.objectContaining({ role: "notice", text: NO_SPEECH })]);
+    expect(s.busy.s1).toBeUndefined();
+  });
+
+  it("keeps the reactor speaking while audio plays after the text is done", () => {
+    let s = server(withSession(), { v: 1, type: "voice.speaking", active: true, session_id: "s1",
+      release_to_audio_ms: 1234 });
+    s = server(s, { v: 1, type: "state", state: "idle", session_id: "s1" });
+    expect(s.reactor).toBe("idle");
+    expect(reactorView(s)).toBe("speaking");
+    expect(s.lastReleaseToAudioMs).toBe(1234);
+    s = server(s, { v: 1, type: "voice.speaking", active: false, session_id: "s1" });
+    expect(reactorView(s)).toBe("idle");
+    expect(s.level).toBe(0);
+    // listening wins over leftover speech
+    s = server(server(s, { v: 1, type: "voice.speaking", active: true }),
+      { v: 1, type: "state", state: "listening", session_id: "s1" });
+    expect(reactorView(s)).toBe("listening");
+  });
+
+  it("clamps the level", () => {
+    expect(server(withSession(), { v: 1, type: "voice.level", rms: 3 }).level).toBe(1);
+    expect(server(withSession(), { v: 1, type: "voice.level", rms: -1 }).level).toBe(0);
+  });
+
+  it("puts mic and model problems in the voice banner, other errors in the chat", () => {
+    let s = server(withSession(), {
+      v: 1, type: "voice.error", session_id: "s1", code: "mic_unavailable",
+      message: "Couldn't open the microphone. Check Windows Settings > Privacy & security > Microphone",
+    });
+    expect(s.voiceBanner).toMatch(/Privacy & security/);
+    expect(s.transcripts.s1).toBeUndefined();
+    // a successful transcript proves the mic works again
+    s = server(s, { v: 1, type: "voice.transcript", session_id: "s1", text: "hi", stt_ms: 1 });
+    expect(s.voiceBanner).toBeNull();
+
+    s = server(s, { v: 1, type: "voice.error", session_id: "s1", code: "stt_failed",
+      message: "Speech recognition failed." });
+    expect(s.transcripts.s1!.at(-1)).toMatchObject({ role: "notice", error: true });
+    expect(s.voiceBanner).toBeNull();
+  });
+
+  it("shows the fetch command when health reports missing models, and clears it", () => {
+    const llm = { provider: "ollama" as const, model: "qwen3:8b", reachable: true, model_present: true };
+    const voice = {
+      enabled: true, models_present: false,
+      stt: { model: "small", device: "cuda", loaded: false }, tts: { voice: "bm_george", loaded: false },
+    };
+    let s = reducer(withSession(), { kind: "health", llm, voice });
+    expect(s.voiceBanner).toBe(FETCH_VOICE_MODELS);
+    expect(s.voiceBanner).toContain("fetch-voice-models.ps1");
+    s = reducer(s, { kind: "health", llm, voice: { ...voice, models_present: true } });
+    expect(s.voiceBanner).toBeNull();
+    s = reducer(s, { kind: "health", llm, voice: { ...voice, enabled: false } });
+    expect(s.voiceEnabled).toBe(false);
+    expect(s.voiceBanner).toBeNull();
+  });
+
+  it("switches mode and stops showing speech when the connection drops", () => {
+    let s = reducer(withSession(), { kind: "voiceMode", mode: "text" });
+    expect(s.voiceMode).toBe("text");
+    s = server(s, { v: 1, type: "voice.speaking", active: true });
+    s = reducer(s, { kind: "conn", conn: "closed" });
+    expect(s.speaking).toBe(false);
+  });
+
+  it("parses voice messages", () => {
+    for (const type of ["voice.transcript", "voice.speaking", "voice.level", "voice.error"]) {
+      expect(parseServerMessage(JSON.stringify({ v: 1, type }))).not.toBeNull();
+    }
   });
 });

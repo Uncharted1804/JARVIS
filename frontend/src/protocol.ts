@@ -1,6 +1,14 @@
 // Wire protocol v1 between the Face and the Bridge. Every server message carries v: 1.
 
-export type ReactorState = "idle" | "thinking" | "speaking" | "error";
+export type ReactorState =
+  | "idle"
+  | "listening"
+  | "transcribing"
+  | "thinking"
+  | "speaking"
+  | "error";
+
+export type VoiceMode = "voice" | "text";
 
 export interface Usage {
   input_tokens: number;
@@ -26,11 +34,20 @@ export interface LlmHealth {
   credential_present?: boolean;
 }
 
+/** GET /health → voice. */
+export interface VoiceHealth {
+  enabled: boolean;
+  stt: { model: string; device: string; loaded: boolean };
+  tts: { voice: string; loaded: boolean };
+  models_present: boolean;
+}
+
 export interface Health {
   status: string;
   version: string;
   uptime_s: number;
   llm: LlmHealth;
+  voice?: VoiceHealth;
 }
 
 export type ServerMessage =
@@ -65,13 +82,52 @@ export type ServerMessage =
       cost_usd?: number | null;
       today_cost_usd?: number;
     }
-  | { v: 1; type: "chat.error"; session_id: string | null; code: string; message: string };
+  | { v: 1; type: "chat.error"; session_id: string | null; code: string; message: string }
+  // Voice (Phase 2a). An empty transcript means nothing was understood (no chat request).
+  | {
+      v: 1;
+      type: "voice.transcript";
+      session_id: string;
+      text: string;
+      stt_ms: number;
+      audio_s?: number;
+    }
+  | {
+      v: 1;
+      type: "voice.speaking";
+      active: boolean;
+      session_id?: string | null;
+      release_to_audio_ms?: number;
+    }
+  | { v: 1; type: "voice.level"; rms: number }
+  | {
+      v: 1;
+      type: "voice.error";
+      session_id: string | null;
+      // mic_unavailable | stt_failed | voice_models_missing | tts_failed | voice_disabled
+      code: string;
+      message: string;
+    };
 
 export type ClientMessage =
   | { type: "chat.send"; session_id: string; text: string }
-  | { type: "chat.cancel"; session_id: string };
+  | { type: "chat.cancel"; session_id: string }
+  | { type: "voice.ptt_start"; session_id: string }
+  | { type: "voice.ptt_stop"; session_id: string }
+  | { type: "voice.stop_speaking" }
+  | { type: "voice.mode"; mode: VoiceMode };
 
-const SERVER_TYPES = new Set(["hello", "state", "chat.delta", "chat.done", "chat.error"]);
+const SERVER_TYPES = new Set([
+  "hello",
+  "state",
+  "chat.delta",
+  "chat.done",
+  "chat.error",
+  "voice.transcript",
+  "voice.speaking",
+  "voice.level",
+  "voice.error",
+]);
 
 /** Parse a raw frame; returns null for anything that isn't a known v1 message. */
 export function parseServerMessage(raw: string): ServerMessage | null {
