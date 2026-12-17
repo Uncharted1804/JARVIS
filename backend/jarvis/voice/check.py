@@ -33,7 +33,7 @@ def main() -> int:
 
         print(f"mic={sd.query_devices(v.input_device or None, kind='input')['name']}")
         print(f"speaker={sd.query_devices(v.output_device or None, kind='output')['name']}")
-    except Exception as e:  # noqa: BLE001
+    except Exception as e:
         print(f"audio_error={e}")
     return 0
 
