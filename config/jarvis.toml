@@ -25,6 +25,28 @@ max_tokens = 16000
 [audit]
 log_content = false         # never log message text unless you turn this on
 
+# Voice loop (Phase 2a, ADR-0006): push-to-talk -> local STT -> chat -> local TTS.
+# Model files live in models/ (git-ignored); fetch them with scripts\fetch-voice-models.ps1.
+[voice]
+enabled = true
+max_record_s = 30           # push-to-talk stops by itself after this
+input_device = ""           # name substring from `uv run python -m sounddevice`; "" = default
+output_device = ""
+warmup = true               # load STT + TTS in the background at startup
+models_dir = "models"
+
+[voice.stt]
+model = "small"             # base | small | medium (faster-whisper, CTranslate2)
+device = "auto"             # auto (GPU, else CPU) | cuda | cpu
+compute_type = "auto"       # auto = float16 on GPU, int8 on CPU
+language = "en"             # or "auto" to detect
+beam_size = 5
+
+[voice.tts]
+voice = "bm_george"         # Kokoro voice; British: bf_alice bf_emma bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis
+speed = 1.0
+cpu_threads = 0             # 0 = half the logical CPUs; synthesis runs on the CPU only
+
 # Claude prices, USD per 1M tokens (used only when llm.provider = "claude").
 # cache_write defaults to 1.25 x input.
 [prices.claude-opus-5-5]

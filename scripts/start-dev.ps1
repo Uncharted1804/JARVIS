@@ -67,7 +67,9 @@ foreach ($p in 8765, 5173) {
 if (-not $SkipInstall) {
     Write-Step 'uv sync (Python deps into .venv)'
     Push-Location $Root
-    try { & uv sync --quiet; if ($LASTEXITCODE) { Fail 'uv sync failed' } } finally { Pop-Location }
+    # --inexact keeps optional extras you installed (voice-gpu, claude); a plain sync
+    # would uninstall them and silently move speech recognition to the CPU.
+    try { & uv sync --quiet --inexact; if ($LASTEXITCODE) { Fail 'uv sync failed' } } finally { Pop-Location }
 
     Push-Location $Frontend
     try {
@@ -121,7 +123,12 @@ try {
     if (-not (Test-Path $TokenFile)) { Fail "token file not found at $TokenFile" }
     $token = (Get-Content -Raw -Path $TokenFile).Trim()
 
-    $llm = (Invoke-RestMethod -Uri "$BridgeUrl/health" -TimeoutSec 10).llm
+    $healthNow = Invoke-RestMethod -Uri "$BridgeUrl/health" -TimeoutSec 10
+    $llm = $healthNow.llm
+    $voice = $healthNow.voice
+    if ($voice -and $voice.enabled -and -not $voice.models_present) {
+        Write-Host "[jarvis] Voice models aren't downloaded; voice is off until you run: powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1" -ForegroundColor Yellow
+    }
     if ($llm.provider -eq 'ollama' -and $llm.model_present -eq $false) {
         Write-Host "[jarvis] Model $($llm.model) isn't downloaded. Run: ollama pull $($llm.model)  (the UI will start but chat will fail)" -ForegroundColor Yellow
     }

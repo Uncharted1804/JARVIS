@@ -37,7 +37,7 @@ def test_health_has_no_secrets(make_client, monkeypatch) -> None:
     r = c.get("/health")
     assert r.status_code == 200
     body = r.json()
-    assert set(body) == {"status", "version", "uptime_s", "llm"}
+    assert set(body) == {"status", "version", "uptime_s", "llm", "voice"}
     assert body["llm"] == {
         "provider": "ollama",
         "model": "qwen3:8b",

@@ -3,18 +3,26 @@ name = "jarvis"
 version = "0.1.0"
 description = "JARVIS Bridge: local backend for a personal AI assistant"
 readme = "README.md"
-requires-python = ">=3.12"
+requires-python = ">=3.12,<3.14"
 dependencies = [
     "fastapi>=0.168.1",
+    "faster-whisper>=1.2.1",
+    "kokoro-onnx>=0.6.1",
     "ollama>=0.6.5",
     "pydantic>=2.14.4",
     "pydantic-settings>=2.16.4",
+    "sounddevice>=0.5.6",
     "uvicorn[standard]>=0.58.0",
 ]
 
 [project.optional-dependencies]
 claude = [
     "anthropic>=2.22.0",
+]
+voice-gpu = [
+    "nvidia-cublas-cu12>=12.9 ; sys_platform != 'win32'",
+    "nvidia-cublas-cu12>=12.9,<12.9.3 ; sys_platform == 'win32'",
+    "nvidia-cudnn-cu12>=9.29,<10",
 ]
 
 [build-system]

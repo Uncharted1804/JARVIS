@@ -1,11 +1,20 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { BRIDGE_HTTP, BRIDGE_WS, TOKEN } from "./config";
-import type { ClientMessage, Health, SessionSummary } from "./protocol";
+import type { ClientMessage, Health, SessionSummary, VoiceMode } from "./protocol";
 import { parseServerMessage } from "./protocol";
 import { initialState, reducer } from "./reducer";
 
 const authHeaders = { Authorization: `Bearer ${TOKEN}` };
 const HEALTH_POLL_MS = 15_000;
+const MODE_KEY = "jarvis.voiceMode";
+
+function loadMode(): VoiceMode {
+  try {
+    return localStorage.getItem(MODE_KEY) === "text" ? "text" : "voice";
+  } catch {
+    return "voice";
+  }
+}
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BRIDGE_HTTP}${path}`, {
@@ -21,8 +30,11 @@ function costOf(data: { today_cost_usd?: number }): { todayCost?: number } {
 }
 
 export function useBridge() {
-  const [state, dispatch] = useReducer(reducer, initialState);
+  const [state, dispatch] = useReducer(reducer, { ...initialState, voiceMode: loadMode() });
   const wsRef = useRef<WebSocket | null>(null);
+  // Read inside the socket's onopen without re-creating the connection effect.
+  const modeRef = useRef<VoiceMode>(state.voiceMode);
+  modeRef.current = state.voiceMode;
 
   const refreshSessions = useCallback(async () => {
     const data = await api<{ sessions: SessionSummary[]; today_cost_usd?: number }>("/api/sessions");
@@ -38,7 +50,7 @@ export function useBridge() {
     try {
       const r = await fetch(`${BRIDGE_HTTP}/health`);
       const h = (await r.json()) as Health;
-      dispatch({ kind: "health", llm: h.llm });
+      dispatch(h.voice ? { kind: "health", llm: h.llm, voice: h.voice } : { kind: "health", llm: h.llm });
     } catch {
       // Bridge unreachable: the WebSocket state already shows it.
     }
@@ -65,6 +77,8 @@ export function useBridge() {
       ws.onopen = () => {
         attempt = 0;
         dispatch({ kind: "conn", conn: "open" });
+        // The Bridge speaks replies only in voice mode; tell it ours on every connect.
+        ws.send(JSON.stringify({ type: "voice.mode", mode: modeRef.current }));
         void refreshHealth();
         refreshSessions().catch(() =>
           dispatch({ kind: "banner", text: "Could not load sessions from the Bridge." }),
@@ -137,5 +151,43 @@ export function useBridge() {
 
   const select = useCallback((id: string) => dispatch({ kind: "select", id }), []);
 
-  return { state, send, stop, newSession, deleteSession, select, hasToken: TOKEN.length > 0 };
+  // ---- voice ----------------------------------------------------------------------------
+  const pttStart = useCallback(() => {
+    if (state.activeId) sendRaw({ type: "voice.ptt_start", session_id: state.activeId });
+  }, [state.activeId, sendRaw]);
+
+  const pttStop = useCallback(() => {
+    if (state.activeId) sendRaw({ type: "voice.ptt_stop", session_id: state.activeId });
+  }, [state.activeId, sendRaw]);
+
+  const stopSpeaking = useCallback(() => {
+    sendRaw({ type: "voice.stop_speaking" });
+  }, [sendRaw]);
+
+  const setMode = useCallback(
+    (mode: VoiceMode) => {
+      try {
+        localStorage.setItem(MODE_KEY, mode);
+      } catch {
+        // storage blocked: the choice lasts for this page only
+      }
+      dispatch({ kind: "voiceMode", mode });
+      sendRaw({ type: "voice.mode", mode });
+    },
+    [sendRaw],
+  );
+
+  return {
+    state,
+    send,
+    stop,
+    newSession,
+    deleteSession,
+    select,
+    pttStart,
+    pttStop,
+    stopSpeaking,
+    setMode,
+    hasToken: TOKEN.length > 0,
+  };
 }

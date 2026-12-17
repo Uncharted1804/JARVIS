@@ -3,6 +3,14 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 2a voice loop (ADR-0006): push-to-talk in the Face (hold the mic button, or hold Space outside the text box), local speech-to-text with faster-whisper `small` (GPU float16, CPU int8 fallback), the transcript sent through the normal chat pipeline, and replies spoken sentence by sentence with Kokoro (`bm_george`) while they stream. "Stop speaking" button and Esc; `chat.cancel` also stops speech.
+- Voice/text mode toggle (persisted); the reactor gains `listening` (follows the mic level) and `transcribing`, and speaking follows the playback level.
+- Protocol: `voice.ptt_start/ptt_stop/stop_speaking/mode` from the client; `voice.transcript/speaking/level/error` and the `listening`/`transcribing` states from the Bridge; `/health` gains `voice`.
+- Banners for missing voice models (with the fetch command), a blocked microphone (Windows privacy settings) and a muted one (digital silence); "Didn't catch that" for silence or a tap.
+- `scripts/fetch-voice-models.ps1` (`python -m jarvis.voice.models fetch|verify|status`): pinned official URLs and published hashes. The Bridge never downloads.
+- Audit events `voice.listen`, `voice.transcribed`, `voice.spoken`, `voice.stopped` (counts and timings, no text).
+- Optional `voice-gpu` extra (cuBLAS/cuDNN wheels); `check-env.ps1` reports voice models, GPU libraries and audio devices; `scripts/voice_spike.py`.
+- Tests: 37 fake-device voice tests, live STT/TTS/speaker/mic tests (`JARVIS_LIVE_TESTS=1`, `JARVIS_VOICE_LIVE=1`) with a Kokoro-generated WAV fixture, and 8 Vitest voice reducer tests.
 - Phase 1b: `OllamaProvider` (local `qwen3:8b` via the `ollama` library) is the default brain; provider chosen by `llm.provider` (`ollama` | `claude`) through a small factory; `llm.base_url` must be loopback.
 - `/health` reports `llm: {provider, model, reachable, model_present}`; the UI shows "Ollama isn't running" and "ollama pull" banners and polls health every 15 s.
 - Header shows the model and the last reply's tokens/s for Ollama (no "$"); `chat.done` carries `prompt_tokens`, `output_tokens`, `tokens_per_s`, `done_reason`.
@@ -15,6 +23,7 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - Phase 1 Face (`frontend/`): React + TypeScript shell with an animated reactor, streaming chat, Stop, a session list, and a header showing connection, model and today's cost.
 - `scripts/start-dev.ps1`, `scripts/check-env.ps1`.
 ### Changed
+- `requires-python` is `>=3.12,<3.14` (kokoro-onnx); `start-dev.ps1` runs `uv sync --inexact` so optional extras stay installed.
 - `anthropic` moved to the optional extra `claude` and is imported lazily; the Claude provider is dormant (implemented, not verified live, not used by default). Cost meter and daily cap apply only to it.
 - Config: `model`/`effort`/`max_tokens` moved into the `[llm]` table; `jarvis.credcheck` replaced by `jarvis.envcheck`.
 - System prompt: JARVIS is a local model, may be wrong, and should flag uncertainty.

@@ -33,13 +33,21 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | Capability | Candidate | Phase | Account/keys | Notes |
 |---|---|---|---|---|
 | Wake word | openWakeWord (`hey_jarvis`) / Porcupine | 2 | Porcupine needs free Picovoice AccessKey | openWakeWord models CC BY-NC-SA |
-| STT | faster-whisper | 2 | none | GPU needs CUDA 12 + cuDNN 9 |
-| TTS | kokoro-onnx | 2 | none | MIT / Apache-2.0 |
 | Browser automation | Playwright (Python) | 3 | none | |
 | Desktop UIA | pywinauto / uiautomation (spike) | 3 | none | |
 | GitHub | `gh` CLI / GitHub MCP server | 5 | GitHub OAuth / fine-grained PAT | |
 | Gmail, Calendar, Drive | Google Workspace APIs or MCP | 5 | Google OAuth (Cloud project) | read-only scopes first |
 | Notifications | Windows toast (`windows-toasts`/`winotify`, TBD) | 7 | none | |
+
+## Voice (Phase 2a, ADR-0006)
+
+| Name | Purpose | Status | Notes |
+|---|---|---|---|
+| faster-whisper 1.2.1 (ctranslate2 4.9.3) | Speech to text, `small` | verified (2026-12-17): GPU float16, 0.26–0.6 s per 4–5 s utterance | MIT. https://github.com/SYSTRAN/faster-whisper |
+| `voice-gpu` extra: nvidia-cublas-cu12 12.9.2.10, nvidia-cudnn-cu12 9.29 | CUDA libraries for GPU STT | installed (`uv sync --extra voice-gpu`, ~2 GB) | Optional: a system CUDA 12 toolkit on PATH also works; without either, STT uses the CPU |
+| kokoro-onnx 0.6.1 (onnxruntime 1.32, espeakng-loader 0.2.4) | Text to speech on the CPU | verified (2026-12-17): RTF ~0.38, voice `bm_george` | MIT code, Apache-2.0 model. https://github.com/thewh1teagle/kokoro-onnx |
+| sounddevice 0.5.6 (bundled PortAudio) | Mic capture and playback | verified with the Z50 Pro headset output | MIT. https://python-sounddevice.readthedocs.io/ |
+| Model files | Whisper `small` (Systran, pinned revision), Kokoro v1.0 (release `model-files-v1.1`) | fetched + hash-verified into `models/` | `powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1` |
 
 ## Brain (ADR-0005)
 

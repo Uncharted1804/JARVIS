@@ -60,6 +60,42 @@ class AuditConfig(BaseModel):
     dir: Path = REPO_ROOT / "logs"
 
 
+class STTConfig(BaseModel):
+    model: Literal["base", "small", "medium"] = "small"
+    # auto: try the GPU, fall back to the CPU if CUDA libraries are missing (ADR-0006).
+    device: Literal["auto", "cuda", "cpu"] = "auto"
+    # auto: float16 on the GPU, int8 on the CPU.
+    compute_type: Literal["auto", "float16", "int8_float16", "int8", "float32"] = "auto"
+    language: str = "en"  # an ISO code, or "auto" to detect
+    beam_size: int = Field(default=5, ge=1, le=10)
+
+
+class TTSConfig(BaseModel):
+    voice: str = "bm_george"
+    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    # ONNX Runtime threads for synthesis. 0 = half the logical CPUs (the physical cores
+    # here), which keeps RTF ~0.4 and leaves CPU for the audio thread and the Bridge.
+    cpu_threads: int = Field(default=0, ge=0, le=64)
+
+
+class VoiceConfig(BaseModel):
+    enabled: bool = True
+    max_record_s: float = Field(default=30.0, gt=0, le=120)
+    # Device name substrings as `python -m sounddevice` lists them; "" = Windows default.
+    input_device: str = ""
+    output_device: str = ""
+    # Load STT and TTS in the background at startup so the first press is fast.
+    warmup: bool = True
+    models_dir: Path = REPO_ROOT / "models"
+    stt: STTConfig = Field(default_factory=STTConfig)
+    tts: TTSConfig = Field(default_factory=TTSConfig)
+
+    @field_validator("models_dir")
+    @classmethod
+    def _resolve_models_dir(cls, v: Path) -> Path:
+        return v if v.is_absolute() else REPO_ROOT / v
+
+
 def _is_loopback_host(host: str | None) -> bool:
     if not host:
         return False
@@ -124,6 +160,7 @@ class Settings(BaseSettings):
     max_history_messages: int = 40
     token_file: Path | None = None  # default: %LOCALAPPDATA%\JARVIS\session.token
     audit: AuditConfig = Field(default_factory=AuditConfig)
+    voice: VoiceConfig = Field(default_factory=VoiceConfig)
 
     @field_validator("host")
     @classmethod

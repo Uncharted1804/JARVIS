@@ -1,16 +1,28 @@
+import type { CSSProperties } from "react";
 import type { ReactorState } from "../protocol";
 
 const LABEL: Record<ReactorState, string> = {
   idle: "Standing by",
+  listening: "Listening",
+  transcribing: "Transcribing",
   thinking: "Thinking",
   speaking: "Responding",
   error: "Error",
 };
 
-export function Reactor({ state, offline }: { state: ReactorState; offline: boolean }) {
+interface Props {
+  state: ReactorState;
+  offline: boolean;
+  level?: number; // 0..1 audio level while listening or speaking
+}
+
+export function Reactor({ state, offline, level = 0 }: Props) {
   const cls = offline ? "offline" : state;
+  // RMS of speech is small (~0.02–0.3); a square root makes quiet speech visible.
+  const shown = Math.min(1, Math.sqrt(Math.max(0, level)) * 1.6);
+  const style = { "--level": shown.toFixed(3) } as CSSProperties;
   return (
-    <div className={`reactor reactor--${cls}`} role="status" aria-live="polite">
+    <div className={`reactor reactor--${cls}`} role="status" aria-live="polite" style={style}>
       <svg viewBox="0 0 200 200" className="reactor__svg" aria-hidden="true">
         <defs>
           <radialGradient id="core" cx="50%" cy="50%" r="50%">

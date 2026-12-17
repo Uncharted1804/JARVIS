@@ -24,6 +24,7 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
+from jarvis.voice.manager import VoiceManager, build_voice
 
 log = logging.getLogger(__name__)
 
@@ -46,8 +47,28 @@ class ChatCancel(BaseModel):
     session_id: str = Field(min_length=1, max_length=64)
 
 
-ClientMessage = Annotated[ChatSend | ChatCancel, Field(discriminator="type")]
-_client_adapter: TypeAdapter[ChatSend | ChatCancel] = TypeAdapter(ClientMessage)
+class VoicePttStart(BaseModel):
+    type: Literal["voice.ptt_start"]
+    session_id: str = Field(min_length=1, max_length=64)
+
+
+class VoicePttStop(BaseModel):
+    type: Literal["voice.ptt_stop"]
+    session_id: str = Field(min_length=1, max_length=64)
+
+
+class VoiceStopSpeaking(BaseModel):
+    type: Literal["voice.stop_speaking"]
+
+
+class VoiceMode(BaseModel):
+    type: Literal["voice.mode"]
+    mode: Literal["voice", "text"]
+
+
+_Msg = ChatSend | ChatCancel | VoicePttStart | VoicePttStop | VoiceStopSpeaking | VoiceMode
+ClientMessage = Annotated[_Msg, Field(discriminator="type")]
+_client_adapter: TypeAdapter[_Msg] = TypeAdapter(ClientMessage)
 
 
 class CreateSession(BaseModel):
@@ -64,6 +85,7 @@ def create_app(
     token: str | None = None,
     write_token_file: bool = True,
     restrict_token_file: bool = True,
+    voice: VoiceManager | None = None,
 ) -> FastAPI:
     token = token or new_token()
     if provider is None:
@@ -73,17 +95,25 @@ def create_app(
     audit = AuditLog(settings.audit.dir, log_content=settings.audit.log_content)
     costs = CostTracker(settings.daily_spend_cap_usd)
     started = time.monotonic()
+    if voice is None:
+        voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if write_token_file:
             _write_token_file(settings.resolved_token_file(), token, restrict=restrict_token_file)
         costs.load_from_audit(settings.audit.dir)
+        warm = None
+        if settings.voice.enabled and settings.voice.warmup:
+            warm = asyncio.create_task(voice.warmup())
         yield
         for s in store.list():
             if s.task and not s.task.done():
                 s.cancel.set()
                 s.task.cancel()
+        if warm and not warm.done():
+            warm.cancel()
+        await voice.close()
 
     app = FastAPI(title="JARVIS Bridge", version=__version__, lifespan=lifespan)
     app.state.settings = settings
@@ -91,6 +121,7 @@ def create_app(
     app.state.costs = costs
     app.state.audit = audit
     app.state.provider = provider
+    app.state.voice = voice
 
     app.add_middleware(
         CORSMiddleware,
@@ -120,6 +151,7 @@ def create_app(
             "version": __version__,
             "uptime_s": round(time.monotonic() - started, 1),
             "llm": h.as_dict(),
+            "voice": voice.health(),
         }
 
     @app.get("/api/sessions", dependencies=auth)
@@ -168,24 +200,33 @@ def create_app(
             }
         )
         await conn.send({"type": "state", "state": "idle"})
-        my_tasks: set[asyncio.Task[Any]] = set()
         try:
             while True:
                 raw = await ws.receive_text()
-                await _handle(raw, conn, my_tasks)
+                await _handle(raw, conn)
         except WebSocketDisconnect:
             pass
         finally:
             conn.closed = True
-            for t in my_tasks:
+            await voice.disconnect(conn)  # closes the mic if it was listening for us
+            for t in conn.tasks:
                 if not t.done():
                     t.cancel()
 
-    async def _handle(raw: str, conn: _Connection, my_tasks: set[asyncio.Task[Any]]) -> None:
+    async def _handle(raw: str, conn: _Connection) -> None:
         try:
             msg = _client_adapter.validate_python(json.loads(raw))
         except (json.JSONDecodeError, ValidationError):
             await conn.error(None, "bad_message", "Malformed message.")
+            return
+
+        if isinstance(msg, VoiceStopSpeaking):
+            await voice.stop_speaking(reason="user")  # audio only; the text keeps streaming
+            return
+        if isinstance(msg, VoiceMode):
+            conn.voice_mode = msg.mode
+            if msg.mode == "text" and voice.speaker.owner is conn:
+                await voice.stop_speaking(reason="text_mode")
             return
 
         s = store.get(msg.session_id)
@@ -197,19 +238,35 @@ def create_app(
             if s.busy and s.task is not None:
                 s.cancel.set()
                 s.task.cancel()
+            await voice.stop_speaking(reason="cancel")
+            return
+        if isinstance(msg, VoicePttStart):
+            if s.busy and s.task is not None:  # talking over a reply interrupts it
+                s.cancel.set()
+                s.task.cancel()
+            await voice.ptt_start(conn, s, conn.send)
+            return
+        if isinstance(msg, VoicePttStop):
+            await voice.ptt_stop(conn, s.id)
             return
 
-        text = msg.text
+        await _start_chat(conn, s, msg.text, None)
+
+    async def _start_chat(
+        conn: _Connection, s: Session, text: str, mark: float | None
+    ) -> str | None:
+        """Start a chat turn; returns an error code if it was refused. `mark` is the
+        monotonic time push-to-talk was released (voice turns only)."""
         if len(text) > settings.max_input_chars:
             await conn.error(
                 s.id,
                 "too_long",
                 f"Message is too long ({len(text)} > {settings.max_input_chars} characters).",
             )
-            return
+            return "too_long"
         if s.busy:
             await conn.error(s.id, "busy", "JARVIS is still answering in this session.")
-            return
+            return "busy"
         if paid and costs.over_cap():
             await conn.error(
                 s.id,
@@ -217,18 +274,27 @@ def create_app(
                 f"Daily spend cap of ${costs.cap_usd:.2f} reached "
                 f"(today: ${costs.today_usd:.4f}). Raise daily_spend_cap_usd to continue.",
             )
-            return
+            return "daily_cap"
 
         s.busy = True
         s.cancel = asyncio.Event()
-        s.task = asyncio.create_task(_run_chat(conn, s, text))
-        my_tasks.add(s.task)
-        s.task.add_done_callback(my_tasks.discard)
+        s.task = asyncio.create_task(_run_chat(conn, s, text, mark))
+        conn.tasks.add(s.task)
+        s.task.add_done_callback(conn.tasks.discard)
+        return None
 
-    async def _run_chat(conn: _Connection, s: Session, text: str) -> None:
+    async def _voice_start_chat(conn: Any, s: Any, text: str, mark: float) -> str | None:
+        return await _start_chat(conn, s, text, mark)
+
+    voice.start_chat = _voice_start_chat
+
+    async def _run_chat(conn: _Connection, s: Session, text: str, mark: float | None) -> None:
         sid = s.id
         parts: list[str] = []
         finished = False
+        # Voice mode: speak the reply as it streams (sentence by sentence).
+        speak = conn.voice_mode == "voice" and voice.enabled
+        speaking = False
         store.add_user(s, text)
         audit.write(
             "chat.request",
@@ -244,10 +310,16 @@ def create_app(
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
+                        if speak:
+                            speaking = await voice.speak_begin(conn, conn.send, sid, mark)
                     parts.append(ev.text)
                     await conn.send({"type": "chat.delta", "session_id": sid, "text": ev.text})
+                    if speaking and voice.speaker.owner is conn:
+                        voice.speaker.feed(ev.text)
                 elif isinstance(ev, Error):
                     finished = True
+                    if speaking and voice.speaker.owner is conn:
+                        await voice.stop_speaking(reason="error")
                     store.drop_last_user(s)
                     audit.write("chat.error", session_id=sid, model=provider.model, code=ev.code)
                     await conn.error(sid, ev.code, ev.message)
@@ -255,6 +327,11 @@ def create_app(
                     return
                 elif isinstance(ev, Done):
                     finished = True
+                    if speaking and voice.speaker.owner is conn:
+                        if ev.stop_reason == "refusal":
+                            await voice.stop_speaking(reason="refusal")
+                        else:
+                            voice.speaker.end()
                     await _finish(conn, s, ev, "".join(parts))
                     return
         except asyncio.CancelledError:
@@ -264,6 +341,8 @@ def create_app(
             with contextlib.suppress(Exception):
                 await gen.aclose()  # type: ignore[attr-defined]
             if not finished:
+                if speaking and voice.speaker.owner is conn:
+                    await voice.stop_speaking(reason="cancel")
                 await _cancelled(conn, s, "".join(parts))
             s.busy = False
             s.task = None
@@ -362,6 +441,9 @@ class _Connection:
         self.ws = ws
         self.closed = False
         self._lock = asyncio.Lock()
+        self.tasks: set[asyncio.Task[Any]] = set()
+        # Replies are spoken only in voice mode; the UI sends voice.mode on connect.
+        self.voice_mode: Literal["voice", "text"] = "text"
 
     async def send(self, msg: dict[str, Any]) -> None:
         if self.closed:

@@ -98,3 +98,15 @@ if ($provider -eq 'ollama') {
         Write-Host 'Run: uv sync --extra claude' -ForegroundColor Yellow
     }
 }
+
+# Voice (Phase 2a): models, GPU libraries for STT, audio devices. Lists devices only;
+# the microphone is never opened here.
+Push-Location $Root
+try { $voiceLines = & uv run --quiet python -m jarvis.voice.check 2>$null } catch { $voiceLines = @() } finally { Pop-Location }
+foreach ($line in $voiceLines) {
+    $kv = ([string]$line).Split('=', 2)
+    if ($kv.Count -eq 2) { Show-Line $kv[0] $kv[1] }
+}
+if (($voiceLines -join "`n") -match 'voice_models=missing') {
+    Write-Host 'Run: powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1' -ForegroundColor Yellow
+}

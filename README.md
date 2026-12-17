@@ -4,8 +4,9 @@ A personal, voice-first AI operating system for a Windows 11 laptop, powered by
 a local LLM (Ollama) with an optional Claude upgrade path. It understands instructions, plans, asks for approval when needed,
 acts through permissioned tools, verifies results, and reports honestly.
 
-> Status: Phase 1 (foundation) in progress: local streamed text chat. The brain
-> is a local model through Ollama (ADR-0005). No voice, tools or memory yet.
+> Status: Phase 1 done (local streamed text chat on Ollama, ADR-0005). Phase 2a
+> (push-to-talk voice, all local, ADR-0006) is built and in review. No wake
+> word, tools or memory yet.
 > See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs
@@ -79,6 +80,48 @@ will replace it.
 
 Run the Bridge alone with `uv run python -m jarvis`.
 
+### 4. Voice (push-to-talk)
+Download the voice models once (~800 MB, from pinned official URLs, verified
+against published hashes; the Bridge never downloads by itself):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1
+```
+For speech recognition on the NVIDIA GPU, install the CUDA libraries into the
+project's `.venv` (~2 GB; skip this if you have the CUDA 12 toolkit on PATH;
+without either, speech recognition uses the CPU and takes ~2.5 s instead of ~0.3 s):
+```powershell
+uv sync --extra voice-gpu
+```
+`scripts\check-env.ps1` shows whether the models, the GPU libraries and your
+mic/speaker are found.
+
+Using it:
+- **Hold** the mic button under the reactor, or **hold Space** while the cursor
+  is not in the text box. Speak, then release. The transcript appears as your
+  message and JARVIS answers on screen and out loud.
+- **Esc** or **Stop speaking** silences it; the text reply keeps going. **Stop**
+  cancels both. Pressing the mic while JARVIS speaks interrupts it.
+- **Voice / Text** in the header: in Text mode replies are not spoken.
+- The mic is open only while you hold the button or key (max 30 s); audio is
+  never saved (see [SECURITY.md](SECURITY.md)).
+
+If the banner says the mic is blocked: Windows Settings → Privacy & security →
+Microphone → turn on "Microphone access" and "Let desktop apps access your
+microphone". If it says the mic sends pure silence, it is muted (mute key, or
+Settings → System → Sound → Input), or pick another device:
+```toml
+# config/jarvis.local.toml
+[voice]
+input_device = "Headset"        # part of the device name, see check-env
+output_device = ""              # "" = Windows default
+[voice.stt]
+model = "small"                 # base | small | medium
+[voice.tts]
+voice = "bm_george"             # British: bm_george, bm_lewis, bm_daniel, bf_emma, ...
+speed = 1.0
+```
+Set `[voice] enabled = false` to turn voice off.
+
 ### Configuration
 `config/jarvis.toml` holds the `[llm]` table (provider `ollama`, model
 `qwen3:8b`, `base_url`, `think`, `num_ctx`, `keep_alive`, `request_timeout_s`;
@@ -110,7 +153,8 @@ message text unless you set `[audit] log_content = true`.
 ```powershell
 uv run pytest                      # backend; fake provider and mocked Ollama, no network
 uv run ruff check backend; uv run ruff format --check backend
-$env:JARVIS_LIVE_TESTS = "1"; uv run pytest -m live   # real local Ollama; Claude test skips
+$env:JARVIS_LIVE_TESTS = "1"; uv run pytest -m live   # real Ollama, Whisper, Kokoro; Claude test skips
+$env:JARVIS_VOICE_LIVE = "1"; uv run pytest -m live    # also the real speaker and microphone
 uv sync --extra claude; uv run pytest backend/tests/test_claude_provider.py; uv sync  # optional
 cd frontend; npm run lint; npm test; npm run build
 ```
