@@ -1,13 +1,13 @@
 # Project Status
 
-_Last updated: 2026-12-17_
+_Last updated: 2026-12-18_
 
 ## Current phase
 Phase 2b (hands-free: "Hey JARVIS", voice barge-in, global hotkeys, always-on
 privacy controls) is **built** on branch `feat/phase2b-wake-word` (pushed; no PR).
-It is verified with real models and synthetic speech. Recall and false triggers on
-**your** voice and room still need you (see "Needs from you"). Phase 2a is merged
-(PRs #2, #3).
+It ships at wake threshold 0.5 with no custom verifier. On your voice, recall is
+7–8/10 with 0 false triggers, and every UI check passed (ADR-0007, "Tuning
+results"). Phase 2a is merged (PRs #2, #3).
 
 ## Done (verified)
 - Phase 0: environment audit, architecture, security model, roadmap, ADR-0001..0005.
@@ -51,6 +51,14 @@ It is verified with real models and synthetic speech. Recall and false triggers 
     probe, and 0/32 on 8 held-out messaging/call prompts.
   - 164 backend tests (12 skipped: live), ruff clean. Live tests: 7 voice
     (including 3 new wake tests). 21 Vitest tests, tsc and the build clean.
+  - Your voice (2026-12-17/18), all at threshold 0.5:
+    - recall 7/10 and 8/10, with 0 false triggers in 5 min and 0 self-triggers;
+    - minimised browser, barge-in, the three hotkeys and the mic icon all passed.
+  - Tuning (2026-12-18):
+    - A threshold sweep and a held-out custom-verifier sweep found no setting
+      with ≥ 9/10 recall and ≤ 0.2 false triggers/min.
+    - About 20% of your attempts score near 0 on the stock model, so no gate or
+      verifier can recover them. Shipped at 0.5, with no verifier.
 
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
@@ -63,18 +71,9 @@ Run the voice checks below, review `feat/phase2b-wake-word`, then open a PR and
 merge. After that: Phase 3 (computer control + permission engine).
 
 ## Needs from you
-- **Unmute the laptop mic.** It recorded digital silence during the final 2b runs
-  (peak 0.00003), although it carried signal an hour earlier.
-- **Wake word on your voice** (each takes a minute):
-  `uv run python scripts\wake_spike.py recall` (say "Hey JARVIS" 10×), then
-  `... false 300` (talk or play a video for 5 min), then `... self`.
-  The engine stays only if recall is ≥ 7/10 and there are ≤ 1 false
-  triggers/min; otherwise Porcupine, with your OK.
-- **Acceptance in the UI:**
-  - always-listening on, browser minimised: "Hey JARVIS… capital of Australia?";
-  - interrupt a long answer;
-  - Ctrl+Alt+J / K / M with the browser unfocused;
-  - switch listening off and check the Windows mic icon disappears.
+- **Your saved voice clips:** `%LOCALAPPDATA%\JARVIS\wake_clips` holds the
+  tuning recordings. Delete them when you no longer need them:
+  `uv run python scripts\wake_spike.py purge`.
 - **Blocked-mic banner:** turn off "Let desktop apps access your microphone",
   press the mic button, check the banner, then turn it back on. Not done for you,
   because it changes your Windows settings. It is covered by a unit test.
@@ -92,9 +91,13 @@ merge. After that: Phase 3 (computer control + permission engine).
 - `HF_HUB_OFFLINE=1` is set in your user environment; JARVIS doesn't need the HF
   cache, but other tools that download from Hugging Face will fail while it's set.
 - Bare `python` resolves to 3.11; JARVIS runs through `uv` (3.13).
-- Wake word: a "Hey Jarvis" in the middle of other speech can score near the
-  threshold (one real-time detection scored 0.53). Tune `voice.wake.threshold`
-  after your recall test.
+- **Wake word misses about 1 in 5 attempts** on your voice: recall is 7–8/10 at
+  threshold 0.5.
+  - Those attempts score close to 0 on the stock `hey_jarvis` model. Lowering
+    the threshold or adding a custom verifier did not help without many false
+    triggers (ADR-0007, "Tuning results").
+  - Workaround: say it again, or hold Ctrl+Alt+J.
+  - Fix later: a custom-trained wake model, or Porcupine (SUGGESTIONS S18).
 - Hotkeys probably don't fire while an elevated (admin) window is focused
   (Windows UIPI; not verified).
 
