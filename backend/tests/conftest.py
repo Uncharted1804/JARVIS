@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
 
+import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
 from jarvis.app import create_app
 from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
-from jarvis.config import AuditConfig, Settings
+from jarvis.config import AuditConfig, Settings, VoiceConfig
+from jarvis.voice.audio_io import MicUnavailable
+from jarvis.voice.manager import VoiceManager
+from jarvis.voice.stt import STTError, Transcript
 
 TOKEN = "test-token-not-a-secret"
 ORIGIN = "http://127.0.0.1:5173"
@@ -80,11 +85,151 @@ class FakeProvider:
         )
 
 
+# ---- voice fakes: no microphone, no speaker, no models, no GPU --------------------------
+
+
+class FakeRecorder:
+    def __init__(self, audio: np.ndarray | None = None, blocked: bool = False) -> None:
+        # Default: 2 s of quiet noise (well above digital silence).
+        rng = np.random.default_rng(0)
+        self.audio = (
+            audio if audio is not None else (rng.standard_normal(32000) * 0.01).astype(np.float32)
+        )
+        self.blocked = blocked
+        self.starts = 0
+        self.stops = 0
+        self._active = False
+
+    @property
+    def level(self) -> float:
+        return 0.25 if self._active else 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._active
+
+    def start(self) -> None:
+        if self.blocked:
+            raise MicUnavailable("Error opening InputStream: Unanticipated host error")
+        self.starts += 1
+        self._active = True
+
+    def stop(self) -> np.ndarray:
+        self.stops += 1
+        self._active = False
+        return self.audio
+
+
+class FakePlayer:
+    """Plays instantly unless `hold` is set, in which case audio 'plays' until stop()."""
+
+    def __init__(self, hold: bool = False) -> None:
+        self.hold = hold
+        self.enqueued: list[int] = []
+        self.stops = 0
+        self._drained = threading.Event()
+        self._drained.set()
+
+    @property
+    def level(self) -> float:
+        return 0.0 if self._drained.is_set() else 0.4
+
+    def enqueue(self, samples: np.ndarray, sample_rate: int) -> None:
+        self.enqueued.append(samples.size)
+        if self.hold:
+            self._drained.clear()
+
+    def wait_drained(self, timeout: float | None = None) -> bool:
+        return self._drained.wait(timeout)
+
+    def stop(self) -> None:
+        self.stops += 1
+        self._drained.set()
+
+
+class FakeSTT:
+    model = "small"
+
+    def __init__(
+        self, text: str = "Good evening JARVIS, what can you do?", fail: bool = False
+    ) -> None:
+        self.text = text
+        self.fail = fail
+        self.calls = 0
+        self._loaded = False
+
+    @property
+    def device(self) -> str:
+        return "cuda"
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    async def load(self) -> None:
+        self._loaded = True
+
+    async def transcribe(self, audio: np.ndarray) -> Transcript:
+        self.calls += 1
+        if self.fail:
+            raise STTError("Library cublas64_12.dll is not found")
+        self._loaded = True
+        return Transcript(self.text, 123, round(audio.size / 16000, 2))
+
+
+class FakeTTS:
+    voice = "bm_george"
+
+    def __init__(self, fail: bool = False) -> None:
+        self.fail = fail
+        self.spoken: list[str] = []
+        self._loaded = False
+
+    @property
+    def loaded(self) -> bool:
+        return self._loaded
+
+    async def load(self) -> None:
+        self._loaded = True
+
+    async def synthesize(self, text: str) -> tuple[np.ndarray, int]:
+        if self.fail:
+            from jarvis.voice.tts import TTSError
+
+            raise TTSError("espeak failed")
+        self.spoken.append(text)
+        return np.zeros(240 * len(text), dtype=np.float32), 24000
+
+
+def make_voice(
+    *,
+    stt: FakeSTT | None = None,
+    tts: FakeTTS | None = None,
+    recorder: FakeRecorder | None = None,
+    player: FakePlayer | None = None,
+    models_present: bool = True,
+    audit=None,
+    **cfg,
+) -> VoiceManager:
+    vc = VoiceConfig(**{"enabled": True, "warmup": False, **cfg})
+    return VoiceManager(
+        vc,
+        stt=stt or FakeSTT(),
+        tts=tts or FakeTTS(),
+        recorder=recorder or FakeRecorder(),
+        player=player or FakePlayer(),
+        audit=audit,
+        models_present=lambda: models_present,
+    )
+
+
 @pytest.fixture
 def settings(tmp_path: Path) -> Settings:
     return Settings(
         audit=AuditConfig(dir=tmp_path / "logs"),
         token_file=tmp_path / "session.token",
+        # Tests never load real voice models or open audio devices.
+        voice=VoiceConfig(enabled=False, warmup=False, models_dir=tmp_path / "models"),
     )
 
 
@@ -92,10 +237,16 @@ def settings(tmp_path: Path) -> Settings:
 def make_client(settings: Settings):
     clients: list[TestClient] = []
 
-    def _make(provider: FakeProvider | None = None, **overrides) -> TestClient:
+    def _make(
+        provider: FakeProvider | None = None, voice: VoiceManager | None = None, **overrides
+    ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
         app = create_app(
-            s, provider=provider or FakeProvider(), token=TOKEN, restrict_token_file=False
+            s,
+            provider=provider or FakeProvider(),
+            token=TOKEN,
+            restrict_token_file=False,
+            voice=voice,
         )
         c = TestClient(app)
         c.__enter__()
