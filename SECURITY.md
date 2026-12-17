@@ -70,17 +70,39 @@ request tools; the engine decides.
 | Screenshots | Only if a computer-use step sends them to the model (L2 in Phase 3) | Anthropic API |
 | Memory DB, audit logs | No | — |
 
-### Microphone and audio (Phase 2a)
-- The mic is opened only while push-to-talk is held: between `voice.ptt_start`
+### Microphone and audio (Phase 2a, 2b)
+- Push-to-talk: the mic is open only while it is held: between `voice.ptt_start`
   and `voice.ptt_stop`, capped at `voice.max_record_s` (30 s). Releasing the
   button or Space, leaving the button, the window losing focus, or the WebSocket
-  closing all close it. There is no always-on capture in 2a. The reactor and the
-  mic button turn green while it is open.
+  closing all close it. The reactor and the mic button turn green while it is open.
+- Always-listening (Phase 2b) is the only always-on capture, and it is **off by
+  default** (`voice.wake.enabled = false`).
+  - Turned on in the Face, with Ctrl+Alt+M, or in config. The runtime switch is
+    never written back to disk.
+  - While it is on, the mic is open only while a Face is connected: closing the
+    tab closes the mic.
+  - The Face shows a red "Mic on · Listening for Hey JARVIS" badge for as long as
+    it is on, and Windows shows its own mic-in-use indicator.
+  - If the mic can't be opened, listening switches itself off and says why.
+- There is one input stream; push-to-talk and the wake listener share it.
+- While listening, audio exists only in a ring buffer of at most 2 s (in
+  memory), plus the command being captured after the wake word (≤ 15 s).
+  - Neither is ever written to disk or logged.
+  - Wake detection runs locally on the CPU; no audio leaves the laptop.
 - Audio is kept in memory only for one utterance and is never written to disk;
   no recordings, no audio cache. A test checks that no audio files are created.
 - The audit log records `voice.listen`, `voice.transcribed` (chars, STT ms,
-  audio length, device), `voice.spoken` (chars, audio length, first-audio ms) and
-  `voice.stopped`, never transcript text unless `audit.log_content = true`.
+  audio length, device), `voice.spoken` (chars, audio length, first-audio ms),
+  `voice.stopped`, `voice.wake_detected` (score, barge-in, stop ms) and
+  `voice.listening_toggled` (on/off, source: ui, hotkey or error). Transcript
+  text is never recorded unless `audit.log_content = true`, and audio is never
+  recorded.
+- Global hotkeys use a low-level keyboard hook (pynput, no admin).
+  - Every key event passes through the Bridge process, but only the three
+    configured combinations are acted on.
+  - Keys are never logged, stored or sent anywhere.
+  - The hook is removed when the Bridge stops.
+  - `voice.hotkeys.enabled = false` turns it off.
 - Model files are downloaded only by `scripts/fetch-voice-models.ps1`, from
   pinned official URLs, and checked against published hashes (ADR-0006). The
   Bridge never downloads at runtime.
@@ -88,9 +110,12 @@ request tools; the engine decides.
   other local processes cannot open the mic through the Bridge.
 
 ### Wake word ≠ identity
-Wake-word detection does not authenticate the speaker. Voice can never approve
-L2/L3 actions on its own in v1; approvals go through the UI (or a spoken
-confirmation plus on-screen confirm, to be decided in Phase 3).
+Wake-word detection does not authenticate the speaker. "Hey JARVIS" only starts
+listening; anyone in the room (or a video) can say it. It authorises nothing by
+itself. Voice can never approve L2/L3 actions on its own in v1; approvals go
+through the UI (or a spoken confirmation plus on-screen confirm, to be decided in
+Phase 3). Self-triggering (JARVIS hearing itself) is mitigated, not impossible:
+see ADR-0007.
 
 ## Reporting
 Personal project. Record any security issue in `PROJECT_STATUS.md` under

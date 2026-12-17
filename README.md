@@ -4,9 +4,9 @@ A personal, voice-first AI operating system for a Windows 11 laptop, powered by
 a local LLM (Ollama) with an optional Claude upgrade path. It understands instructions, plans, asks for approval when needed,
 acts through permissioned tools, verifies results, and reports honestly.
 
-> Status: Phase 1 done (local streamed text chat on Ollama, ADR-0005). Phase 2a
-> (push-to-talk voice, all local, ADR-0006) is built and in review. No wake
-> word, tools or memory yet.
+> Status: Phases 1 and 2a done (local text chat on Ollama, push-to-talk voice).
+> Phase 2b ("Hey JARVIS", voice barge-in, global hotkeys; ADR-0007) is built and
+> in review. No tools or memory yet.
 > See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs
@@ -122,6 +122,44 @@ speed = 1.15                    # 0.5-2.0
 ```
 Set `[voice] enabled = false` to turn voice off.
 
+### 5. Hands-free: "Hey JARVIS", hotkeys
+**Always-listening is off by default.** Turn it on with the **Always listening**
+switch under the mic, with **Ctrl+Alt+M** anywhere, or at startup:
+```toml
+# config/jarvis.local.toml
+[voice.wake]
+enabled = true                  # threshold, cooldown_s, end_silence_ms, ... in jarvis.toml
+```
+Then say **"Hey JARVIS"**, wait for the soft chime (or just keep talking), and
+ask. JARVIS answers after ~0.7 s of silence. Saying "Hey JARVIS" while it speaks
+interrupts it and listens to your new question.
+
+Privacy while it is on:
+- A red **Mic on · Listening for "Hey JARVIS"** badge stays in the header (click
+  it to switch off), and Windows shows its mic-in-use icon.
+- The mic is open only while the Face is open: closing the tab closes it.
+- Audio stays in memory: the last ≤ 2 s, plus the command after the wake word.
+  It is never saved or logged.
+- The wake word only starts listening. It is not a password and approves nothing
+  ([SECURITY.md](SECURITY.md)).
+- Wake-word models are fetched by the same `fetch-voice-models.ps1`. They are
+  CC BY-NC-SA 4.0, so personal use only.
+
+System-wide hotkeys (work while the browser is in the background; no admin
+rights):
+
+| Keys | Action |
+|---|---|
+| hold **Ctrl+Alt+J** | push-to-talk |
+| **Ctrl+Alt+K** | stop speaking / cancel the reply |
+| **Ctrl+Alt+M** | always-listening on/off |
+
+Change them in `[voice.hotkeys]`; `enabled = false` removes the keyboard hook.
+To check detection on your voice and room: `uv run python scripts\wake_spike.py recall`
+(say it 10 times when prompted), `... false 300` (talk or play a video), `... self`
+(JARVIS's voice through the laptop speakers).
+
+### Persona
 JARVIS's manner comes from `config/system_prompt.md` plus the short style examples
 in `config/persona_examples.toml` (sent before every chat, never shown or saved).
 Your name is `[persona] user_name` in `config/jarvis.toml` (or override it in

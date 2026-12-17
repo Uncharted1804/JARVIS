@@ -39,7 +39,7 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | Gmail, Calendar, Drive | Google Workspace APIs or MCP | 5 | Google OAuth (Cloud project) | read-only scopes first |
 | Notifications | Windows toast (`windows-toasts`/`winotify`, TBD) | 7 | none | |
 
-## Voice (Phase 2a, ADR-0006)
+## Voice (Phase 2a ADR-0006, Phase 2b ADR-0007)
 
 | Name | Purpose | Status | Notes |
 |---|---|---|---|
@@ -47,7 +47,9 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | `voice-gpu` extra: nvidia-cublas-cu12 12.9.2.10, nvidia-cudnn-cu12 9.29 | CUDA libraries for GPU STT | installed (`uv sync --extra voice-gpu`, ~2 GB) | Optional: a system CUDA 12 toolkit on PATH also works; without either, STT uses the CPU |
 | kokoro-onnx 0.6.1 (onnxruntime 1.32, espeakng-loader 0.2.4) | Text to speech on the CPU | verified (2026-12-17): RTF ~0.38, voice `bm_george` | MIT code, Apache-2.0 model. https://github.com/thewh1teagle/kokoro-onnx |
 | sounddevice 0.5.6 (bundled PortAudio) | Mic capture and playback | verified with the Z50 Pro headset output | MIT. https://python-sounddevice.readthedocs.io/ |
-| Model files | Whisper `small` (Systran, pinned revision), Kokoro v1.0 (release `model-files-v1.1`) | fetched + hash-verified into `models/` | `powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1` |
+| Model files | Whisper `small` (Systran, pinned revision), Kokoro v1.0 (release `model-files-v1.1`), openWakeWord v0.5.1 release (`hey_jarvis`, feature models, Silero VAD) | fetched + hash-verified into `models/` | `powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1` |
+| openwakeword 0.6.0 (Phase 2b, ADR-0007) | "Hey JARVIS" wake word + Silero VAD end of speech, ONNX on the CPU | verified (2026-12-17): ~2–4 ms per 80 ms frame; fixtures score 0.998 / 0.000 | Code Apache-2.0; **pretrained models CC BY-NC-SA 4.0 (non-commercial; personal use OK)**. `tflite-runtime` (Linux-only) is overridden away in `pyproject.toml`. https://github.com/dscripka/openWakeWord |
+| pynput 1.8.2 (Phase 2b) | System-wide hotkeys (low-level keyboard hook) | verified (2026-12-17): no admin, keys seen with Chrome focused | LGPL-3.0. Pure Python; on Windows only needs `six`. https://pynput.readthedocs.io/ |
 
 ## Brain (ADR-0005)
 

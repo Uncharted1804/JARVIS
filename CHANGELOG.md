@@ -3,6 +3,29 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 2b hands-free (ADR-0007):
+  - "Hey JARVIS" wake word: openWakeWord `hey_jarvis`, ONNX on the CPU, on its own thread.
+  - After the wake word, a soft chime and listening until ~0.7 s of silence (Silero VAD, max 15 s).
+  - Off by default. Switched by the Face, Ctrl+Alt+M or `voice.wake.enabled`.
+- Voice barge-in: "Hey JARVIS" while JARVIS speaks stops the audio (~30 ms), cancels the reply and takes the new question. Self-trigger guards:
+  - a higher threshold while speaking;
+  - detections ignored for 300 ms after each spoken chunk starts;
+  - detections ignored while JARVIS says its own name.
+- System-wide hotkeys (pynput, no admin): hold Ctrl+Alt+J to talk, Ctrl+Alt+K to stop, Ctrl+Alt+M to toggle listening. Configurable in `[voice.hotkeys]`.
+- Privacy:
+  - one shared mic stream, open only while listening is on and a Face is connected;
+  - a ≤ 2 s in-memory ring buffer; no audio on disk or in logs;
+  - a red "Mic on · Listening for Hey JARVIS" header badge;
+  - audit events `voice.wake_detected` (score only) and `voice.listening_toggled`.
+- Protocol:
+  - server → client: `voice.wake`, `voice.listening_mode`;
+  - client → server: `voice.set_listening`, `session.focus`;
+  - `/health` adds `voice.wake` and `voice.hotkeys`.
+- Face: an always-listening switch, a Reactor flash on the wake word, a hotkey help line.
+- `scripts/wake_spike.py` (recall / false triggers / self-trigger).
+- The wake model files are in the pinned fetch manifest.
+- Persona style examples for messaging and calls.
+- Tests: 29 wake/hotkey/barge-in tests with fakes, and 3 live wake tests with Kokoro fixtures.
 - Phase 2a voice loop (ADR-0006): push-to-talk in the Face (hold the mic button, or hold Space outside the text box), local speech-to-text with faster-whisper `small` (GPU float16, CPU int8 fallback), the transcript sent through the normal chat pipeline, and replies spoken sentence by sentence with Kokoro (`bm_george`) while they stream. "Stop speaking" button and Esc; `chat.cancel` also stops speech.
 - Voice/text mode toggle (persisted); the reactor gains `listening` (follows the mic level) and `transcribing`, and speaking follows the playback level.
 - Protocol: `voice.ptt_start/ptt_stop/stop_speaking/mode` from the client; `voice.transcript/speaking/level/error` and the `listening`/`transcribing` states from the Bridge; `/health` gains `voice`.
