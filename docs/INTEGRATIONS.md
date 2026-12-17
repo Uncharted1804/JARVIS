@@ -11,11 +11,11 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | Name | Purpose | Needed for | Status | Docs |
 |---|---|---|---|---|
 | Python 3.12+ | Bridge runtime | P1 | installed (3.13, 3.14; bare `python` is 3.11) | https://www.python.org/downloads/windows/ |
-| uv | Python env + dependency manager | P1 | not installed | https://docs.astral.sh/uv/ |
+| uv | Python env + dependency manager | P1 | installed (0.13.17) | https://docs.astral.sh/uv/ |
 | Node.js LTS + npm | Frontend build | P1 | installed (v24.15.0, npm 11.12.1) | https://nodejs.org/ |
 | Git | Version control | P1 | installed (2.51.0) | https://git-scm.com/download/win |
-| Anthropic Console account + credential | JARVIS brain | P1 | not installed (no `ANTHROPIC_API_KEY`, no `ant` CLI) — **you must set this up** | https://platform.claude.com/ |
-| `anthropic` Python SDK | Messages API client | P1 | not installed | https://github.com/anthropics/anthropic-sdk-python |
+| Anthropic Console account + credential | JARVIS brain | P1 | configured, unauthenticated: JARVIS checks via the SDK and sees no credential (no `ANTHROPIC_API_KEY`, no `ant` profile, 2026-12-17) — **you must set this up** | https://platform.claude.com/ |
+| `anthropic` Python SDK | Messages API client | P1 | installed (2.22.0, project `.venv`); request shape verified against a mocked transport, not yet live | https://github.com/anthropics/anthropic-sdk-python |
 
 ## Claude Code environment (development tool, audited 2026-12-17)
 

@@ -5,8 +5,8 @@ test has been run and the evidence reviewed.
 
 | Phase | Goal | Acceptance | Status |
 |---|---|---|---|
-| 0 | Environment audit, architecture, docs | Audit report reviewed; stack confirmed; repo bootstrapped | **In progress** (docs drafted; laptop audit pending) |
-| 1 | Working foundation: Python Bridge, React shell, Claude streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed Claude reply; cancel works; tests pass | Not started |
+| 0 | Environment audit, architecture, docs | Audit report reviewed; stack confirmed; repo bootstrapped | Done (audit 2026-12-17) |
+| 1 | Working foundation: Python Bridge, React shell, Claude streaming text chat, sessions, health, start script | Launch locally, send text, receive a real streamed Claude reply; cancel works; tests pass | **In progress** (code complete; live checks need a credential) |
 | 2 | Voice: push-to-talk + hotkey, STT, TTS, "Hey JARVIS", barge-in, reactor states | Speak, hear reply, interrupt it | Not started |
 | 3 | Controlled computer operation + permission engine + approval UI + audit log | A safe multi-step task completes and is verified; an L2 action blocks until approved | Not started |
 | 4 | Memory (SQLite, FTS5; vectors only if justified), inspect/edit/delete | Retrieve a saved preference across sessions | Not started |
