@@ -95,6 +95,7 @@ class VoiceManager:
         )
         self._listening: _Listening | None = None
         self._transcribing = False
+        self._starting: object | None = None  # owner whose ptt_start is opening the mic
         self._speak_levels: asyncio.Task[None] | None = None
         self.start_chat: StartChat | None = None
 
@@ -154,18 +155,31 @@ class VoiceManager:
     # ---- push-to-talk ----------------------------------------------------------------------
 
     async def ptt_start(self, owner: Any, session: Any, send: Send) -> None:
-        if self._listening is not None or self._transcribing:
+        if self._listening is not None or self._transcribing or self._starting is not None:
             return  # double start (key repeat, two buttons): ignore
         if problem := self._ready():
             await self._error(send, session.id, *problem)
             return
         await self.stop_speaking(reason="barge_in")  # talking over JARVIS silences it
+        self._starting = owner  # disconnect() clears it while the mic is being opened
+        opening = asyncio.ensure_future(asyncio.to_thread(self.recorder.start))
         try:
-            await asyncio.to_thread(self.recorder.start)
+            await asyncio.shield(opening)
+        except asyncio.CancelledError:
+            # Cancelled (connection torn down, shutdown) while the mic was opening: the
+            # thread still finishes opening it, so close it as soon as it has.
+            self._starting = None
+            opening.add_done_callback(self._close_if_opened)
+            raise
         except MicUnavailable as e:
+            self._starting = None
             log.warning("microphone unavailable: %s", e)
             await self._error(send, session.id, "mic_unavailable", MIC_BLOCKED)
             await send({"type": "state", "state": "idle", "session_id": session.id})
+            return
+        gone, self._starting = self._starting is not owner, None
+        if gone:  # the connection closed while the mic was opening: close it again now
+            await asyncio.to_thread(self.recorder.stop)
             return
         self._listening = _Listening(
             owner,
@@ -182,6 +196,10 @@ class VoiceManager:
         if self.audit:
             self.audit.write("voice.listen", session_id=session.id)
         await send({"type": "state", "state": "listening", "session_id": session.id})
+
+    def _close_if_opened(self, opening: asyncio.Future[None]) -> None:
+        if not opening.cancelled() and opening.exception() is None:
+            asyncio.get_running_loop().run_in_executor(None, self.recorder.stop)
 
     async def _auto_stop(self, owner: Any, session: Any) -> None:
         await asyncio.sleep(self.cfg.max_record_s)
@@ -315,6 +333,8 @@ class VoiceManager:
 
     async def disconnect(self, owner: Any) -> None:
         """A connection went away: close the mic if it was listening for it."""
+        if self._starting is owner:
+            self._starting = None  # ptt_start closes the mic as soon as it has opened
         lis = self._listening
         if lis is not None and lis.owner is owner:
             self._listening = None

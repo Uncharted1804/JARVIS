@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import threading
+import time
 from pathlib import Path
 
 import numpy as np
@@ -244,13 +246,39 @@ def test_disconnect_while_listening_closes_the_mic(make_client) -> None:
         greet(ws)
         ws.send_json({"type": "voice.ptt_start", "session_id": sid})
         recv(ws, is_type("state"))
-    for _ in range(50):
-        if not rec.active:
-            break
-        import time
-
-        time.sleep(0.02)
+    deadline = time.monotonic() + 3
+    while (rec.active or rec.stops < 1) and time.monotonic() < deadline:
+        time.sleep(0.01)
     assert not rec.active and rec.stops == 1
+
+
+class _SlowStartRecorder(FakeRecorder):
+    """start() blocks until the test releases it (the mic takes a while to open)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def start(self) -> None:
+        self.entered.set()
+        assert self.release.wait(5)
+        super().start()
+
+
+def test_disconnect_while_the_mic_is_opening_closes_it(make_client) -> None:
+    rec = _SlowStartRecorder()
+    c = make_client(voice=make_voice(recorder=rec))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.ptt_start", "session_id": sid})
+        assert rec.entered.wait(2)
+    time.sleep(0.2)  # the Bridge has seen the disconnect while start() is still blocked
+    rec.release.set()
+    deadline = time.monotonic() + 3
+    while (rec.active or rec.stops < 1) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert rec.starts == 1 and rec.stops == 1 and not rec.active
 
 
 # ---- speaking -------------------------------------------------------------------------------
