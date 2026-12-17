@@ -66,7 +66,28 @@ class VoiceMode(BaseModel):
     mode: Literal["voice", "text"]
 
 
-_Msg = ChatSend | ChatCancel | VoicePttStart | VoicePttStop | VoiceStopSpeaking | VoiceMode
+class VoiceSetListening(BaseModel):
+    type: Literal["voice.set_listening"]
+    always_on: bool
+
+
+class SessionFocus(BaseModel):
+    """The session this Face shows: hands-free and hotkey turns go there."""
+
+    type: Literal["session.focus"]
+    session_id: str = Field(min_length=1, max_length=64)
+
+
+_Msg = (
+    ChatSend
+    | ChatCancel
+    | VoicePttStart
+    | VoicePttStop
+    | VoiceStopSpeaking
+    | VoiceMode
+    | VoiceSetListening
+    | SessionFocus
+)
 ClientMessage = Annotated[_Msg, Field(discriminator="type")]
 _client_adapter: TypeAdapter[_Msg] = TypeAdapter(ClientMessage)
 
@@ -118,6 +139,7 @@ def create_app(
             warming.append(asyncio.create_task(voice.warmup()))
             if callable(getattr(provider, "warmup", None)):
                 warming.append(asyncio.create_task(_warm_brain()))
+        voice.start_hotkeys()  # system-wide keys (voice.hotkeys); no admin rights needed
         yield
         for s in store.list():
             if s.task and not s.task.done():
@@ -213,6 +235,7 @@ def create_app(
             }
         )
         await conn.send({"type": "state", "state": "idle"})
+        await voice.attach(conn, conn.send)  # sends voice.listening_mode
         try:
             while True:
                 raw = await ws.receive_text()
@@ -241,12 +264,18 @@ def create_app(
             if msg.mode == "text" and voice.speaker.owner is conn:
                 await voice.stop_speaking(reason="text_mode")
             return
+        if isinstance(msg, VoiceSetListening):
+            await voice.set_always_on(msg.always_on, source="ui")
+            return
 
         s = store.get(msg.session_id)
         if s is None:
             await conn.error(msg.session_id, "not_found", "No such session.")
             return
 
+        if isinstance(msg, SessionFocus):
+            await voice.focus(conn, s)
+            return
         if isinstance(msg, ChatCancel):
             if s.busy and s.task is not None:
                 s.cancel.set()
@@ -266,10 +295,11 @@ def create_app(
         await _start_chat(conn, s, msg.text, None)
 
     async def _start_chat(
-        conn: _Connection, s: Session, text: str, mark: float | None
+        conn: _Connection, s: Session, text: str, mark: float | None, hands_free: bool = False
     ) -> str | None:
         """Start a chat turn; returns an error code if it was refused. `mark` is the
-        monotonic time push-to-talk was released (voice turns only)."""
+        monotonic time push-to-talk was released (voice turns only). Hands-free turns
+        (wake word, global hotkey) are spoken even when the Face is in text mode."""
         if len(text) > settings.max_input_chars:
             await conn.error(
                 s.id,
@@ -291,22 +321,35 @@ def create_app(
 
         s.busy = True
         s.cancel = asyncio.Event()
-        s.task = asyncio.create_task(_run_chat(conn, s, text, mark))
+        s.task = asyncio.create_task(_run_chat(conn, s, text, mark, hands_free))
         conn.tasks.add(s.task)
         s.task.add_done_callback(conn.tasks.discard)
         return None
 
-    async def _voice_start_chat(conn: Any, s: Any, text: str, mark: float) -> str | None:
-        return await _start_chat(conn, s, text, mark)
+    async def _voice_start_chat(
+        conn: Any, s: Any, text: str, mark: float, hands_free: bool
+    ) -> str | None:
+        return await _start_chat(conn, s, text, mark, hands_free)
+
+    async def _cancel_chat(sid: str) -> None:
+        """Barge-in: cancel a session's running reply and let it wind down."""
+        s = store.get(sid)
+        if s is not None and s.busy and s.task is not None:
+            s.cancel.set()
+            s.task.cancel()
+            await asyncio.wait({s.task}, timeout=2)
 
     voice.start_chat = _voice_start_chat
+    voice.cancel_chat = _cancel_chat
 
-    async def _run_chat(conn: _Connection, s: Session, text: str, mark: float | None) -> None:
+    async def _run_chat(
+        conn: _Connection, s: Session, text: str, mark: float | None, hands_free: bool = False
+    ) -> None:
         sid = s.id
         parts: list[str] = []
         finished = False
         # Voice mode: speak the reply as it streams (sentence by sentence).
-        speak = conn.voice_mode == "voice" and voice.enabled
+        speak = (conn.voice_mode == "voice" or hands_free) and voice.enabled
         speaking = False
         store.add_user(s, text)
         audit.write(

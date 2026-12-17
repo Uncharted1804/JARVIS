@@ -20,6 +20,7 @@ import os
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any, Protocol
@@ -274,6 +275,10 @@ class KokoroTTS:
 Emit = Callable[[dict[str, Any]], Awaitable[None]]
 _END = object()
 
+# The wake word gate: JARVIS saying its own name through the speakers must not wake it.
+_OWN_NAME = re.compile(r"\bjarvis\b", re.IGNORECASE)
+OWN_NAME_TAIL_S = 0.6  # the detector fires up to ~0.5 s after the word
+
 
 class Speaker:
     """Speaks one reply at a time; `stop()` silences it immediately."""
@@ -297,10 +302,19 @@ class Speaker:
         self.owner: object | None = None  # the connection whose reply is being spoken
         # Monotonic times of the steps to first audio, for the latency breakdown.
         self.timeline: dict[str, float] = {}
+        # Playback schedule (estimated: queued chunks play back to back), read by the
+        # wake-word thread to avoid waking on JARVIS's own voice.
+        self._play_end = 0.0
+        self._chunk_starts: deque[float] = deque(maxlen=8)
+        self._name_until = 0.0
 
     @property
     def speaking(self) -> bool:
         return self.active
+
+    @property
+    def session_id(self) -> str | None:
+        return self._session_id
 
     def _ensure_workers(self) -> None:
         if not self._tasks or any(t.done() for t in self._tasks):
@@ -338,14 +352,37 @@ class Speaker:
         self.timeline.setdefault(step, time.monotonic() if at is None else at)
 
     def breakdown(self) -> dict[str, int]:
-        """Milliseconds per step from release to first audio (only steps that happened)."""
+        """Milliseconds per step from release to first audio (only steps that happened).
+        Hands-free turns add "wake->audio": from the wake word to the first audio."""
         t, out, prev = self.timeline, {}, None
         for step in ("release", "stt_done", "first_token", "first_chunk", "first_synth", "audio"):
             if step in t:
                 if prev is not None:
                     out[f"{prev}->{step}"] = int((t[step] - t[prev]) * 1000)
                 prev = step
+        if "wake" in t and "audio" in t:
+            out["wake->audio"] = int((t["audio"] - t["wake"]) * 1000)
         return out
+
+    def chunk_started(self, now: float, window: float) -> bool:
+        """Did a spoken chunk start playing within the last `window` seconds?"""
+        return any(0 <= now - s < window for s in tuple(self._chunk_starts))
+
+    def says_name(self, now: float) -> bool:
+        """Is JARVIS (about to be) saying "Jarvis" through the speakers?"""
+        return now < self._name_until
+
+    def _schedule(self, seconds: float, text: str) -> None:
+        now = time.monotonic()
+        start = max(now, self._play_end)
+        self._play_end = start + seconds
+        self._chunk_starts.append(start)
+        if _OWN_NAME.search(text):
+            self._name_until = max(self._name_until, self._play_end + OWN_NAME_TAIL_S)
+
+    def _unschedule(self) -> None:
+        self._play_end = self._name_until = 0.0
+        self._chunk_starts.clear()
 
     def feed(self, text: str) -> None:
         self.note("first_token")
@@ -371,6 +408,7 @@ class Speaker:
         was_active = self.active
         self.active = False
         await asyncio.to_thread(self.player.stop)
+        self._unschedule()
         if was_active:
             if self.audit:
                 self.audit.write(
@@ -416,7 +454,7 @@ class Speaker:
             if gen == self.gen:
                 self.note("first_synth")
                 self._chars += len(item)
-                await self._audio_q.put((gen, (samples, sr)))
+                await self._audio_q.put((gen, (samples, sr, item)))
 
     async def _play_worker(self) -> None:
         while True:
@@ -444,7 +482,7 @@ class Speaker:
                         {"type": "voice.speaking", "active": False, "session_id": self._session_id}
                     )
                 continue
-            samples, sr = item
+            samples, sr, text = item
             try:
                 await asyncio.to_thread(self.player.enqueue, samples, sr)
             except Exception as e:
@@ -460,6 +498,7 @@ class Speaker:
                 await self.stop(reason="output_failed")
                 continue
             self._audio_s += samples.size / sr
+            self._schedule(samples.size / sr, text)
             if not self.active and gen == self.gen:
                 self.active = True
                 msg: dict[str, Any] = {
@@ -474,6 +513,8 @@ class Speaker:
                     log.info(
                         "release -> first audio: %d ms %s", self.first_audio_ms, self.breakdown()
                     )
+                    if "wake" in self.timeline:
+                        msg["wake_to_audio_ms"] = self.breakdown()["wake->audio"]
                 await self._send(msg)
 
     async def close(self) -> None:

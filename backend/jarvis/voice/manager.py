@@ -1,10 +1,15 @@
-"""Push-to-talk state machine and the voice side of the Bridge.
+"""The voice side of the Bridge: push-to-talk, "Hey JARVIS", hotkeys, speaking.
 
     ptt_start -> listening  (mic open, voice.level ~12 Hz, auto-stop at max_record_s)
     ptt_stop  -> transcribing -> voice.transcript -> existing chat flow (spoken in voice mode)
 
+    always-listening on (Phase 2b): wake word -> stop speaking + cancel the reply (barge-in)
+        -> chime -> listening until ~0.7 s of silence -> the same transcribe/chat path
+
 There is one microphone and one speaker, so this object is shared by all connections.
-The microphone is open only while listening; audio is never written to disk.
+Hands-free and hotkey turns go to the session of the Face that most recently focused
+one. The microphone is open only while push-to-talk records, or while always-listening
+is on and a Face is connected; audio is never written to disk.
 """
 
 from __future__ import annotations
@@ -31,6 +36,16 @@ from jarvis.voice.audio_io import (
 )
 from jarvis.voice.stt import MIN_SPEECH_S, SpeechToText, STTError
 from jarvis.voice.tts import Speaker, TextToSpeech
+from jarvis.voice.wake import (
+    Event,
+    NoSpeech,
+    SpeechDetector,
+    Utterance,
+    Wake,
+    WakeEngine,
+    WakeRunner,
+    WakeWordDetector,
+)
 
 log = logging.getLogger(__name__)
 
@@ -49,6 +64,27 @@ MIC_SILENT = (
 )
 
 
+# "Hey Jarvis, what's ..." -> "what's ...": the pre-roll usually holds the wake word.
+WAKE_PREFIX = re.compile(
+    r"^\W*(?:(?:hey|hi|hay|okay|ok|a)\W+)?(?:jarvis|javis|jervis|jarvi)\b\W*", re.IGNORECASE
+)
+
+
+def strip_wake_word(text: str) -> str:
+    rest = WAKE_PREFIX.sub("", text, count=1).strip()
+    return rest[:1].upper() + rest[1:] if rest else ""
+
+
+def ack_tone(rate: int = 24_000) -> np.ndarray:
+    """A soft two-note chime (~150 ms, about -26 dBFS): "I'm listening"."""
+    out = []
+    for freq, dur in ((660.0, 0.06), (880.0, 0.09)):
+        t = np.arange(int(rate * dur)) / rate
+        env = np.minimum(1.0, np.minimum(t, dur - t) / 0.01)  # 10 ms fades: no clicks
+        out.append(0.05 * env * np.sin(2 * np.pi * freq * t))
+    return np.concatenate(out).astype(np.float32)
+
+
 def models_missing_message(stt_model: str) -> str:
     return (
         f"Voice models aren't downloaded (Whisper {stt_model} + Kokoro). "
@@ -57,8 +93,29 @@ def models_missing_message(stt_model: str) -> str:
 
 
 Send = Callable[[dict[str, Any]], Awaitable[None]]
-# Starts a chat turn from a transcript; returns an error code or None.
-StartChat = Callable[[Any, Any, str, float], Awaitable[str | None]]
+# Starts a chat turn from a transcript; returns an error code or None. The last argument
+# is True for hands-free/hotkey turns (spoken even when the Face is in text mode).
+StartChat = Callable[[Any, Any, str, float, bool], Awaitable[str | None]]
+# Cancels a session's running reply (if any) and waits for it to wind down.
+CancelChat = Callable[[str], Awaitable[None]]
+# Builds the global hotkey listener: (bindings, hold-bindings, on_action) -> object with
+# start(), stop(), running, error.
+HotkeysFactory = Callable[[dict[str, Any], set[str], Callable[[str], None]], Any]
+
+
+@dataclass
+class _Client:
+    send: Send
+    session: Any | None = None  # the session this Face shows (session.focus)
+
+
+@dataclass
+class _WakeTurn:
+    owner: Any
+    session: Any
+    send: Send
+    at: float  # monotonic time of the detection
+    tasks: list[asyncio.Task[None]]
 
 
 @dataclass
@@ -70,6 +127,7 @@ class _Listening:
     timeout: asyncio.Task[None]
     levels: asyncio.Task[None]
     warm: asyncio.Task[None] | None = None
+    hands_free: bool = False  # started by the global hotkey: always spoken
 
 
 class VoiceManager:
@@ -83,6 +141,10 @@ class VoiceManager:
         audit=None,
         models_present: Callable[[], bool] | None = None,
         audio_init: Callable[[], object] | None = None,
+        wake_detector: WakeWordDetector | None = None,
+        vad: SpeechDetector | None = None,
+        wake_present: Callable[[], bool] | None = None,
+        hotkeys_factory: HotkeysFactory | None = None,
     ) -> None:
         self._audio_init = audio_init
         self.cfg = cfg
@@ -101,6 +163,35 @@ class VoiceManager:
         self.start_chat: StartChat | None = None
         self._stt_done_at: float | None = None  # when the last transcript was ready
         self._starting: object | None = None  # owner whose ptt_start is opening the mic
+        # ---- Phase 2b: always-listening, wake word, hotkeys ----
+        self.cancel_chat: CancelChat | None = None
+        self.always_on = cfg.wake.enabled  # the runtime switch (Face, hotkey, config)
+        self._clients: dict[Any, _Client] = {}
+        self._primary: Any | None = None  # the Face hands-free turns go to
+        self.wake_detector = wake_detector
+        self._wake_present = wake_present or (lambda: not models.wake_missing(cfg.models_dir))
+        self.engine: WakeEngine | None = None
+        if wake_detector is not None and vad is not None:
+            self.engine = WakeEngine(
+                cfg.wake,
+                wake_detector,
+                vad,
+                speaking=lambda: self.speaker.active,
+                chunk_started=self.speaker.chunk_started,
+                says_name=self.speaker.says_name,
+                paused=lambda: (
+                    self._listening is not None or self._transcribing or self._starting is not None
+                ),
+            )
+        self.runner: WakeRunner | None = None  # running while the mic listens for the wake word
+        self._sync_lock = asyncio.Lock()
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._wake: _WakeTurn | None = None  # a hands-free command being captured
+        self._wake_at: float | None = None  # detection time of the turn being answered
+        self._bg: set[asyncio.Task[None]] = set()
+        self._hotkeys_factory = hotkeys_factory
+        self.hotkeys: Any | None = None
+        self._ack = ack_tone()
 
     # ---- status ------------------------------------------------------------------------
 
@@ -121,6 +212,21 @@ class VoiceManager:
             },
             "tts": {"voice": self.tts.voice, "loaded": self.tts.loaded},
             "models_present": self.models_present(),
+            "wake": {
+                "enabled": self.always_on,
+                "model": self.cfg.wake.model,
+                "loaded": bool(self.wake_detector and self.wake_detector.loaded),
+                "listening": self.runner is not None,
+                "models_present": self._wake_present(),
+            },
+            "hotkeys": {
+                "enabled": self.cfg.hotkeys.enabled,
+                "running": bool(self.hotkeys and self.hotkeys.running),
+                "push_to_talk": self.cfg.hotkeys.push_to_talk,
+                "stop": self.cfg.hotkeys.stop,
+                "toggle_listening": self.cfg.hotkeys.toggle_listening,
+                "error": getattr(self.hotkeys, "error", None),
+            },
         }
 
     @property
@@ -157,12 +263,15 @@ class VoiceManager:
 
     # ---- push-to-talk ----------------------------------------------------------------------
 
-    async def ptt_start(self, owner: Any, session: Any, send: Send) -> None:
+    async def ptt_start(
+        self, owner: Any, session: Any, send: Send, hands_free: bool = False
+    ) -> None:
         if self._listening is not None or self._transcribing or self._starting is not None:
             return  # double start (key repeat, two buttons): ignore
         if problem := self._ready():
             await self._error(send, session.id, *problem)
             return
+        self._end_wake_turn()  # push-to-talk wins over a hands-free command being captured
         await self.stop_speaking(reason="barge_in")  # talking over JARVIS silences it
         self._starting = owner  # disconnect() clears it while the mic is being opened
         opening = asyncio.ensure_future(asyncio.to_thread(self.recorder.start))
@@ -195,6 +304,7 @@ class VoiceManager:
                     send, lambda: self.recorder.level, lambda: self._listening is not None
                 )
             ),
+            hands_free=hands_free,
         )
         if self.cfg.stt.keep_gpu_warm and callable(getattr(self.stt, "keep_warm", None)):
             self._listening.warm = asyncio.create_task(self._keep_gpu_warm())
@@ -232,16 +342,26 @@ class VoiceManager:
         if lis.warm is not None:
             lis.warm.cancel()
         self._transcribing = True
+        self._wake_at = None
         try:
             audio = await asyncio.to_thread(self.recorder.stop)
-            await self._after_recording(lis, audio, released, reason)
+            await self._after_recording(
+                lis.owner, lis.session, lis.send, audio, released, reason, lis.hands_free
+            )
         finally:
             self._transcribing = False
 
     async def _after_recording(
-        self, lis: _Listening, audio: np.ndarray, released: float, reason: str
+        self,
+        owner: Any,
+        session: Any,
+        send: Send,
+        audio: np.ndarray,
+        released: float,
+        reason: str,
+        hands_free: bool = False,
     ) -> None:
-        sid, send = lis.session.id, lis.send
+        sid = session.id
         audio_s = audio.size / STT_RATE
         await send({"type": "state", "state": "transcribing", "session_id": sid})
         peak = float(np.abs(audio).max()) if audio.size else 0.0
@@ -273,6 +393,8 @@ class VoiceManager:
                 await send({"type": "state", "state": "idle", "session_id": sid})
                 return
             text, stt_ms = t.text, t.stt_ms
+        if reason.startswith("wake"):
+            text = strip_wake_word(text)
         if not re.search(r"\w", text):
             text = ""
         if self.audit:
@@ -300,7 +422,7 @@ class VoiceManager:
             return
         if self.start_chat is not None:
             self._stt_done_at = time.monotonic()
-            code = await self.start_chat(lis.owner, lis.session, text, released)
+            code = await self.start_chat(owner, session, text, released, hands_free)
             if code is not None:
                 await send({"type": "state", "state": "idle", "session_id": sid})
 
@@ -319,6 +441,9 @@ class VoiceManager:
         await self.speaker.begin(self._speaking_send(send), session_id, mark, owner)
         if mark is not None and self._stt_done_at is not None:
             self.speaker.note("stt_done", self._stt_done_at)
+        if mark is not None and self._wake_at is not None:
+            self.speaker.note("wake", self._wake_at)
+        self._wake_at = None
         return True
 
     def _speaking_send(self, send: Send) -> Send:
@@ -349,10 +474,290 @@ class VoiceManager:
                 await send({"type": "voice.level", "rms": round(min(1.0, level()), 4)})
                 await asyncio.sleep(1 / LEVEL_HZ)
 
+    # ---- clients ------------------------------------------------------------------------------
+
+    def _spawn(self, coro: Awaitable[None]) -> None:
+        task = asyncio.ensure_future(coro)
+        self._bg.add(task)
+        task.add_done_callback(self._bg.discard)
+
+    async def attach(self, owner: Any, send: Send) -> None:
+        """A Face connected: tell it the listening mode. It gets hands-free turns once it
+        focuses a session."""
+        self._loop = asyncio.get_running_loop()
+        self._clients[owner] = _Client(send)
+        await send({"type": "voice.listening_mode", "always_on": self.always_on})
+
+    async def focus(self, owner: Any, session: Any) -> None:
+        client = self._clients.get(owner)
+        if client is None:
+            return
+        client.session = session
+        self._primary = owner
+        await self._sync_listening()
+
+    def _primary_client(self) -> tuple[Any, _Client] | None:
+        client = self._clients.get(self._primary) if self._primary is not None else None
+        if client is None or client.session is None:
+            return None
+        return self._primary, client
+
+    async def _broadcast(self, msg: dict[str, Any]) -> None:
+        for client in list(self._clients.values()):
+            with contextlib.suppress(Exception):
+                await client.send(msg)
+
+    # ---- always-listening ---------------------------------------------------------------------
+
+    def _wake_problem(self) -> tuple[str, str] | None:
+        if problem := self._ready():
+            return problem
+        if self.engine is None or not self._wake_present():
+            return ("voice_models_missing", wake_missing_message())
+        return None
+
+    async def set_always_on(self, on: bool, source: str) -> None:
+        """The always-listening master switch (Face toggle, hotkey). Not persisted."""
+        if on and (problem := self._wake_problem()):
+            await self._broadcast_error(*problem)
+            on = False
+        if on != self.always_on and self.audit:
+            self.audit.write("voice.listening_toggled", always_on=on, source=source)
+        self.always_on = on
+        await self._broadcast({"type": "voice.listening_mode", "always_on": on})
+        await self._sync_listening()
+
+    async def _broadcast_error(self, code: str, message: str) -> None:
+        await self._broadcast(
+            {"type": "voice.error", "session_id": None, "code": code, "message": message}
+        )
+
+    def _want_listening(self) -> bool:
+        return (
+            self.always_on
+            and self.engine is not None
+            and self._primary_client() is not None
+            and self._wake_problem() is None
+        )
+
+    async def _sync_listening(self) -> None:
+        """Open the mic for the wake word, or close it, to match the switch. The mic
+        listens only while always-listening is on and a Face is connected."""
+        async with self._sync_lock:
+            want = self._want_listening()
+            if want and self.runner is None:
+                try:
+                    self.runner = await asyncio.to_thread(self._start_runner)
+                except Exception as e:
+                    log.warning("always-listening failed to start: %s", e)
+                    self.always_on = False
+                    if self.audit:
+                        self.audit.write("voice.listening_toggled", always_on=False, source="error")
+                    await self._broadcast({"type": "voice.listening_mode", "always_on": False})
+                    mic = isinstance(e, MicUnavailable)
+                    await self._broadcast_error(
+                        "mic_unavailable" if mic else "wake_failed",
+                        MIC_BLOCKED if mic else f"Wake word failed to start: {e}",
+                    )
+                    return
+                log.info("always-listening on (wake word %s)", self.cfg.wake.model)
+            elif not want and self.runner is not None:
+                runner, self.runner = self.runner, None
+                self._end_wake_turn()
+                await asyncio.to_thread(self._stop_runner, runner)
+                log.info("always-listening off: microphone released")
+
+    def _start_runner(self) -> WakeRunner:
+        assert self.engine is not None
+        self.engine.detector.load()
+        self.engine.vad.load()
+        runner = WakeRunner(self.engine, self._emit)
+        runner.start()
+        try:
+            self.recorder.listen(runner.push)  # shares the push-to-talk stream
+        except Exception:
+            runner.stop()
+            raise
+        return runner
+
+    def _stop_runner(self, runner: WakeRunner) -> None:
+        try:
+            self.recorder.unlisten()
+        finally:
+            runner.stop()  # also clears the ring buffer
+
+    def _emit(self, ev: Event) -> None:
+        """Called on the wake thread."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._spawn, self._on_event(ev))
+
+    async def _on_event(self, ev: Event) -> None:
+        if isinstance(ev, Wake):
+            await self._on_wake(ev)
+        elif isinstance(ev, Utterance):
+            await self._on_utterance(ev)
+        elif isinstance(ev, NoSpeech):
+            await self._on_no_speech()
+
+    async def _on_wake(self, ev: Wake) -> None:
+        primary = self._primary_client()
+        if (
+            primary is None
+            or self.runner is None
+            or self._listening is not None
+            or self._transcribing
+        ):
+            if self.engine is not None:
+                self.engine.cancel()
+            return
+        owner, client = primary
+        session, send = client.session, client.send
+        detected = time.monotonic()
+        # Barge-in: silence first (same path as Stop), then cancel the reply.
+        was_speaking = await self.stop_speaking(reason="wake")
+        stopped_ms = int((time.monotonic() - detected) * 1000)
+        await self._cancel_replies(session.id)
+        turn = _WakeTurn(owner, session, send, detected, [])
+        self._wake = turn
+        if self.cfg.wake.acknowledge == "tone":
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self.player.enqueue, self._ack, 24_000)
+        if self.audit:
+            self.audit.write(
+                "voice.wake_detected",
+                session_id=session.id,
+                score=round(ev.score, 3),
+                barge_in=was_speaking,
+                stop_ms=stopped_ms if was_speaking else None,
+            )
+        log.info(
+            "wake word (score %.2f)%s",
+            ev.score,
+            f", speech stopped in {stopped_ms} ms" if was_speaking else "",
+        )
+        await send({"type": "voice.wake", "score": round(ev.score, 3), "session_id": session.id})
+        await send({"type": "state", "state": "listening", "session_id": session.id})
+        engine = self.engine
+        turn.tasks.append(
+            asyncio.create_task(
+                self._level_loop(
+                    send,
+                    lambda: self.recorder.level,
+                    lambda: self._wake is turn and engine is not None and engine.capturing,
+                )
+            )
+        )
+        if self.cfg.stt.keep_gpu_warm and callable(getattr(self.stt, "keep_warm", None)):
+            turn.tasks.append(asyncio.create_task(self._keep_gpu_warm()))
+
+    async def _cancel_replies(self, focused_sid: str) -> None:
+        if self.cancel_chat is None:
+            return
+        for sid in {focused_sid, self.speaker.session_id} - {None}:
+            await self.cancel_chat(sid)  # type: ignore[arg-type]
+
+    def _end_wake_turn(self) -> _WakeTurn | None:
+        turn, self._wake = self._wake, None
+        if turn is not None:
+            for t in turn.tasks:
+                t.cancel()
+            if self.engine is not None and self.engine.capturing:
+                self.engine.cancel()
+        return turn
+
+    async def _on_utterance(self, ev: Utterance) -> None:
+        turn = self._end_wake_turn()
+        if turn is None or turn.owner not in self._clients:
+            return
+        ended = time.monotonic()
+        self._transcribing = True
+        self._wake_at = turn.at
+        try:
+            await self._after_recording(
+                turn.owner,
+                turn.session,
+                turn.send,
+                ev.audio,
+                ended,
+                f"wake_{ev.reason}",
+                hands_free=True,
+            )
+        finally:
+            self._transcribing = False
+
+    async def _on_no_speech(self) -> None:
+        turn = self._end_wake_turn()
+        if turn is None:
+            return
+        if not self.speaker.active:
+            await asyncio.to_thread(self.player.stop)  # close the stream the chime opened
+        await turn.send({"type": "state", "state": "idle", "session_id": turn.session.id})
+
+    # ---- global hotkeys -----------------------------------------------------------------------
+
+    def start_hotkeys(self) -> None:
+        """Install the system-wide hotkeys (called once at startup)."""
+        if not (self.enabled and self.cfg.hotkeys.enabled) or self._hotkeys_factory is None:
+            return
+        from jarvis.voice.hotkeys import parse_combo
+
+        self._loop = asyncio.get_running_loop()
+        hk = self.cfg.hotkeys
+        bindings = {
+            "push_to_talk": parse_combo(hk.push_to_talk),
+            "stop": parse_combo(hk.stop),
+            "toggle_listening": parse_combo(hk.toggle_listening),
+        }
+        self.hotkeys = self._hotkeys_factory(bindings, {"push_to_talk"}, self._hotkey_thread)
+        self.hotkeys.start()
+        if self.hotkeys.running:
+            log.info("global hotkeys: %s", ", ".join(c.text for c in bindings.values()))
+
+    def _hotkey_thread(self, action: str) -> None:
+        """Called on the keyboard hook thread: hand over and return at once."""
+        loop = self._loop
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(self._spawn, self.hotkey(action))
+
+    async def hotkey(self, action: str) -> None:
+        if action == "toggle_listening":
+            await self.set_always_on(not self.always_on, source="hotkey")
+            return
+        if action == "stop":
+            ended = self._end_wake_turn()
+            await self.stop_speaking(reason="hotkey")
+            primary = self._primary_client()
+            await self._cancel_replies(primary[1].session.id if primary else None)  # type: ignore[arg-type]
+            if ended is not None:
+                await ended.send({"type": "state", "state": "idle", "session_id": ended.session.id})
+            return
+        if action == "push_to_talk_up":
+            lis = self._listening
+            if lis is not None:
+                await self.ptt_stop(lis.owner, lis.session.id)
+            return
+        if action == "push_to_talk":
+            primary = self._primary_client()
+            if primary is None:
+                log.info("push-to-talk hotkey: no Face connected")
+                return
+            owner, client = primary
+            await self._cancel_replies(client.session.id)  # talking over a reply interrupts it
+            await self.ptt_start(owner, client.session, client.send, hands_free=True)
+
     # ---- lifecycle ---------------------------------------------------------------------------
 
     async def disconnect(self, owner: Any) -> None:
         """A connection went away: close the mic if it was listening for it."""
+        self._clients.pop(owner, None)
+        if self._primary is owner:
+            self._primary = next(
+                (o for o, c in reversed(self._clients.items()) if c.session is not None), None
+            )
+        if self._wake is not None and self._wake.owner is owner:
+            self._end_wake_turn()
+        await self._sync_listening()  # no Face left: the mic stops listening
         if self._starting is owner:
             self._starting = None  # ptt_start closes the mic as soon as it has opened
         lis = self._listening
@@ -367,6 +772,16 @@ class VoiceManager:
             await self.stop_speaking(reason="disconnect")
 
     async def close(self) -> None:
+        if self.hotkeys is not None:
+            hotkeys, self.hotkeys = self.hotkeys, None
+            await asyncio.to_thread(hotkeys.stop)
+        self._end_wake_turn()
+        if self.runner is not None:
+            runner, self.runner = self.runner, None
+            with contextlib.suppress(Exception):
+                await asyncio.to_thread(self._stop_runner, runner)
+        for t in list(self._bg):
+            t.cancel()
         lis, self._listening = self._listening, None
         if lis is not None:
             lis.timeout.cancel()
@@ -380,11 +795,17 @@ class VoiceManager:
         await self.speaker.close()
 
 
+def wake_missing_message() -> str:
+    return f"Wake word model isn't downloaded. Run: {models.FETCH_COMMAND}"
+
+
 def build_voice(cfg: VoiceConfig, audit=None) -> VoiceManager:
     """The real components. Nothing is loaded and no device is opened here."""
     from jarvis.voice.audio_io import SoundDevicePlayer, SoundDeviceRecorder, init_portaudio
+    from jarvis.voice.hotkeys import GlobalHotkeys
     from jarvis.voice.stt import FasterWhisperSTT
     from jarvis.voice.tts import KokoroTTS
+    from jarvis.voice.wake import OpenWakeWordDetector, SileroVAD
 
     kdir = models.kokoro_dir(cfg.models_dir)
     return VoiceManager(
@@ -408,4 +829,7 @@ def build_voice(cfg: VoiceConfig, audit=None) -> VoiceManager:
         player=SoundDevicePlayer(cfg.output_device),
         audit=audit,
         audio_init=init_portaudio,
+        wake_detector=OpenWakeWordDetector(models.wake_dir(cfg.models_dir), cfg.wake.model),
+        vad=SileroVAD(models.wake_dir(cfg.models_dir)),
+        hotkeys_factory=GlobalHotkeys,
     )

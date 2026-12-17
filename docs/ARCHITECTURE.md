@@ -1,6 +1,6 @@
 # JARVIS Architecture (v0.1, Phase 0 draft)
 
-Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Section 4 reflects the built protocol; section 6 the Phase 2a voice loop as built (ADR-0006). Anything marked
+Status: **accepted for Phase 1** (audit done 2026-12-17; brain changed to local Ollama by ADR-0005). Section 4 reflects the built protocol; section 6 the voice loop as built (ADR-0006, ADR-0007). Anything marked
 _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
 
 ## 1. Shape of the system
@@ -102,8 +102,11 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
 - HTTP:
   - `GET /health` (no auth): `{status, version, uptime_s, llm: {provider, model,
     reachable, model_present}, voice: {enabled, stt: {model, device, loaded}, tts:
-    {voice, loaded}, models_present}}` (`stt.device` is the configured value until
-    the model loads, then the device actually used). For Ollama, `reachable`/`model_present` come
+    {voice, loaded}, models_present, wake: {enabled, model, loaded, listening,
+    models_present}, hotkeys: {enabled, running, push_to_talk, stop,
+    toggle_listening, error}}}` (`stt.device` is the configured value until
+    the model loads, then the device actually used; `wake.enabled` is the
+    always-listening switch, `wake.listening` whether the mic is open for it). For Ollama, `reachable`/`model_present` come
     from `/api/tags` (`model_present` is `null` when unreachable). For Claude
     both are `null` and `llm.credential_present` (bool) is added: the SDK is
     asked whether it can resolve a credential; no network call, no value.
@@ -119,10 +122,16 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
     `chat.send {session_id, text}`, `chat.cancel {session_id}` (also stops speech);
     voice (Phase 2a): `voice.ptt_start {session_id}`, `voice.ptt_stop {session_id}`,
     `voice.stop_speaking` (audio only; the text keeps streaming), `voice.mode {mode:
-    voice|text}` (only `voice` mode speaks replies; the Face sends it on every connect)
+    voice|text}` (only `voice` mode speaks replies; the Face sends it on every connect);
+    Phase 2b: `voice.set_listening {always_on}` (the always-listening switch, any
+    client; not persisted) and `session.focus {session_id}` (the session this Face
+    shows; sent on connect and on every selection change: hands-free and hotkey
+    turns go to the most recently focused Face's session, and are spoken even in
+    text mode)
   - server → client:
     - `hello {model, provider, paid}` on connect, plus `today_cost_usd,
-      daily_cap_usd` when `paid`
+      daily_cap_usd` when `paid`; then `state {idle}` and
+      `voice.listening_mode {always_on}`
     - `state {state: idle|listening|transcribing|thinking|speaking|error, session_id?}`
       (`executing` arrives with tools in Phase 3)
     - voice: `voice.transcript {session_id, text, stt_ms, audio_s}` (empty `text` =
@@ -130,7 +139,11 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
       release_to_audio_ms?}`, `voice.level {rms}` (≤ 12 Hz while listening or
       speaking), `voice.error {session_id, code, message}` with codes
       `mic_unavailable`, `stt_failed`, `voice_models_missing`, `tts_failed`,
-      `voice_disabled`
+      `voice_disabled`, `wake_failed`
+    - Phase 2b: `voice.wake {score, session_id}` (wake word heard; a `state
+      listening` follows), `voice.listening_mode {always_on}` (to every client, on
+      connect and on each change, including an automatic switch-off when the mic
+      fails); `voice.speaking` adds `wake_to_audio_ms` on hands-free turns
     - `chat.delta {session_id, text}`
     - `chat.done {session_id, stop_reason, model, prompt_tokens, output_tokens, detail, …}`
       - Ollama adds `tokens_per_s` and `done_reason`; Claude adds `usage`,
@@ -199,7 +212,7 @@ Config note: the Phase 1 spec names `chat.max_input_chars` /
 | Memory | SQLite (`data/jarvis.db`, git-ignored), FTS5 first, vectors only if needed | 4 |
 | Task state | Same SQLite DB | 6 |
 
-## 6. Voice (Phase 2a as built; 2b planned)
+## 6. Voice (Phase 2a + 2b as built)
 
 Everything runs on the laptop: audio never leaves it, and only the transcript
 text goes to the brain. Decisions and measurements: ADR-0006.
@@ -225,7 +238,7 @@ Esc / Stop speaking ──voice.stop_speaking──► drop queues + abort the o
 | STT | faster-whisper 1.2.1 `small`, `device=auto` (CUDA float16, CPU int8 fallback), `beam_size 5`, `vad_filter`, `language="en"` | ~0.26–0.6 s for 4–5 s of speech on the RTX 4060. CPU int8: ~2.6 s. |
 | TTS | kokoro-onnx 0.6.1, full-precision `kokoro-v1.0.onnx`, voice `bm_george` (en-gb), CPU, 8 intra-op threads, no spinning | RTF ~0.38; the int8 model was 10× slower on this CPU. |
 | Playback | `sounddevice` OutputStream opened when a spoken reply begins, callback fed from a deque | Stop = clear queues + `abort()`: 9–26 ms measured. |
-| Barge-in | Pressing PTT while JARVIS speaks stops speech and any running reply | Wake word / VAD barge-in: Phase 2b. |
+| Barge-in | Pressing PTT (or the PTT hotkey) or saying "Hey JARVIS" while JARVIS speaks stops speech, then cancels any running reply | 2b: audio stops 27–34 ms after the wake word is detected. |
 
 **Latency (release → first audio):** ~0.95 s warm (median of 5), ~1.2 s on the
 first press after startup: STT ~0.19–0.31 s + first LLM token ~0.15 s + first
@@ -247,9 +260,35 @@ fit; Kokoro uses no VRAM.
 published SHA-256 / git blob hashes. The Bridge never downloads; if files are
 missing, voice reports `voice_models_missing` with that command.
 
-**Phase 2b (planned):** wake word (openWakeWord `hey_jarvis` or Porcupine), VAD
-barge-in while speaking, global hotkey outside the page, streaming STT. The
-always-on mic stays optional and visibly indicated.
+### Hands-free (Phase 2b, ADR-0007)
+
+```
+always-listening on ─┐ (Face toggle, Ctrl+Alt+M, or voice.wake.enabled; off by default)
+                     ▼ only while a Face is connected
+one InputStream ──► wake thread: 80 ms int16 frames ──► openWakeWord hey_jarvis (CPU)
+  (shared with PTT)      │ ring buffer ≤ 2 s                    │ score ≥ 0.5 (0.8 while speaking)
+                         │                                      ▼
+                         │       stop speaking (barge-in) → cancel reply → chime
+                         │                                      ▼
+                         └──────► capture: 1 s pre-roll + frames; Silero VAD → end after
+                                  700 ms silence (max 15 s; give up after 5 s of nothing)
+                                                                ▼
+                          faster-whisper → strip "Hey Jarvis" → same chat + TTS path
+```
+
+- `voice/wake.py`: `WakeEngine` is a pure frame-by-frame state machine (detect →
+  capture → `Wake` / `Utterance` / `NoSpeech` events); `WakeRunner` feeds it from
+  the shared stream on its own thread.
+- Self-trigger guards while JARVIS speaks: the higher threshold; detections are
+  ignored within 300 ms of a spoken chunk starting, and while JARVIS is saying
+  "Jarvis" itself (the Speaker keeps each chunk's text and playback schedule).
+- `voice/hotkeys.py`: pynput low-level hook, no admin; hold Ctrl+Alt+J = PTT,
+  Ctrl+Alt+K = stop, Ctrl+Alt+M = listening on/off (`[voice.hotkeys]`).
+- Measured (real models, fixture audio streamed in real time): wake → first
+  audio 2.9–3.5 s, including ~2 s of saying the command and the 0.7 s silence
+  wait; endpoint → first audio 0.67–0.78 s. Wake model: ~2–4 ms per 80 ms frame,
+  ~5% of one core.
+- Streaming STT was not needed and is not built.
 
 ## 7. Computer control (Phase 3, preview)
 

@@ -1,4 +1,4 @@
-import type { CSSProperties } from "react";
+import { type CSSProperties, useEffect, useState } from "react";
 import type { ReactorState } from "../protocol";
 
 const LABEL: Record<ReactorState, string> = {
@@ -14,10 +14,20 @@ interface Props {
   state: ReactorState;
   offline: boolean;
   level?: number; // 0..1 audio level while listening or speaking
+  wakeCount?: number; // changes when "Hey JARVIS" is heard: a brief flash
 }
 
-export function Reactor({ state, offline, level = 0 }: Props) {
-  const cls = offline ? "offline" : state;
+const FLASH_MS = 600;
+
+export function Reactor({ state, offline, level = 0, wakeCount = 0 }: Props) {
+  const [flash, setFlash] = useState(false);
+  useEffect(() => {
+    if (wakeCount === 0) return;
+    setFlash(true);
+    const id = setTimeout(() => setFlash(false), FLASH_MS);
+    return () => clearTimeout(id);
+  }, [wakeCount]);
+  const cls = (offline ? "offline" : state) + (flash ? " reactor--wake" : "");
   // RMS of speech is small (~0.02–0.3); a square root makes quiet speech visible.
   const shown = Math.min(1, Math.sqrt(Math.max(0, level)) * 1.6);
   const style = { "--level": shown.toFixed(3) } as CSSProperties;

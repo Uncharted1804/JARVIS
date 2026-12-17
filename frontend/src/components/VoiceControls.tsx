@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { ReactorState } from "../protocol";
+import type { HotkeyHealth, ReactorState } from "../protocol";
 
 interface Props {
   reactor: ReactorState;
@@ -8,6 +8,17 @@ interface Props {
   onStart: () => void;
   onStop: () => void;
   onStopSpeaking: () => void;
+  alwaysOn: boolean;
+  onToggleListening: (on: boolean) => void;
+  hotkeys: HotkeyHealth | null;
+}
+
+/** "ctrl+alt+j" -> "Ctrl+Alt+J" */
+export function formatCombo(combo: string): string {
+  return combo
+    .split("+")
+    .map((p) => (p.length === 1 ? p.toUpperCase() : p[0]!.toUpperCase() + p.slice(1)))
+    .join("+");
 }
 
 /** True when keystrokes belong to a text field (Space must type a space there). */
@@ -20,9 +31,19 @@ export function isTypingTarget(el: EventTarget | null): boolean {
 /**
  * Push-to-talk: press and hold the mic button, or hold Space while focus is outside the
  * text box. Releasing, leaving the button, or switching away from the window ends capture.
- * Esc stops JARVIS speaking. (A global hotkey outside the page is Phase 2b.)
+ * Esc stops JARVIS speaking. System-wide hotkeys (outside the page) come from the Bridge.
  */
-export function VoiceControls({ reactor, speaking, enabled, onStart, onStop, onStopSpeaking }: Props) {
+export function VoiceControls({
+  reactor,
+  speaking,
+  enabled,
+  onStart,
+  onStop,
+  onStopSpeaking,
+  alwaysOn,
+  onToggleListening,
+  hotkeys,
+}: Props) {
   const holding = useRef(false);
   const [pressed, setPressed] = useState(false);
   const listening = reactor === "listening";
@@ -119,6 +140,23 @@ export function VoiceControls({ reactor, speaking, enabled, onStart, onStop, onS
         <button type="button" className="voice__stop" onClick={onStopSpeaking}>
           Stop speaking <kbd>Esc</kbd>
         </button>
+      )}
+      <label className={`listen-toggle${alwaysOn ? " listen-toggle--on" : ""}`}>
+        <input
+          type="checkbox"
+          role="switch"
+          checked={alwaysOn}
+          disabled={!enabled}
+          onChange={(e) => onToggleListening(e.target.checked)}
+        />
+        <span>Always listening for “Hey JARVIS”</span>
+      </label>
+      {hotkeys?.running && (
+        <div className="voice__help">
+          Anywhere: hold <kbd>{formatCombo(hotkeys.push_to_talk)}</kbd> to talk ·{" "}
+          <kbd>{formatCombo(hotkeys.stop)}</kbd> stop · <kbd>{formatCombo(hotkeys.toggle_listening)}</kbd>{" "}
+          listening on/off
+        </div>
       )}
     </div>
   );

@@ -48,10 +48,12 @@ def test_repo_persona_files_load() -> None:
     assert prompt.startswith("You are JARVIS, Shaurya's personal assistant")
     assert "{user_name}" not in prompt
     ex = s.load_persona_examples()
-    assert 8 <= len(ex) <= 12 and len(ex) % 2 == 0
+    # 2a: 4-6 pairs; 2b added messaging and calls. Each pair costs context every request.
+    assert 8 <= len(ex) <= 16 and len(ex) % 2 == 0
     assert [m["role"] for m in ex[:2]] == ["user", "assistant"]
     users = [m["content"] for m in ex if m["role"] == "user"]
     assert "Remind me to call Arjun at 5 pm" in users and "Open Spotify" in users
+    assert "Tell Rahul I'm on my way" in users and "Call Mom" in users
     for m in ex:
         assert "{user_name}" not in m["content"]
         low = m["content"].lower()

@@ -259,3 +259,56 @@ describe("voice (Phase 2a)", () => {
     }
   });
 });
+
+describe("hands-free (Phase 2b)", () => {
+  it("is off until the Bridge says otherwise, and follows listening_mode", () => {
+    let s = withSession();
+    expect(s.alwaysOn).toBe(false);
+    s = server(s, { v: 1, type: "voice.listening_mode", always_on: true });
+    expect(s.alwaysOn).toBe(true);
+    s = server(s, { v: 1, type: "voice.listening_mode", always_on: false });
+    expect(s.alwaysOn).toBe(false);
+  });
+
+  it("drops the listening indicator when the connection drops", () => {
+    let s = server(withSession(), { v: 1, type: "voice.listening_mode", always_on: true });
+    s = reducer(s, { kind: "conn", conn: "closed" });
+    expect(s.alwaysOn).toBe(false);
+  });
+
+  it("counts wake words (the Reactor flashes) and records wake-to-audio", () => {
+    let s = withSession();
+    s = server(s, { v: 1, type: "voice.wake", score: 0.93, session_id: "s1" });
+    s = server(s, { v: 1, type: "voice.wake", score: 0.88 });
+    expect(s.wakeCount).toBe(2);
+    s = server(s, {
+      v: 1, type: "voice.speaking", active: true, session_id: "s1",
+      release_to_audio_ms: 950, wake_to_audio_ms: 2400,
+    });
+    expect(s.lastWakeToAudioMs).toBe(2400);
+    expect(s.lastReleaseToAudioMs).toBe(950);
+  });
+
+  it("takes the hotkeys from health", () => {
+    const hotkeys = {
+      enabled: true, running: true, push_to_talk: "ctrl+alt+j", stop: "ctrl+alt+k",
+      toggle_listening: "ctrl+alt+m", error: null,
+    };
+    const s = reducer(withSession(), {
+      kind: "health",
+      llm: { provider: "ollama", model: "qwen3:8b", reachable: true, model_present: true },
+      voice: {
+        enabled: true, stt: { model: "small", device: "cuda", loaded: true },
+        tts: { voice: "bm_george", loaded: true }, models_present: true, hotkeys,
+      },
+    });
+    expect(s.hotkeys).toEqual(hotkeys);
+  });
+
+  it("parses the new messages", () => {
+    expect(parseServerMessage('{"v":1,"type":"voice.wake","score":0.9}')).not.toBeNull();
+    expect(
+      parseServerMessage('{"v":1,"type":"voice.listening_mode","always_on":true}'),
+    ).not.toBeNull();
+  });
+});

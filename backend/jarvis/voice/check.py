@@ -19,6 +19,14 @@ def main() -> int:
     gone = models.missing(v.models_dir, v.stt.model)
     print(f"voice_models={'present' if not gone else f'missing ({len(gone)} files)'}")
     print(f"stt={v.stt.model} on {v.stt.device}; tts={v.tts.voice}")
+    wake_gone = models.wake_missing(v.models_dir)
+    print(f"wake_models={'present' if not wake_gone else f'missing ({len(wake_gone)} files)'}")
+    print(
+        f"always_listening_at_start={'on' if v.wake.enabled else 'off'}; "
+        f"hotkeys={'on' if v.hotkeys.enabled else 'off'} "
+        f"({v.hotkeys.push_to_talk} talk, {v.hotkeys.stop} stop, "
+        f"{v.hotkeys.toggle_listening} listening)"
+    )
     wheels = importlib.util.find_spec("nvidia") is not None
     toolkit = ctypes.util.find_library("cublas64_12") is not None
     if wheels:

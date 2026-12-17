@@ -34,12 +34,25 @@ export interface LlmHealth {
   credential_present?: boolean;
 }
 
+/** GET /health → voice.hotkeys (system-wide keys, Phase 2b). */
+export interface HotkeyHealth {
+  enabled: boolean;
+  running: boolean;
+  push_to_talk: string; // e.g. "ctrl+alt+j" (hold)
+  stop: string;
+  toggle_listening: string;
+  error: string | null;
+}
+
 /** GET /health → voice. */
 export interface VoiceHealth {
   enabled: boolean;
   stt: { model: string; device: string; loaded: boolean };
   tts: { voice: string; loaded: boolean };
   models_present: boolean;
+  // Phase 2b
+  wake?: { enabled: boolean; model: string; loaded: boolean; listening: boolean; models_present: boolean };
+  hotkeys?: HotkeyHealth;
 }
 
 export interface Health {
@@ -98,13 +111,19 @@ export type ServerMessage =
       active: boolean;
       session_id?: string | null;
       release_to_audio_ms?: number;
+      wake_to_audio_ms?: number; // hands-free turns: wake word -> first audio
     }
   | { v: 1; type: "voice.level"; rms: number }
+  // Phase 2b: the wake word was heard (JARVIS now listens for the command).
+  | { v: 1; type: "voice.wake"; score: number; session_id?: string }
+  // Always-listening switch (sent on connect and on every change, by any client).
+  | { v: 1; type: "voice.listening_mode"; always_on: boolean }
   | {
       v: 1;
       type: "voice.error";
       session_id: string | null;
-      // mic_unavailable | stt_failed | voice_models_missing | tts_failed | voice_disabled
+      // mic_unavailable | stt_failed | voice_models_missing | tts_failed | voice_disabled |
+      // wake_failed
       code: string;
       message: string;
     };
@@ -115,7 +134,10 @@ export type ClientMessage =
   | { type: "voice.ptt_start"; session_id: string }
   | { type: "voice.ptt_stop"; session_id: string }
   | { type: "voice.stop_speaking" }
-  | { type: "voice.mode"; mode: VoiceMode };
+  | { type: "voice.mode"; mode: VoiceMode }
+  | { type: "voice.set_listening"; always_on: boolean }
+  // The session this Face shows: hands-free and hotkey turns go there.
+  | { type: "session.focus"; session_id: string };
 
 const SERVER_TYPES = new Set([
   "hello",
@@ -127,6 +149,8 @@ const SERVER_TYPES = new Set([
   "voice.speaking",
   "voice.level",
   "voice.error",
+  "voice.wake",
+  "voice.listening_mode",
 ]);
 
 /** Parse a raw frame; returns null for anything that isn't a known v1 message. */

@@ -20,8 +20,9 @@ import pytest
 from jarvis.config import Settings
 from jarvis.voice import models
 from jarvis.voice.audio_io import SoundDevicePlayer, SoundDeviceRecorder
-from jarvis.voice.manager import build_voice
+from jarvis.voice.manager import build_voice, strip_wake_word
 from jarvis.voice.tts import Speaker
+from jarvis.voice.wake import FRAME, OpenWakeWordDetector, SileroVAD, WakeEngine
 
 FIXTURE = Path(__file__).parent / "fixtures" / "voice_roundtrip.wav"
 
@@ -136,3 +137,85 @@ def test_live_mic_opens_only_while_recording(voice) -> None:
         + ("  (digital silence: mic muted?)" if peak < 1e-4 else "")
     )
     assert 0.8 < audio.size / 16000 < 1.3
+
+
+# ---- wake word (Phase 2b) --------------------------------------------------------------
+
+
+def _wav(name: str) -> np.ndarray:
+    with wave.open(str(FIXTURE.parent / f"{name}.wav"), "rb") as w:
+        assert w.getframerate() == 16000 and w.getnchannels() == 1
+        return np.frombuffer(w.readframes(w.getnframes()), dtype="<i2").copy()
+
+
+def _frames(pcm: np.ndarray):
+    for i in range(0, pcm.size - FRAME + 1, FRAME):
+        yield pcm[i : i + FRAME]
+
+
+@pytest.fixture(scope="module")
+def wake():
+    cfg = Settings().voice
+    if models.wake_missing(cfg.models_dir):
+        pytest.fail("wake models missing; run scripts\\fetch-voice-models.ps1")
+    det = OpenWakeWordDetector(models.wake_dir(cfg.models_dir), cfg.wake.model)
+    t0 = time.perf_counter()
+    det.load()
+    print(f"\nwake model loaded in {(time.perf_counter() - t0) * 1000:.0f} ms")
+    return det
+
+
+def test_live_wake_word_scores_fixture_above_threshold_and_other_speech_below(wake) -> None:
+    threshold = Settings().voice.wake.threshold
+    scores = {}
+    for name in ("wake_hey_jarvis", "wake_command", "wake_negative"):
+        wake.reset()
+        t0 = time.perf_counter()
+        frames = list(_frames(_wav(name)))
+        scores[name] = max(wake.score(f) for f in frames)
+        ms = (time.perf_counter() - t0) * 1000 / len(frames)
+        print(f"{name}: max score {scores[name]:.3f} ({ms:.1f} ms per 80 ms frame)")
+    assert scores["wake_hey_jarvis"] >= threshold
+    assert scores["wake_command"] >= threshold
+    assert scores["wake_negative"] < threshold
+
+
+async def test_live_wake_command_through_engine_vad_and_stt(wake, voice) -> None:
+    """Real wake model + Silero VAD + Whisper: the command comes out, wake word stripped."""
+    cfg = Settings().voice
+    vad = SileroVAD(models.wake_dir(cfg.models_dir))
+    vad.load()
+    wake.reset()
+    engine = WakeEngine(cfg.wake, wake, vad)
+    pcm = np.concatenate([_wav("wake_command"), np.zeros(16000, np.int16)])
+    events, now = [], 1000.0
+    for f in _frames(pcm):
+        events += engine.process(f, now)
+        now += FRAME / 16000
+    kinds = [type(e).__name__ for e in events]
+    assert kinds == ["Wake", "Utterance"], kinds
+    utt = events[1]
+    await voice.stt.load()
+    t = await voice.stt.transcribe(utt.audio)
+    text = strip_wake_word(t.text)
+    print(f"utterance {utt.audio.size / 16000:.2f} s ({utt.reason}); STT {t.text!r} -> {text!r}")
+    assert utt.reason == "silence"
+    assert "capital of australia" in text.lower()
+    assert not text.lower().startswith(("hey", "jarvis"))
+
+
+@devices
+def test_live_always_listening_shares_and_releases_the_mic(voice) -> None:
+    rec = SoundDeviceRecorder(voice.cfg.input_device, max_seconds=5)
+    got: list[int] = []
+    rec.listen(lambda block, rate: got.append(block.size))
+    assert rec.active
+    time.sleep(0.5)
+    rec.start()  # push-to-talk on the same stream
+    time.sleep(0.5)
+    audio = rec.stop()
+    assert rec.active and rec.opens == 1  # still listening, never opened twice
+    rec.unlisten()
+    assert not rec.active  # switched off: the device is closed
+    print(f"\nwake listener got {sum(got) / 16000:.2f} s; push-to-talk {audio.size / 16000:.2f} s")
+    assert sum(got) > 0.8 * 16000 and 0.3 < audio.size / 16000 < 0.8

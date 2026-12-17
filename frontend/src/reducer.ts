@@ -1,4 +1,5 @@
 import type {
+  HotkeyHealth,
   LlmHealth,
   ReactorState,
   ServerMessage,
@@ -44,6 +45,11 @@ export interface AppState {
   lastReleaseToAudioMs: number | null;
   // Voice problem with a fix (models missing, microphone blocked/muted).
   voiceBanner: string | null;
+  // Phase 2b
+  alwaysOn: boolean; // the Bridge is listening for "Hey JARVIS" (mic open)
+  wakeCount: number; // increments on every wake word: the Reactor flashes
+  lastWakeToAudioMs: number | null;
+  hotkeys: HotkeyHealth | null;
 }
 
 export const initialState: AppState = {
@@ -67,6 +73,10 @@ export const initialState: AppState = {
   level: 0,
   lastReleaseToAudioMs: null,
   voiceBanner: null,
+  alwaysOn: false,
+  wakeCount: 0,
+  lastWakeToAudioMs: null,
+  hotkeys: null,
 };
 
 export type Action =
@@ -180,7 +190,12 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         speaking: msg.active,
         level: msg.active ? state.level : 0,
         lastReleaseToAudioMs: msg.release_to_audio_ms ?? state.lastReleaseToAudioMs,
+        lastWakeToAudioMs: msg.wake_to_audio_ms ?? state.lastWakeToAudioMs,
       };
+    case "voice.wake":
+      return { ...state, wakeCount: state.wakeCount + 1 };
+    case "voice.listening_mode":
+      return { ...state, alwaysOn: msg.always_on };
     case "voice.transcript": {
       const sid = msg.session_id;
       if (!msg.text) {
@@ -266,6 +281,8 @@ export function reducer(state: AppState, action: Action): AppState {
         // The Bridge silences speech and closes the mic when a connection drops.
         speaking: open ? state.speaking : false,
         level: open ? state.level : 0,
+        // No Face connected: the Bridge stops listening; it re-announces on connect.
+        alwaysOn: open ? state.alwaysOn : false,
       };
     }
     case "health": {
@@ -284,6 +301,7 @@ export function reducer(state: AppState, action: Action): AppState {
         llmBanner: llmBannerFor(action.llm),
         voiceEnabled: v ? v.enabled : state.voiceEnabled,
         voiceBanner,
+        hotkeys: v?.hotkeys ?? state.hotkeys,
       };
     }
     case "voiceMode":

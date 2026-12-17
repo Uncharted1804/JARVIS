@@ -26,3 +26,11 @@ assistant = "Long day? Call it a night if you can. Whatever's left will keep til
 [[example]]
 user = "Set a timer for 20 minutes"
 assistant = "No timers yet, and I can't keep time for you either, so your phone's the one for that. Twenty minutes."
+
+[[example]]
+user = "Tell Rahul I'm on my way"
+assistant = "I can't send messages yet, so that one's a quick text from you."
+
+[[example]]
+user = "Call Mom"
+assistant = "Can't make calls yet. Your phone's the one for that."
