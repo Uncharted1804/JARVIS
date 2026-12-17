@@ -5,6 +5,8 @@
     uv run python scripts/wake_spike.py self        # Kokoro says "Jarvis" through speakers
     uv run python scripts/wake_spike.py negatives 180  # record normal talk as 3 s clips
     uv run python scripts/wake_spike.py sweep       # replay saved clips at several thresholds
+    uv run python scripts/wake_spike.py kokoro-negatives  # ~60 s of JARVIS's own voice as clips
+    uv run python scripts/wake_spike.py sweep --verifier  # held-out custom-verifier grid
     uv run python scripts/wake_spike.py purge       # delete every saved clip
 
 Needs models/openwakeword (scripts/fetch-voice-models.ps1).
@@ -36,6 +38,10 @@ RATE = 16_000
 COOLDOWN_S = 2.0
 SWEEP_THRESHOLDS = (0.05, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5)
 NEG_CLIP_S = 3.0
+VERIFIER_GATES = (0.01, 0.02, 0.05, 0.1)  # Model(custom_verifier_threshold=...)
+VERIFIER_THRESHOLDS = (0.3, 0.5, 0.7)  # detection threshold on the verifier's output
+POS_FEATURE_THRESHOLD = 0.01  # base score needed to take a positive frame's features
+POS_FEATURE_N = 5
 
 
 # ---------------------------------------------------------------- pure helpers (tested)
@@ -76,6 +82,19 @@ def sweep_table(
         false = sum(count_detections(c, th, cooldown_frames) for c in neg)
         rows.append({"threshold": th, "runs": runs, "false": false})
     return rows
+
+
+def gated_scores(base, verified, gate: float) -> list[float]:
+    """openWakeWord's custom-verifier rule (Model.predict, 0.6.0): a frame whose base score
+    reaches `gate` takes the verifier's probability instead. `verified[i]` is None where the
+    verifier wasn't run (base below every gate)."""
+    return [v if b >= gate and v is not None else b for b, v in zip(base, verified, strict=True)]
+
+
+def halves(items: list) -> tuple[list, list]:
+    """First and second half, kept contiguous (neighbouring clips of one recording are alike)."""
+    k = len(items) // 2
+    return items[:k], items[k:]
 
 
 def clip_dir() -> Path:
@@ -354,11 +373,14 @@ def score_clip(model, key: str, audio: np.ndarray) -> list[float]:
 def sweep(args) -> None:
     base = clip_dir()
     pos_files = sorted((base / "pos").glob("*.wav"))
-    neg_files = sorted((base / "neg").glob("*.wav"))
+    neg_files = sorted(f for f in (base / "neg").glob("*.wav") if not f.name.startswith("kokoro_"))
     if not pos_files:
         print(f"no positive clips in {base / 'pos'}: run `recall --save-clips` first")
         return
     model, key = load_model()
+    if args.verifier:
+        verifier_sweep(model, key, base)
+        return
     pos: dict[str, list[list[float]]] = {}
     print(f"\npositives ({len(pos_files)} clips in {base / 'pos'}):")
     for f in pos_files:
@@ -388,6 +410,196 @@ def sweep(args) -> None:
             f"{row['false']:>8d}     {per_min:6.2f}"
         )
     print(f"\n(runs by start time: {', '.join(runs)}; a detection needs score >= threshold)")
+
+
+# ---------------------------------------------------------------- custom verifier
+
+
+def frame_features(model, key: str, audio: np.ndarray, min_gate: float):
+    """Base score per frame (after 1 s of silence, as score_clip) and, where the score
+    reaches `min_gate`, the features a custom verifier would see for that frame."""
+    np.random.seed(0)
+    model.reset()
+    x = np.concatenate([np.zeros(RATE, np.int16), audio])
+    base, feats = [], []
+    for i in range(0, x.size - FRAME + 1, FRAME):
+        s = float(model.predict(x[i : i + FRAME])[key])
+        if i < RATE:
+            continue
+        base.append(s)
+        feats.append(
+            model.preprocessor.get_features(model.model_inputs[key]) if s >= min_gate else None
+        )
+    return base, feats
+
+
+def training_features(model, key: str, audio: np.ndarray, positive: bool) -> np.ndarray:
+    """Features as openWakeWord's train_custom_verifier collects them, called directly:
+    positives with a low score threshold (weak detections still count), negatives every frame.
+    """
+    from openwakeword.custom_verifier_model import get_reference_clip_features
+
+    np.random.seed(0)
+    model.reset()
+    if positive:
+        x = np.concatenate([np.zeros(RATE, np.int16), audio])
+        return get_reference_clip_features(
+            x, model, key, threshold=POS_FEATURE_THRESHOLD, N=POS_FEATURE_N
+        )
+    return get_reference_clip_features(audio, model, key, threshold=0.0, N=1)
+
+
+def train(pos_feats: list[np.ndarray], neg_feats: list[np.ndarray]):
+    from openwakeword.custom_verifier_model import train_verifier_model
+
+    p, n = np.vstack(pos_feats), np.vstack(neg_feats)
+    labels = np.array([1] * p.shape[0] + [0] * n.shape[0])
+    return train_verifier_model(np.vstack([p, n]), labels)
+
+
+def verify(clf, feats: list) -> list[float | None]:
+    idx = [i for i, f in enumerate(feats) if f is not None]
+    out: list[float | None] = [None] * len(feats)
+    if idx:
+        probs = clf.predict_proba(np.vstack([feats[i] for i in idx]))[:, -1]
+        for i, p in zip(idx, probs, strict=True):
+            out[i] = float(p)
+    return out
+
+
+def verifier_sweep(model, key: str, base: Path) -> None:
+    """Leave one recall run out x one half of the negatives out; train on the rest with the
+    library's own feature extraction and classifier; score the held-out clips."""
+    pos_runs: dict[str, list[Path]] = {}
+    for f in sorted((base / "pos").glob("*.wav")):
+        pos_runs.setdefault(f.stem.rsplit("_", 1)[0], []).append(f)
+    neg_all = sorted((base / "neg").glob("*.wav"))
+    neg_user = [f for f in neg_all if not f.name.startswith("kokoro_")]
+    neg_kok = [f for f in neg_all if f.name.startswith("kokoro_")]
+    if len(pos_runs) < 2 or len(neg_user) < 2:
+        print("need at least 2 recall runs and some negatives for a held-out sweep")
+        return
+    print(
+        f"verifier sweep: {len(pos_runs)} recall runs "
+        f"({sum(len(v) for v in pos_runs.values())} clips), {len(neg_user)} talk clips, "
+        f"{len(neg_kok)} Kokoro clips"
+    )
+    t = time.perf_counter()
+    pos_all = [f for fs in pos_runs.values() for f in fs]
+    audio = {f: read_wav(f) for f in [*pos_all, *neg_all]}
+    min_gate = min(VERIFIER_GATES)
+    tests = {f: frame_features(model, key, a, min_gate) for f, a in audio.items()}
+    pos_set = set(pos_all)
+    trains = {f: training_features(model, key, a, f in pos_set) for f, a in audio.items()}
+    print(f"features extracted in {time.perf_counter() - t:.1f} s")
+    empty = [f.name for f in pos_set if trains[f].shape[0] == 0]
+    if empty:
+        print(
+            f"{len(empty)} positives never reach base score {POS_FEATURE_THRESHOLD} "
+            f"and give no training features: {', '.join(sorted(empty))}"
+        )
+
+    user_halves, kok_halves = halves(neg_user), halves(neg_kok)
+    cooldown = round(COOLDOWN_S * RATE / FRAME)
+    grid = [(g, v) for g in VERIFIER_GATES for v in VERIFIER_THRESHOLDS]
+    # results[(gate, vth)] -> per left-out run: hits, clips; talk detections; kokoro detections
+    res = {
+        k: {
+            "hits": dict.fromkeys(pos_runs, 0),
+            "n": dict.fromkeys(pos_runs, 0),
+            "talk": 0,
+            "kok": 0,
+        }
+        for k in grid
+    }
+    talk_s = kok_s = 0.0
+    for run in pos_runs:
+        for h in (0, 1):
+            train_pos = [f for r, fs in pos_runs.items() if r != run for f in fs]
+            train_neg = user_halves[1 - h] + kok_halves[1 - h]
+            clf = train([trains[f] for f in train_pos], [trains[f] for f in train_neg])
+            ver = {
+                f: verify(clf, tests[f][1])
+                for f in [*pos_runs[run], *user_halves[h], *kok_halves[h]]
+            }
+            talk_s += len(user_halves[h]) * NEG_CLIP_S
+            kok_s += len(kok_halves[h]) * NEG_CLIP_S
+            for g, v in grid:
+                r = res[(g, v)]
+                for f in pos_runs[run]:
+                    r["hits"][run] += max(gated_scores(tests[f][0], ver[f], g), default=0) >= v
+                    r["n"][run] += 1
+                for f in user_halves[h]:
+                    r["talk"] += count_detections(gated_scores(tests[f][0], ver[f], g), v, cooldown)
+                for f in kok_halves[h]:
+                    r["kok"] += count_detections(gated_scores(tests[f][0], ver[f], g), v, cooldown)
+
+    runs = list(pos_runs)
+    head = "  ".join(f"{r[-6:]:>6s}" for r in runs)
+    print(
+        "\nheld-out recall per left-out run (out of 10, mean of the 2 negative halves);\n"
+        "false/min on the held-out half of your talk; Kokoro = detections on JARVIS's voice\n"
+    )
+    print(f" gate  v_th  {head}   mean/10  false/min  Kokoro")
+    for g, v in grid:
+        r = res[(g, v)]
+        rec = [10 * r["hits"][x] / r["n"][x] for x in runs]
+        print(
+            f" {g:4.2f}  {v:4.1f}  "
+            + "  ".join(f"{x:6.1f}" for x in rec)
+            + f"   {np.mean(rec):7.1f}  {r['talk'] / (talk_s / 60):9.2f}  {r['kok']:6d}"
+        )
+    print(
+        f"\n(held-out audio: {talk_s / 60:.1f} min of talk, {kok_s / 60:.1f} min of Kokoro, "
+        f"summed over {2 * len(runs)} trainings)"
+    )
+
+
+KOKORO_NEG_LINES = [
+    "Evening. Jarvis here, what can I do for you?",
+    "I'm Jarvis, your assistant. Everything runs on this laptop.",
+    "Jarvis can't set reminders yet, so that one's for your phone.",
+    "You can wake me by saying hey Jarvis.",
+    "Jarvis is listening. Go ahead.",
+    "Good morning. Jarvis online, all systems normal.",
+    "This is Jarvis. I can't send messages yet, so that one's a quick text from you.",
+    "Jarvis here. Canberra is the capital of Australia.",
+    "Sure. Jarvis will keep it short: DNS turns names into addresses.",
+    "Hey, it's Jarvis. I didn't catch that, could you say it again?",
+    "Jarvis can't make calls yet. Your phone's the one for that.",
+    "Right, Jarvis speaking. Tokyo is the capital of Japan.",
+    "As Jarvis, I run entirely on this machine, nothing leaves it.",
+    "Jarvis is a local assistant, so I might be wrong. Worth double checking.",
+    "No timers yet, and Jarvis can't keep time either. Ten minutes, on your phone.",
+    "Jarvis here again. India is on UTC plus five thirty.",
+    "That's all from Jarvis for now.",
+    "Hey Jarvis is the phrase that wakes me up.",
+]
+
+
+def kokoro_negatives(args) -> None:
+    """~60 s of JARVIS's own voice (bm_george, speed 1.15) saying 'Jarvis', as 3 s clips."""
+    from kokoro_onnx import Kokoro
+
+    k = Kokoro(
+        str(ROOT / "models/kokoro/kokoro-v1.0.onnx"), str(ROOT / "models/kokoro/voices-v1.0.bin")
+    )
+    parts = []
+    for line in KOKORO_NEG_LINES:
+        a, sr = k.create(line, voice="bm_george", speed=1.15, lang="en-gb")
+        n = round(a.size * RATE / sr)
+        a16 = np.interp(np.linspace(0, a.size - 1, n), np.arange(a.size), a)
+        parts += [a16, np.zeros(int(0.3 * RATE))]
+    audio = (np.clip(np.concatenate(parts), -1, 1) * 32767).astype(np.int16)
+    out = clip_dir() / "neg"
+    for old in out.glob("kokoro_*.wav"):
+        old.unlink()
+    step = int(NEG_CLIP_S * RATE)
+    n = 0
+    for i in range(0, audio.size - step + 1, step):
+        n += 1
+        write_wav(out / f"kokoro_n{n:03d}.wav", audio[i : i + step])
+    print(f"saved {n} clips ({audio.size / RATE:.0f} s of bm_george) to {out}")
 
 
 def purge(args) -> None:
@@ -461,7 +673,10 @@ def self_trigger(args) -> None:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("phase", choices=["recall", "false", "self", "negatives", "sweep", "purge"])
+    p.add_argument(
+        "phase",
+        choices=["recall", "false", "self", "negatives", "kokoro-negatives", "sweep", "purge"],
+    )
     p.add_argument("seconds", nargs="?", type=float, default=60.0)
     p.add_argument("--threshold", type=float, default=0.5)
     p.add_argument("--input", default=None, help="input device name (default: system)")
@@ -470,6 +685,7 @@ def main() -> int:
         action="store_true",
         help="recall: save each prompt's 6 s as a WAV under %%LOCALAPPDATA%%\\JARVIS\\wake_clips",
     )
+    p.add_argument("--verifier", action="store_true", help="sweep: held-out custom-verifier grid")
     p.add_argument(
         "--speaker", default="Speaker (Realtek(R) Audio), MME", help="output device for 'self'"
     )
@@ -485,6 +701,7 @@ def main() -> int:
         "false": false_triggers,
         "self": self_trigger,
         "negatives": negatives,
+        "kokoro-negatives": kokoro_negatives,
         "sweep": sweep,
     }[args.phase](args)
     return 0

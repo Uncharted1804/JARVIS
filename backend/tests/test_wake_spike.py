@@ -70,3 +70,19 @@ def test_wav_round_trip_and_clip_dir_outside_repo(tmp_path, monkeypatch) -> None
     assert np.array_equal(spike.read_wav(d / "pos" / "r_p01.wav"), x)
     spike.purge(None)
     assert not d.exists()
+
+
+def test_gated_scores_follow_openwakeword_verifier_rule() -> None:
+    base = [0.0, 0.03, 0.2, 0.9]
+    ver = [None, 0.8, 0.1, 0.05]
+    # Frames at or above the gate take the verifier's probability; others keep the base.
+    assert spike.gated_scores(base, ver, 0.02) == [0.0, 0.8, 0.1, 0.05]
+    assert spike.gated_scores(base, ver, 0.05) == [0.0, 0.03, 0.1, 0.05]
+    # A strong base score the verifier rejects is not a detection.
+    assert spike.count_detections(spike.gated_scores(base, ver, 0.05), 0.5, 1) == 0
+    assert spike.count_detections(spike.gated_scores(base, ver, 0.02), 0.5, 1) == 1
+
+
+def test_halves_are_contiguous() -> None:
+    assert spike.halves([1, 2, 3, 4, 5]) == ([1, 2], [3, 4, 5])
+    assert spike.halves([]) == ([], [])
