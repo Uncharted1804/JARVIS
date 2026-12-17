@@ -1,11 +1,12 @@
 # JARVIS
 
 A personal, voice-first AI operating system for a Windows 11 laptop, powered by
-Claude. It understands instructions, plans, asks for approval when needed,
+a local LLM (Ollama) with an optional Claude upgrade path. It understands instructions, plans, asks for approval when needed,
 acts through permissioned tools, verifies results, and reports honestly.
 
-> Status: Phase 1 (foundation): local text chat with Claude, streamed. No voice,
-> tools or memory yet. See [PROJECT_STATUS.md](PROJECT_STATUS.md).
+> Status: Phase 1 (foundation) in progress: local streamed text chat. The brain
+> is a local model through Ollama (ADR-0005). No voice, tools or memory yet.
+> See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs
 - [Architecture](docs/ARCHITECTURE.md)
@@ -17,6 +18,12 @@ acts through permissioned tools, verifies results, and reports honestly.
 
 ## Quick start
 
+## Brain and credentials
+Phase 1 uses a local model through Ollama, so there is no API key and no
+cost. If a Claude provider is added later it needs a Claude Console API
+account (a claude.ai subscription does not cover it). Never commit keys; see
+[SECURITY.md](SECURITY.md).
+
 ### 1. Prerequisites
 - [uv](https://docs.astral.sh/uv/getting-started/installation/). It provides
   Python 3.13 for the project; don't rely on bare `python`, which is 3.11 on
@@ -27,7 +34,7 @@ acts through permissioned tools, verifies results, and reports honestly.
 Check them with `powershell -ExecutionPolicy Bypass -File scripts\check-env.ps1`.
 It prints versions and whether a Claude credential is present (yes/no only).
 
-### 2. Claude credential (once)
+### 2. Optional: Claude credential (only if you switch provider to Claude)
 JARVIS calls the Claude API and needs a **Claude Console** account (pay per
 use). This is separate from claude.ai: a Pro/Max subscription does not power
 the JARVIS runtime.

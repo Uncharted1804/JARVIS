@@ -14,8 +14,9 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | uv | Python env + dependency manager | P1 | installed (0.13.17) | https://docs.astral.sh/uv/ |
 | Node.js LTS + npm | Frontend build | P1 | installed (v24.15.0, npm 11.12.1) | https://nodejs.org/ |
 | Git | Version control | P1 | installed (2.51.0) | https://git-scm.com/download/win |
-| Anthropic Console account + credential | JARVIS brain | P1 | configured, unauthenticated: JARVIS checks via the SDK and sees no credential (no `ANTHROPIC_API_KEY`, no `ant` profile, 2026-12-17) — **you must set this up** | https://platform.claude.com/ |
-| `anthropic` Python SDK | Messages API client | P1 | installed (2.22.0, project `.venv`); request shape verified against a mocked transport, not yet live | https://github.com/anthropics/anthropic-sdk-python |
+| Ollama + `qwen3:8b` | JARVIS brain (ADR-0005) | P1 | Ollama installed; model not pulled | https://ollama.com/ |
+| Anthropic Console account + credential | Optional Claude provider (dormant, ADR-0003) | — | configured, unauthenticated: no `ANTHROPIC_API_KEY`, no `ant` profile (2026-12-17); not needed for Phase 1 | https://platform.claude.com/ |
+| `anthropic` Python SDK | Optional Claude provider | — | installed (2.22.0, project `.venv`); request shape verified against a mocked transport, not live | https://github.com/anthropics/anthropic-sdk-python |
 
 ## Claude Code environment (development tool, audited 2026-12-17)
 
@@ -39,3 +40,12 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | GitHub | `gh` CLI / GitHub MCP server | 5 | GitHub OAuth / fine-grained PAT | |
 | Gmail, Calendar, Drive | Google Workspace APIs or MCP | 5 | Google OAuth (Cloud project) | read-only scopes first |
 | Notifications | Windows toast (`windows-toasts`/`winotify`, TBD) | 7 | none | |
+
+## Brain (ADR-0005)
+
+| Name | Purpose | Status | Notes |
+|---|---|---|---|
+| Ollama 0.40.4 | Local LLM server | installed, server not running at audit | Must bind 127.0.0.1 |
+| `qwen3:8b` | Default chat model | not pulled | `ollama pull qwen3:8b` (~5.2 GB) |
+| `ollama` Python lib | Client | not installed | https://github.com/ollama/ollama-python |
+| Anthropic API | Optional future provider | not configured (by choice) | ADR-0003 |
