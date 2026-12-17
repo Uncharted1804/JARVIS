@@ -35,3 +35,9 @@ Thumbs.db
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+# voice clips and trained wake verifiers (personal voice data): never commit them.
+# They live in %LOCALAPPDATA%\JARVIS; these rules catch copies made into the repo.
+*.wav
+*.pkl
+!backend/tests/fixtures/*.wav
