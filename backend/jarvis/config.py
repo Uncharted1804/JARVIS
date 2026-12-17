@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
+import tomllib
 from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
@@ -72,7 +74,7 @@ class STTConfig(BaseModel):
 
 class TTSConfig(BaseModel):
     voice: str = "bm_george"
-    speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    speed: float = Field(default=1.15, ge=0.5, le=2.0)  # kokoro-onnx accepts 0.5-2.0
     # ONNX Runtime threads for synthesis. 0 = half the logical CPUs (the physical cores
     # here), which keeps RTF ~0.4 and leaves CPU for the audio thread and the Bridge.
     cpu_threads: int = Field(default=0, ge=0, le=64)
@@ -139,6 +141,32 @@ class LLMConfig(BaseModel):
         return self.provider == "claude"
 
 
+class PersonaConfig(BaseModel):
+    # Substituted for {user_name} in the system prompt and the style examples.
+    user_name: str = Field(default="", max_length=60)
+    examples_path: Path = REPO_ROOT / "config" / "persona_examples.toml"
+
+    @field_validator("user_name")
+    @classmethod
+    def _plain_name(cls, v: str) -> str:
+        v = v.strip()
+        if any(c in v for c in "{}\n\r"):
+            raise ValueError("persona.user_name must be a plain name")
+        return v
+
+    @field_validator("examples_path", mode="after")
+    @classmethod
+    def _resolve_examples_path(cls, v: Path) -> Path:
+        return v if v.is_absolute() else REPO_ROOT / v
+
+
+def personalise(text: str, user_name: str) -> str:
+    """Fill {user_name}; without a name, drop a vocative ", {user_name}" and say "the user"."""
+    if not user_name:
+        text = re.sub(r", \{user_name\}(?=[.!?,])", "", text)  # "Evening, {user_name}."
+    return text.replace("{user_name}", user_name or "the user")
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="JARVIS_",
@@ -161,6 +189,7 @@ class Settings(BaseSettings):
     token_file: Path | None = None  # default: %LOCALAPPDATA%\JARVIS\session.token
     audit: AuditConfig = Field(default_factory=AuditConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
+    persona: PersonaConfig = Field(default_factory=PersonaConfig)
 
     @field_validator("host")
     @classmethod
@@ -209,4 +238,29 @@ class Settings(BaseSettings):
         return Path(base) / "JARVIS" / "session.token"
 
     def load_system_prompt(self) -> str:
-        return self.system_prompt_path.read_text(encoding="utf-8").strip()
+        text = self.system_prompt_path.read_text(encoding="utf-8").strip()
+        return personalise(text, self.persona.user_name)
+
+    def load_persona_examples(self) -> list[dict[str, str]]:
+        """Style examples as alternating user/assistant messages ([] if the file is absent).
+
+        Raises ValueError if the file exists but is malformed.
+        """
+        path = self.persona.examples_path
+        if not path.is_file():
+            return []
+        try:
+            data = tomllib.loads(path.read_text(encoding="utf-8"))
+        except tomllib.TOMLDecodeError as e:
+            raise ValueError(f"{path.name}: {e}") from e
+        out: list[dict[str, str]] = []
+        for i, ex in enumerate(data.get("example", []), 1):
+            user, reply = ex.get("user"), ex.get("assistant")
+            if not (
+                isinstance(user, str) and isinstance(reply, str) and user.strip() and reply.strip()
+            ):
+                raise ValueError(f"{path.name}: example {i} needs non-empty 'user' and 'assistant'")
+            name = self.persona.user_name
+            out.append({"role": "user", "content": personalise(user.strip(), name)})
+            out.append({"role": "assistant", "content": personalise(reply.strip(), name)})
+        return out

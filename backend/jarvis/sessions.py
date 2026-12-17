@@ -32,6 +32,34 @@ def trim_history(messages: list[Message], max_messages: int) -> list[Message]:
     return cleaned
 
 
+def estimate_tokens(messages: list[Message]) -> int:
+    """Rough token count (about 3 characters per token, plus per-message overhead).
+
+    Deliberately pessimistic for English so the real prompt fits the context window.
+    """
+    total = 0
+    for m in messages:
+        c = m["content"]
+        text = c if isinstance(c, str) else " ".join(str(b.get("text", "")) for b in c)
+        total += len(text) // 3 + 4
+    return total
+
+
+def fit_context(messages: list[Message], budget_tokens: int) -> list[Message]:
+    """Drop the oldest turns of the conversation until it fits ``budget_tokens``.
+
+    Only the conversation is trimmed: the system prompt and style examples are sent
+    separately and are never dropped. The latest message is always kept, and the
+    result still starts with a ``user`` message.
+    """
+    msgs = list(messages)
+    while len(msgs) > 1 and estimate_tokens(msgs) > budget_tokens:
+        msgs.pop(0)
+        while len(msgs) > 1 and msgs[0]["role"] != "user":
+            msgs.pop(0)
+    return msgs
+
+
 @dataclass
 class Session:
     id: str

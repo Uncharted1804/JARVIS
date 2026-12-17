@@ -25,8 +25,12 @@ from jarvis.brain.provider import (
     Usage,
 )
 from jarvis.redact import redact
+from jarvis.sessions import estimate_tokens, fit_context
 
 log = logging.getLogger(__name__)
+
+# Context kept free for the reply when trimming old messages to fit num_ctx.
+REPLY_RESERVE_TOKENS = 1024
 
 _UNAVAILABLE_MSG = "Ollama isn't running. Start the Ollama app and try again."
 
@@ -83,6 +87,7 @@ class OllamaProvider:
         *,
         model: str,
         system_prompt: str,
+        examples: list[Message] | None = None,
         base_url: str = "http://127.0.0.1:11434",
         think: bool = False,
         num_ctx: int = 8192,
@@ -93,6 +98,8 @@ class OllamaProvider:
     ) -> None:
         self.model = model
         self.system_prompt = system_prompt
+        # Style examples: sent after the system prompt on every request, never trimmed.
+        self.examples = list(examples or [])
         self.base_url = base_url
         self.think = think
         self.num_ctx = num_ctx
@@ -106,10 +113,37 @@ class OllamaProvider:
             host=base_url, timeout=httpx.Timeout(3.0)
         )
 
+    @property
+    def _prefix(self) -> list[Message]:
+        return [{"role": "system", "content": self.system_prompt}, *self.examples]
+
+    def _history_budget(self) -> int:
+        """Tokens left for the conversation once the prefix and a reply are allowed for."""
+        return self.num_ctx - estimate_tokens(self._prefix) - REPLY_RESERVE_TOKENS
+
     def _messages(self, messages: list[Message]) -> list[dict[str, str]]:
-        out = [{"role": "system", "content": self.system_prompt}]
-        out += [{"role": m["role"], "content": _text_of(m["content"])} for m in messages]
-        return out
+        history = fit_context(messages, self._history_budget())
+        if len(history) < len(messages):
+            log.info(
+                "context: dropped %d old messages to fit num_ctx", len(messages) - len(history)
+            )
+        return [
+            {"role": m["role"], "content": _text_of(m["content"])}
+            for m in (*self._prefix, *history)
+        ]
+
+    async def warmup(self) -> None:
+        """Load the model and pre-fill the system prompt + examples (1 output token), so
+        the first real request neither loads the model nor re-reads the fixed prefix.
+        Uses the same num_ctx as chats: a different value would reload the model."""
+        await self._client.chat(
+            model=self.model,
+            messages=self._messages([{"role": "user", "content": "Hi"}]),
+            stream=False,
+            think=self.think,
+            keep_alive=self.keep_alive,
+            options={"num_ctx": self.num_ctx, "num_predict": 1},
+        )
 
     async def health(self) -> ProviderHealth:
         """Reachability + whether the model is pulled, via /api/tags (does not load it)."""
