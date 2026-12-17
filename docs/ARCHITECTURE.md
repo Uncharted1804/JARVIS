@@ -227,10 +227,16 @@ Esc / Stop speaking ──voice.stop_speaking──► drop queues + abort the o
 | Playback | `sounddevice` OutputStream opened when a spoken reply begins, callback fed from a deque | Stop = clear queues + `abort()`: 9–26 ms measured. |
 | Barge-in | Pressing PTT while JARVIS speaks stops speech and any running reply | Wake word / VAD barge-in: Phase 2b. |
 
-**Latency (release → first audio, warm):** ~1.5 s in the UI = STT (~0.3–0.6 s) +
-time to the first clause from qwen3:8b + Kokoro on that clause (~0.4 s). The
-Bridge warms up PortAudio (~0.75 s with 69 endpoints), Whisper and Kokoro at
-startup so the first press doesn't pay for it.
+**Latency (release → first audio):** ~0.95 s warm (median of 5), ~1.2 s on the
+first press after startup: STT ~0.19–0.31 s + first LLM token ~0.15 s + first
+clause ~0.04 s + Kokoro on that clause ~0.54 s. Measured per reply and logged
+(`voice.spoken` → `timing_ms`). What makes it so:
+- at startup (voice on): PortAudio (~0.75 s with 69 endpoints), Whisper, Kokoro,
+  and qwen3:8b loaded with its system prompt + style examples pre-filled;
+- while the mic is open, a small Whisper encoder pass each second keeps the
+  laptop GPU clocked up (`voice.stt.keep_gpu_warm`; otherwise +~230 ms);
+- Whisper without timestamps (beam 5); the first spoken chunk is a ≥ 3-word clause
+  or breaks before but/so/because… after 40 characters; speech speed 1.15.
 
 **VRAM budget (RTX 4060 Laptop, 8188 MiB):** qwen3:8b ~5.2 GB + Whisper small
 float16 ~0.76 GB → 5.9–6.2 GB used while speaking. `medium` (~1.5 GB) would still

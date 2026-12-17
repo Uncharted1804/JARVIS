@@ -23,6 +23,10 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - Phase 1 Face (`frontend/`): React + TypeScript shell with an animated reactor, streaming chat, Stop, a session list, and a header showing connection, model and today's cost.
 - `scripts/start-dev.ps1`, `scripts/check-env.ps1`.
 ### Changed
+- Persona: a conversational system prompt (short, spoken-style, honest about having no tools), the owner's name from `persona.user_name`, and six style examples in `config/persona_examples.toml` sent before every chat (never trimmed; old turns are trimmed to fit `num_ctx`).
+- Voice latency: release to first audio ~1.5 s → ~0.95 s (LLM warm-up with a pre-filled prompt, GPU kept clocked up while listening, Whisper without timestamps, shorter first spoken chunk); speech speed 1.15; per-reply timing in `voice.spoken`.
+### Fixed
+- The mic could stay open if push-to-talk was cancelled while the device was opening.
 - `requires-python` is `>=3.12,<3.14` (kokoro-onnx); `start-dev.ps1` runs `uv sync --inexact` so optional extras stay installed.
 - `anthropic` moved to the optional extra `claude` and is imported lazily; the Claude provider is dormant (implemented, not verified live, not used by default). Cost meter and daily cap apply only to it.
 - Config: `model`/`effort`/`max_tokens` moved into the `[llm]` table; `jarvis.credcheck` replaced by `jarvis.envcheck`.

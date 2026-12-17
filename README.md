@@ -118,9 +118,14 @@ output_device = ""              # "" = Windows default
 model = "small"                 # base | small | medium
 [voice.tts]
 voice = "bm_george"             # British: bm_george, bm_lewis, bm_daniel, bf_emma, ...
-speed = 1.0
+speed = 1.15                    # 0.5-2.0
 ```
 Set `[voice] enabled = false` to turn voice off.
+
+JARVIS's manner comes from `config/system_prompt.md` plus the short style examples
+in `config/persona_examples.toml` (sent before every chat, never shown or saved).
+Your name is `[persona] user_name` in `config/jarvis.toml` (or override it in
+`jarvis.local.toml`).
 
 ### Configuration
 `config/jarvis.toml` holds the `[llm]` table (provider `ollama`, model

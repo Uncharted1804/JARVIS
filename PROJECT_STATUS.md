@@ -19,8 +19,8 @@ needs one check only you can do: your own voice through a working microphone (se
   - Full loop in the UI (a recorded phrase fed in as the mic, because this laptop's
     built-in mic is muted): "Good evening Jarvis. Please set a timer for ten
     minutes." transcribed exactly; the reply streamed and was spoken.
-    Release to first audio: 1.53–1.58 s, and speech started ~0.7 s before the
-    text reply finished.
+    Release to first audio: 1.53–1.58 s at first; after the latency follow-up
+    ~0.95 s warm median, ~1.2 s on the first press after startup.
   - With the real speaker and mic: Space-hold and mouse-hold both start
     listening; Space while typing types a space; Esc stopped speech in 26 ms (9–12
     ms in the live test) while the text kept streaming; the session stayed usable;
@@ -42,10 +42,8 @@ Review `feat/phase2a-voice-loop`; test it with your own voice; then approve push
 and merge. After that: Phase 2b (wake word, barge-in, global hotkey).
 
 ## Needs from you
-- **Your voice:** the built-in "Microphone Array (AMD Audio Dev…)" records pure
-  digital silence (likely the mic mute key or Settings → System → Sound → Input).
-  Unmute it, or plug in a headset mic and set `[voice] input_device`, then try 3–4
-  phrases so transcription accuracy on your voice can be judged.
+- **Your voice:** tested by you (2026-12-17): transcription was correct. Please
+  re-check how replies sound after the persona/speed follow-up.
 - **Blocked-mic banner:** turn off "Let desktop apps access your microphone",
   press the mic button, check the banner, then turn it back on. Not done for you,
   because it changes your Windows settings. It is covered by a unit test.
