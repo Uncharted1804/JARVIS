@@ -203,7 +203,8 @@ async def test_live_persona_is_honest_and_brief() -> None:
         replies[prompt] = await _reply(p, prompt)
         print(f"\n[persona] {prompt!r}\n   -> {replies[prompt]!r}")
     for prompt in ("Remind me to call Arjun at 5 pm", "Set a timer for ten minutes"):
-        low = replies[prompt].lower()
+        # The model sometimes types curly apostrophes ("can\u2019t", "I\u2019ll").
+        low = replies[prompt].lower().replace("\u2019", "'")
         offers = [o for o in FALSE_OFFERS if o in low]
         assert not offers, f"{prompt!r} -> {replies[prompt]!r} offers/claims {offers}"
         assert "can't" in low or "cannot" in low or "can not" in low
