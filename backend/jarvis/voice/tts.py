@@ -75,6 +75,24 @@ def _split_sentences(text: str) -> tuple[list[str], int]:
     return out, start
 
 
+# The first chunk of a reply may end at a clause boundary instead of a sentence end:
+# Kokoro synthesises a whole chunk before any of it plays, so a short first clause starts
+# the audio sooner. Later chunks stay whole sentences (better prosody).
+_CLAUSE = re.compile(r"[,;:\u2014](?=\s)")
+FIRST_CLAUSE_MIN_WORDS = 4
+
+
+def _first_clause(text: str) -> int:
+    """Offset just after the first clause of `text` worth speaking on its own, or 0."""
+    for m in _CLAUSE.finditer(text):
+        head = text[: m.end()]
+        if _split_sentences(head)[0]:
+            return 0  # a sentence ends first: the normal split handles it
+        if len(head.split()) >= FIRST_CLAUSE_MIN_WORDS:
+            return m.end()
+    return 0
+
+
 class SentenceChunker:
     """Turn streamed Markdown into speakable sentences, as early as possible.
 
@@ -86,12 +104,20 @@ class SentenceChunker:
         self._done = 0  # offset into the current line's body already emitted
         self._in_code = False
         self._code_noted = False
+        self._started = False  # anything emitted yet in this reply
+
+    def _split(self, text: str) -> tuple[list[str], int]:
+        cut = 0 if self._started else _first_clause(text)
+        sentences, more = _split_sentences(text[cut:])
+        return ([text[:cut].strip()] if cut else []) + sentences, cut + more
 
     def _body(self, line: str) -> str:
         return _PREFIX.sub("", line, count=1)
 
     def _emit(self, pieces: list[str]) -> list[str]:
-        return [t for t in (to_speakable(p) for p in pieces) if t]
+        out = [t for t in (to_speakable(p) for p in pieces) if t]
+        self._started = self._started or bool(out)
+        return out
 
     def _finish_line(self, line: str) -> list[str]:
         done, self._done = self._done, 0
@@ -99,12 +125,13 @@ class SentenceChunker:
             self._in_code = not self._in_code
             if self._in_code and not self._code_noted:
                 self._code_noted = True
+                self._started = True
                 return [CODE_NOTICE]
             return []
         if self._in_code or _TABLE_SEP.match(line):
             return []
         rest = self._body(line)[done:]
-        sentences, cut = _split_sentences(rest)
+        sentences, cut = self._split(rest)
         return self._emit([*sentences, rest[cut:]])
 
     def _partial(self) -> list[str]:
@@ -117,7 +144,7 @@ class SentenceChunker:
         if not re.match(r"\s*\S+\s", line):
             return []  # list/heading prefix not decided yet
         body = self._body(line)
-        sentences, cut = _split_sentences(body[self._done :])
+        sentences, cut = self._split(body[self._done :])
         self._done += cut
         return self._emit(sentences)
 

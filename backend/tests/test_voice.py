@@ -424,6 +424,22 @@ def test_chunker_emits_first_sentence_before_the_reply_ends() -> None:
     assert c.flush() == ["The rest is still coming"]
 
 
+def test_chunker_speaks_a_long_first_sentence_from_its_first_clause() -> None:
+    reply = "I cannot set a timer directly, as I lack access. However, I can, if you like, help."
+    c = SentenceChunker()
+    assert c.feed("I cannot set a timer directly, as I") == ["I cannot set a timer directly,"]
+    assert _chunk(reply) == [
+        "I cannot set a timer directly,",
+        "as I lack access.",
+        "However, I can, if you like, help.",  # only the first chunk is split
+    ]
+    # a short clause or an earlier sentence end does not split
+    assert _chunk("Yes, sir. All systems, as far as I know, are fine.") == [
+        "Yes, sir.",
+        "All systems, as far as I know, are fine.",
+    ]
+
+
 def test_chunker_keeps_abbreviations_and_decimals() -> None:
     assert _chunk("Use e.g. TCP. It is 3.5 times faster. Mr. Smith agrees!") == [
         "Use e.g. TCP.",
