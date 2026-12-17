@@ -14,9 +14,9 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | uv | Python env + dependency manager | P1 | installed (0.13.17) | https://docs.astral.sh/uv/ |
 | Node.js LTS + npm | Frontend build | P1 | installed (v24.15.0, npm 11.12.1) | https://nodejs.org/ |
 | Git | Version control | P1 | installed (2.51.0) | https://git-scm.com/download/win |
-| Ollama + `qwen3:8b` | JARVIS brain (ADR-0005) | P1 | Ollama installed; model not pulled | https://ollama.com/ |
+| Ollama + `qwen3:8b` | JARVIS brain (ADR-0005) | P1 | **verified working** (2026-12-17): live tests streamed a reply and cancelled within 2 s | https://ollama.com/ |
 | Anthropic Console account + credential | Optional Claude provider (dormant, ADR-0003) | — | configured, unauthenticated: no `ANTHROPIC_API_KEY`, no `ant` profile (2026-12-17); not needed for Phase 1 | https://platform.claude.com/ |
-| `anthropic` Python SDK | Optional Claude provider | — | installed (2.22.0, project `.venv`); request shape verified against a mocked transport, not live | https://github.com/anthropics/anthropic-sdk-python |
+| `anthropic` Python SDK | Optional Claude provider | — | optional extra `claude` (`uv sync --extra claude`, 2.22.0); not in the default install; implemented, not verified live, not used by default; request shape verified against a mocked transport | https://github.com/anthropics/anthropic-sdk-python |
 
 ## Claude Code environment (development tool, audited 2026-12-17)
 
@@ -45,7 +45,7 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 
 | Name | Purpose | Status | Notes |
 |---|---|---|---|
-| Ollama 0.40.4 | Local LLM server | installed, server not running at audit | Must bind 127.0.0.1 |
-| `qwen3:8b` | Default chat model | not pulled | `ollama pull qwen3:8b` (~5.2 GB) |
-| `ollama` Python lib | Client | not installed | https://github.com/ollama/ollama-python |
-| Anthropic API | Optional future provider | not configured (by choice) | ADR-0003 |
+| Ollama 0.40.4 | Local LLM server | verified working (2026-12-17), on 127.0.0.1:11434 (`OLLAMA_HOST=127.0.0.1:11434`) | Must bind 127.0.0.1; `check-env.ps1` warns otherwise |
+| `qwen3:8b` | Default chat model | verified working (2026-12-17): pulled (5.2 GB, Q4_K_M); live streamed reply + cancel test pass | `ollama pull qwen3:8b` |
+| `ollama` Python lib | Client | installed (0.6.5, project `.venv`); mocked-transport tests + live tests pass | https://github.com/ollama/ollama-python |
+| Anthropic API | Optional provider (dormant) | not configured (by choice); code implemented, not verified live | ADR-0003, `uv sync --extra claude` |

@@ -20,9 +20,10 @@ acts through permissioned tools, verifies results, and reports honestly.
 
 ## Brain and credentials
 Phase 1 uses a local model through Ollama, so there is no API key and no
-cost. If a Claude provider is added later it needs a Claude Console API
-account (a claude.ai subscription does not cover it). Never commit keys; see
-[SECURITY.md](SECURITY.md).
+cost, and chats never leave the laptop. A Claude provider exists in the code
+but is optional and dormant: implemented, not verified live, not used by
+default. It needs a Claude Console API account (a claude.ai subscription does
+not cover it). Never commit keys; see [SECURITY.md](SECURITY.md).
 
 ### 1. Prerequisites
 - [uv](https://docs.astral.sh/uv/getting-started/installation/). It provides
@@ -30,12 +31,22 @@ account (a claude.ai subscription does not cover it). Never commit keys; see
   this laptop.
 - [Node.js LTS](https://nodejs.org/) (v20 or newer) with npm
 - Git
+- [Ollama](https://ollama.com/download) running (the Ollama app), with the model pulled:
+  ```powershell
+  ollama pull qwen3:8b
+  ```
+  (~5.2 GB, one time). Leave `OLLAMA_HOST` unset or on `127.0.0.1` so Ollama
+  is not reachable from the network.
 
 Check them with `powershell -ExecutionPolicy Bypass -File scripts\check-env.ps1`.
-It prints versions and whether a Claude credential is present (yes/no only).
+It prints versions, the configured provider and model, whether Ollama answers,
+whether the model is pulled, and warns if `OLLAMA_HOST` is not loopback. A
+Claude credential is checked (yes/no only) only when the provider is `claude`.
 
-### 2. Optional: Claude credential (only if you switch provider to Claude)
-JARVIS calls the Claude API and needs a **Claude Console** account (pay per
+### 2. Optional: Claude provider (not needed by default)
+Install the optional extra with `uv sync --extra claude` and set
+`provider = "claude"` and a `claude-*` model (see Configuration). The Claude provider
+calls the Claude API and needs a **Claude Console** account (pay per
 use). This is separate from claude.ai: a Pro/Max subscription does not power
 the JARVIS runtime.
 
@@ -54,7 +65,9 @@ Never put a key in a file in this repo, `.env`, or `config/`. See
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\start-dev.ps1
 ```
-The script installs project-local dependencies (`uv sync`, `npm ci`), starts the
+The script installs project-local dependencies (`uv sync`, `npm ci`), checks
+that Ollama answers on `127.0.0.1:11434` (it exits with "Start the Ollama app"
+if not; it never installs or launches Ollama), starts the
 Bridge on `http://127.0.0.1:8765`, waits for `/health`, starts the UI on
 `http://127.0.0.1:5173` and opens the browser. **Ctrl+C stops both.** It needs
 no admin rights and does not change your execution policy; the `-ExecutionPolicy
@@ -67,20 +80,37 @@ will replace it.
 Run the Bridge alone with `uv run python -m jarvis`.
 
 ### Configuration
-`config/jarvis.toml` holds the model (`claude-opus-5-5`), effort, max_tokens,
-prices, the daily spend cap ($5.00), allowed UI origins and history length.
-Override settings in `config/jarvis.local.toml` (git-ignored) or with `JARVIS_*`
-environment variables, e.g. `JARVIS_DAILY_SPEND_CAP_USD=2`. The Bridge refuses
-to start on any non-loopback host.
+`config/jarvis.toml` holds the `[llm]` table (provider `ollama`, model
+`qwen3:8b`, `base_url`, `think`, `num_ctx`, `keep_alive`, `request_timeout_s`;
+`effort`/`max_tokens` apply to Claude only), Claude prices and the daily spend
+cap (enforced only for the paid Claude provider), allowed UI origins and history
+length. Override settings in `config/jarvis.local.toml` (git-ignored) or with
+`JARVIS_*` environment variables (nested with `__`, e.g. `JARVIS_LLM__MODEL`).
+
+Switch model (any model you have pulled):
+```toml
+# config/jarvis.local.toml
+[llm]
+model = "qwen3:4b-instruct"
+```
+Switch provider to Claude (after `uv sync --extra claude` and `ant auth login`):
+```toml
+[llm]
+provider = "claude"
+model = "claude-opus-5-5"
+```
+The Bridge refuses to start on a non-loopback host, and refuses an
+`llm.base_url` that is not loopback: chats are never sent to a remote Ollama.
 
 The audit log goes to `logs/audit-YYYYMMDD.jsonl` (git-ignored). It records
-events, token counts and cost, and never message text unless you set
-`[audit] log_content = true`.
+events and token counts (plus tokens/s for Ollama, cost for Claude), and never
+message text unless you set `[audit] log_content = true`.
 
 ### Tests
 ```powershell
-uv run pytest                      # backend; fake provider, no network, no cost
+uv run pytest                      # backend; fake provider and mocked Ollama, no network
 uv run ruff check backend; uv run ruff format --check backend
-$env:JARVIS_LIVE_TESTS = "1"; uv run pytest -m live   # one real call, a fraction of a cent
+$env:JARVIS_LIVE_TESTS = "1"; uv run pytest -m live   # real local Ollama; Claude test skips
+uv sync --extra claude; uv run pytest backend/tests/test_claude_provider.py; uv sync  # optional
 cd frontend; npm run lint; npm test; npm run build
 ```
