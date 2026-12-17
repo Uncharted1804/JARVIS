@@ -52,6 +52,29 @@ voice = "bm_george"         # Kokoro voice; British: bf_alice bf_emma bf_isabell
 speed = 1.15                # 0.5-2.0 (kokoro-onnx); 1.0 is Kokoro's natural pace
 cpu_threads = 0             # 0 = half the logical CPUs; synthesis runs on the CPU only
 
+[voice.wake]
+# "Hey JARVIS" hands-free. While on, the mic stays open (only while the Face is open) and
+# the Face shows a red "Listening for Hey JARVIS" badge. Toggle at runtime in the Face
+# or with the toggle hotkey. Audio stays in memory (<= 2 s before the wake word).
+enabled = false             # always-listening at startup
+model = "hey_jarvis"        # openWakeWord pretrained model (CC BY-NC-SA 4.0: personal use)
+threshold = 0.5
+threshold_while_speaking = 0.8
+cooldown_s = 2.0
+ignore_after_chunk_ms = 300 # ignore detections right after JARVIS starts a sentence
+end_silence_ms = 700        # end the command after this much silence
+max_utterance_s = 15
+wait_for_speech_s = 5       # give up if nothing is said after the wake word
+preroll_s = 1.0
+acknowledge = "tone"        # "tone" | "none"
+
+[voice.hotkeys]
+# System-wide: work while the browser is in the background. No admin rights needed.
+enabled = true
+push_to_talk = "ctrl+alt+j"     # hold while you speak
+stop = "ctrl+alt+k"             # stop speaking / cancel the reply
+toggle_listening = "ctrl+alt+m" # always-listening on/off
+
 # Claude prices, USD per 1M tokens (used only when llm.provider = "claude").
 # cache_write defaults to 1.25 x input.
 [prices.claude-opus-5-5]

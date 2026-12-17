@@ -4,6 +4,7 @@ import asyncio
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 import pytest
@@ -98,26 +99,101 @@ class FakeRecorder:
         self.blocked = blocked
         self.starts = 0
         self.stops = 0
-        self._active = False
+        self.opens = 0  # times the (single, shared) device stream was opened
+        self._recording = False
+        self.sink = None  # always-listening consumer
 
     @property
     def level(self) -> float:
-        return 0.25 if self._active else 0.0
+        return 0.25 if self.active else 0.0
 
     @property
-    def active(self) -> bool:
-        return self._active
+    def active(self) -> bool:  # the device stream is open
+        return self._recording or self.sink is not None
 
-    def start(self) -> None:
+    def _open(self) -> None:
         if self.blocked:
             raise MicUnavailable("Error opening InputStream: Unanticipated host error")
+        if not self.active:
+            self.opens += 1
+
+    def start(self) -> None:
+        self._open()
         self.starts += 1
-        self._active = True
+        self._recording = True
 
     def stop(self) -> np.ndarray:
         self.stops += 1
-        self._active = False
+        self._recording = False
         return self.audio
+
+    def listen(self, sink) -> None:
+        self._open()
+        self.sink = sink
+
+    def unlisten(self) -> None:
+        self.sink = None
+
+    def feed(self, *kinds: str, frames: int = 1) -> None:
+        """Push 80 ms blocks into the wake listener: "wake", "speech" or "quiet"."""
+        for kind in kinds:
+            for _ in range(frames):
+                block = np.full(1280, 0.001, np.float32)
+                block[:4] = WAKE_MARKS[kind]
+                if self.sink is not None:
+                    self.sink(block, 16000)
+
+
+# First samples of a fed block say what it "contains" (read by the fakes below).
+WAKE_MARKS = {"wake": 0.9, "speech": 0.3, "quiet": 0.001}
+
+
+class FakeWakeDetector:
+    def __init__(self, score: float = 0.9) -> None:
+        self.wake_score = score
+        self.loaded = False
+        self.resets = 0
+
+    def load(self) -> None:
+        self.loaded = True
+
+    def score(self, frame: np.ndarray) -> float:
+        return self.wake_score if frame[0] > 0.6 * 32767 else 0.0
+
+    def reset(self) -> None:
+        self.resets += 1
+
+
+class FakeVAD:
+    def load(self) -> None:
+        pass
+
+    def prob(self, frame: np.ndarray) -> float:
+        return 0.95 if 0.1 * 32767 < frame[0] < 0.6 * 32767 else 0.02
+
+    def reset(self) -> None:
+        pass
+
+
+class FakeHotkeys:
+    """Stands in for the pynput listener: tests call `press(action)` from any thread."""
+
+    instances: ClassVar[list[FakeHotkeys]] = []
+
+    def __init__(self, bindings, hold, on_action) -> None:
+        self.bindings, self.hold, self.on_action = bindings, hold, on_action
+        self.running = False
+        self.error = None
+        FakeHotkeys.instances.append(self)
+
+    def start(self) -> None:
+        self.running = True
+
+    def stop(self) -> None:
+        self.running = False
+
+    def press(self, action: str) -> None:
+        self.on_action(action)
 
 
 class FakePlayer:
@@ -217,6 +293,9 @@ def make_voice(
     player: FakePlayer | None = None,
     models_present: bool = True,
     audit=None,
+    wake: FakeWakeDetector | None = None,
+    wake_present: bool = True,
+    hotkeys: bool = False,
     **cfg,
 ) -> VoiceManager:
     vc = VoiceConfig(**{"enabled": True, "warmup": False, **cfg})
@@ -228,6 +307,10 @@ def make_voice(
         player=player or FakePlayer(),
         audit=audit,
         models_present=lambda: models_present,
+        wake_detector=wake or FakeWakeDetector(),
+        vad=FakeVAD(),
+        wake_present=lambda: wake_present,
+        hotkeys_factory=FakeHotkeys if hotkeys else None,
     )
 
 

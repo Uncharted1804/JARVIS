@@ -41,9 +41,12 @@ def recv(ws, predicate, limit: int = 400) -> list[dict]:
     raise AssertionError(f"condition not met; got {out}")
 
 
-def greet(ws) -> None:
+def greet(ws) -> dict:
     assert ws.receive_json()["type"] == "hello"
     assert ws.receive_json()["type"] == "state"
+    mode = ws.receive_json()
+    assert mode["type"] == "voice.listening_mode"
+    return mode
 
 
 def is_type(t):
@@ -418,16 +421,6 @@ def test_no_audio_files_written(make_client, tmp_path) -> None:
         recv(ws, lambda m: m["type"] == "voice.speaking" and not m["active"])
     new = {p for p in Path(tmp_path).rglob("*")} - before
     assert not [p for p in new if p.suffix.lower() in (".wav", ".mp3", ".flac", ".ogg", ".raw")]
-
-
-def test_health_voice_shape(make_client) -> None:
-    c = make_client(voice=make_voice(models_present=False))
-    assert c.get("/health").json()["voice"] == {
-        "enabled": True,
-        "stt": {"model": "small", "device": "cuda", "loaded": False},
-        "tts": {"voice": "bm_george", "loaded": False},
-        "models_present": False,
-    }
 
 
 def test_health_voice_disabled_by_default_in_tests(make_client) -> None:

@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Literal
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_settings import (
     BaseSettings,
     PydanticBaseSettingsSource,
@@ -83,6 +83,53 @@ class TTSConfig(BaseModel):
     cpu_threads: int = Field(default=0, ge=0, le=64)
 
 
+class WakeConfig(BaseModel):
+    """Hands-free "Hey JARVIS" (Phase 2b, ADR-0007). The mic stays open while it is on."""
+
+    # Always-listening at startup. Off by default: turn it on here, in the Face, or with
+    # the toggle hotkey. The runtime switch is not written back to this file.
+    enabled: bool = False
+    model: Literal["hey_jarvis"] = "hey_jarvis"  # openWakeWord pretrained model
+    threshold: float = Field(default=0.5, gt=0, lt=1)
+    # While JARVIS speaks, its own voice reaches the mic: demand a higher score then.
+    threshold_while_speaking: float = Field(default=0.8, gt=0, lt=1)
+    cooldown_s: float = Field(default=2.0, ge=0, le=30)
+    # Ignore detections this soon after a spoken chunk starts (onsets reach the mic first).
+    ignore_after_chunk_ms: int = Field(default=300, ge=0, le=2000)
+    # After the wake word: record until this much silence, at most max_utterance_s.
+    end_silence_ms: int = Field(default=700, ge=200, le=3000)
+    max_utterance_s: float = Field(default=15.0, gt=1, le=60)
+    wait_for_speech_s: float = Field(default=5.0, gt=0.5, le=30)  # give up if nothing said
+    vad_threshold: float = Field(default=0.5, gt=0, lt=1)
+    # Audio from just before the detection kept with the command (words said while the
+    # detector caught up). The ring buffer never holds more than 2 s.
+    preroll_s: float = Field(default=1.0, ge=0, le=2.0)
+    acknowledge: Literal["tone", "none"] = "tone"  # soft chime when the wake word is heard
+
+
+class HotkeyConfig(BaseModel):
+    """System-wide hotkeys (work while the browser is unfocused; no admin rights)."""
+
+    enabled: bool = True
+    push_to_talk: str = "ctrl+alt+j"  # hold
+    stop: str = "ctrl+alt+k"  # stop speaking / cancel the reply
+    toggle_listening: str = "ctrl+alt+m"  # always-listening on/off
+
+    @field_validator("push_to_talk", "stop", "toggle_listening")
+    @classmethod
+    def _valid_combo(cls, v: str) -> str:
+        from jarvis.voice.hotkeys import parse_combo
+
+        return parse_combo(v).text
+
+    @model_validator(mode="after")
+    def _distinct(self) -> HotkeyConfig:
+        combos = [self.push_to_talk, self.stop, self.toggle_listening]
+        if len(set(combos)) != len(combos):
+            raise ValueError("hotkeys must be different from each other")
+        return self
+
+
 class VoiceConfig(BaseModel):
     enabled: bool = True
     max_record_s: float = Field(default=30.0, gt=0, le=120)
@@ -94,6 +141,8 @@ class VoiceConfig(BaseModel):
     models_dir: Path = REPO_ROOT / "models"
     stt: STTConfig = Field(default_factory=STTConfig)
     tts: TTSConfig = Field(default_factory=TTSConfig)
+    wake: WakeConfig = Field(default_factory=WakeConfig)
+    hotkeys: HotkeyConfig = Field(default_factory=HotkeyConfig)
 
     @field_validator("models_dir")
     @classmethod

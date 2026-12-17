@@ -26,6 +26,7 @@ def _greeting(ws) -> None:
     hello = ws.receive_json()
     assert hello["type"] == "hello" and hello["v"] == 1
     assert ws.receive_json()["state"] == "idle"
+    assert ws.receive_json() == {"v": 1, "type": "voice.listening_mode", "always_on": False}
 
 
 # ---- health ---------------------------------------------------------------------------
@@ -189,6 +190,7 @@ def test_ws_paid_provider_reports_cost(make_client, settings) -> None:
         hello = ws.receive_json()
         assert hello["paid"] is True and hello["daily_cap_usd"] == 5.0
         ws.receive_json()
+        ws.receive_json()  # voice.listening_mode
         ws.send_json({"type": "chat.send", "session_id": sid, "text": "hi"})
         done = recv_until(ws, _is_done)[-1]
     assert done["cost_usd"] == pytest.approx(0.022)

@@ -1,7 +1,9 @@
 """Microphone capture and speaker playback through sounddevice (PortAudio).
 
-Privacy: the microphone stream exists only between `Recorder.start()` and
-`Recorder.stop()` (push-to-talk). Audio stays in memory and is never written to disk.
+Privacy: there is one microphone stream. It is open only while push-to-talk is recording
+(`Recorder.start()` .. `stop()`) or while always-listening is on (`listen()` ..
+`unlisten()`), and closes as soon as neither needs it. Audio stays in memory and is
+never written to disk.
 
 The PortAudio callbacks run on a real-time audio thread: they only copy samples and
 update a level value, never block.
@@ -11,6 +13,7 @@ from __future__ import annotations
 
 import threading
 from collections import deque
+from collections.abc import Callable
 from typing import Protocol
 
 import numpy as np
@@ -49,6 +52,10 @@ class Recorder(Protocol):
     def active(self) -> bool: ...
     def start(self) -> None: ...
     def stop(self) -> np.ndarray: ...  # mono float32 at 16 kHz
+    # Always-listening: every captured block also goes to `sink(block, sample_rate)`,
+    # called on the audio thread (it must only queue). Shares the push-to-talk stream.
+    def listen(self, sink: Callable[[np.ndarray, int], None]) -> None: ...
+    def unlisten(self) -> None: ...
 
 
 class Player(Protocol):
@@ -79,7 +86,8 @@ def _device(name: str, kind: str) -> int | str | None:
 
 
 class SoundDeviceRecorder:
-    """Push-to-talk capture into a bounded in-memory buffer."""
+    """One shared input stream: push-to-talk capture into a bounded in-memory buffer,
+    and/or blocks handed to the wake-word listener. Never opens the device twice."""
 
     def __init__(self, device: str = "", max_seconds: float = 30.0) -> None:
         self.device_name = device
@@ -90,7 +98,11 @@ class SoundDeviceRecorder:
         self._max_frames = 0
         self._rate = STT_RATE
         self._level = 0.0
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()  # the PTT buffer (audio thread vs. callers)
+        self._ctl = threading.Lock()  # opening/closing the stream
+        self._recording = False
+        self._sink: Callable[[np.ndarray, int], None] | None = None
+        self.opens = 0  # times the device was opened (diagnostics, tests)
 
     @property
     def level(self) -> float:
@@ -103,6 +115,11 @@ class SoundDeviceRecorder:
     def _callback(self, indata, frames, time, status) -> None:
         mono = indata[:, 0]
         self._level = rms(mono)
+        sink = self._sink
+        if sink is not None:
+            sink(mono.copy(), self._rate)
+        if not self._recording:
+            return
         with self._lock:
             room = self._max_frames - self._frames
             if room > 0:
@@ -111,11 +128,41 @@ class SoundDeviceRecorder:
                 self._frames += take.size
 
     def start(self) -> None:
+        """Push-to-talk: start a new recording (opens the stream unless it is open)."""
+        with self._ctl:
+            with self._lock:
+                self._chunks, self._frames = [], 0
+                self._max_frames = int(self.max_seconds * self._rate)
+            self._recording = True
+            try:
+                self._open()
+            except Exception:
+                self._recording = False
+                raise
+            with self._lock:
+                self._max_frames = int(self.max_seconds * self._rate)
+
+    def listen(self, sink: Callable[[np.ndarray, int], None]) -> None:
+        with self._ctl:
+            self._sink = sink
+            try:
+                self._open()
+            except Exception:
+                self._sink = None
+                raise
+
+    def unlisten(self) -> None:
+        with self._ctl:
+            self._sink = None
+            if not self._recording:
+                self._close()
+
+    def _open(self) -> None:
         import sounddevice as sd
 
         if self._stream is not None:
             return
-        self._chunks, self._frames, self._level = [], 0, 0.0
+        self._level = 0.0
         try:
             dev = _device(self.device_name, "input")
             info = sd.query_devices(dev, kind="input")
@@ -136,22 +183,30 @@ class SoundDeviceRecorder:
                 last = e
                 continue
             self._rate = rate
-            self._max_frames = int(self.max_seconds * rate)
             self._stream = stream
+            self.opens += 1
             return
         raise MicUnavailable(str(last))
 
-    def stop(self) -> np.ndarray:
+    def _close(self) -> None:
         stream, self._stream = self._stream, None
         if stream is not None:
             try:
                 stream.stop()
             finally:
                 stream.close()
-        with self._lock:
-            audio = np.concatenate(self._chunks) if self._chunks else np.zeros(0, np.float32)
-            self._chunks, self._frames = [], 0
         self._level = 0.0
+
+    def stop(self) -> np.ndarray:
+        """Push-to-talk: end the recording and return it. The stream stays open only if
+        always-listening still uses it."""
+        with self._ctl:
+            self._recording = False
+            if self._sink is None:
+                self._close()
+            with self._lock:
+                audio = np.concatenate(self._chunks) if self._chunks else np.zeros(0, np.float32)
+                self._chunks, self._frames = [], 0
         return resample(audio, self._rate, STT_RATE)
 
 
