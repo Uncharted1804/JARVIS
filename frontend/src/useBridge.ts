@@ -164,6 +164,22 @@ export function useBridge() {
     sendRaw({ type: "voice.stop_speaking" });
   }, [sendRaw]);
 
+  // Hands-free and hotkey turns go to the session this Face shows: tell the Bridge
+  // on every connect and whenever the selection changes.
+  useEffect(() => {
+    if (state.conn === "open" && state.activeId) {
+      sendRaw({ type: "session.focus", session_id: state.activeId });
+    }
+  }, [state.conn, state.activeId, sendRaw]);
+
+  const setListening = useCallback(
+    (alwaysOn: boolean) => {
+      sendRaw({ type: "voice.set_listening", always_on: alwaysOn });
+      void refreshHealth(); // pick up the wake model's loaded state
+    },
+    [sendRaw, refreshHealth],
+  );
+
   const setMode = useCallback(
     (mode: VoiceMode) => {
       try {
@@ -188,6 +204,7 @@ export function useBridge() {
     pttStop,
     stopSpeaking,
     setMode,
+    setListening,
     hasToken: TOKEN.length > 0,
   };
 }

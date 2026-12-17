@@ -24,6 +24,7 @@ export function App() {
     pttStop,
     stopSpeaking,
     setMode,
+    setListening,
     hasToken,
   } = useBridge();
   const active = state.activeId;
@@ -39,6 +40,17 @@ export function App() {
           <span className="conn__dot" />
           {CONN_LABEL[state.conn]}
         </div>
+        {state.alwaysOn && (
+          <button
+            type="button"
+            className="listening-badge"
+            title="The microphone is on, listening for the wake word. Click to turn it off."
+            onClick={() => setListening(false)}
+          >
+            <span className="listening-badge__dot" aria-hidden="true" />
+            Mic on · Listening for “Hey JARVIS”
+          </button>
+        )}
         <div className="header__right">
           <div className="mode" role="group" aria-label="Reply mode">
             {(["voice", "text"] as const).map((m) => (
@@ -89,7 +101,12 @@ export function App() {
           onDelete={(id) => void deleteSession(id)}
         />
         <div className="stage">
-          <Reactor state={reactorView(state)} offline={!online} level={state.level} />
+          <Reactor
+            state={reactorView(state)}
+            offline={!online}
+            level={state.level}
+            wakeCount={state.wakeCount}
+          />
           <VoiceControls
             reactor={state.reactor}
             speaking={state.speaking}
@@ -97,6 +114,9 @@ export function App() {
             onStart={pttStart}
             onStop={pttStop}
             onStopSpeaking={stopSpeaking}
+            alwaysOn={state.alwaysOn}
+            onToggleListening={setListening}
+            hotkeys={state.hotkeys}
           />
         </div>
         <Chat
