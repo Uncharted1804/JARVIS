@@ -3,7 +3,8 @@
   Start the JARVIS Bridge (backend) and Face (Vite dev server), then open the browser.
 
 .DESCRIPTION
-  - Checks that uv and node/npm are installed.
+  - Checks that uv and node/npm are installed, and that Ollama answers on its loopback
+    URL (default brain, ADR-0005). It never installs or launches Ollama.
   - Installs project-local dependencies only (uv sync, npm ci / npm install in frontend\).
   - Starts the Bridge, waits for /health, reads the per-launch token file, then starts Vite
     with VITE_JARVIS_TOKEN set for that child process only (dev-only token handoff).
@@ -82,6 +83,29 @@ if (-not $SkipInstall) {
     } finally { Pop-Location }
 }
 
+# --- brain ----------------------------------------------------------------------------
+# Read the configured provider (config/jarvis.toml + jarvis.local.toml + JARVIS_* env).
+Push-Location $Root
+try { $envLines = & uv run --quiet python -m jarvis.envcheck } finally { Pop-Location }
+$brain = @{}
+foreach ($line in $envLines) {
+    $kv = ([string]$line).Split('=', 2)
+    if ($kv.Count -eq 2) { $brain[$kv[0]] = $kv[1] }
+}
+if ($brain.ContainsKey('config_error')) { Fail "config error: $($brain['config_error'])" }
+if ($brain['provider'] -eq 'ollama') {
+    $ollamaUrl = $brain['base_url']
+    $ok = $false
+    try {
+        $v = Invoke-RestMethod -Uri "$ollamaUrl/api/version" -TimeoutSec 3
+        $ok = $true
+    } catch { $ok = $false }
+    if (-not $ok) { Fail "Ollama isn't answering on $ollamaUrl. Start the Ollama app, then run this script again." }
+    Write-Step "Ollama $($v.version) on $ollamaUrl, model $($brain['model'])"
+} elseif ($brain['provider'] -eq 'claude') {
+    Write-Step "provider: claude ($($brain['model'])), credential present: $($brain['credential'])"
+}
+
 $bridge = $null
 $face = $null
 try {
@@ -97,8 +121,11 @@ try {
     if (-not (Test-Path $TokenFile)) { Fail "token file not found at $TokenFile" }
     $token = (Get-Content -Raw -Path $TokenFile).Trim()
 
-    $health = Invoke-RestMethod -Uri "$BridgeUrl/health" -TimeoutSec 5
-    if (-not $health.credential_present) {
+    $llm = (Invoke-RestMethod -Uri "$BridgeUrl/health" -TimeoutSec 10).llm
+    if ($llm.provider -eq 'ollama' -and $llm.model_present -eq $false) {
+        Write-Host "[jarvis] Model $($llm.model) isn't downloaded. Run: ollama pull $($llm.model)  (the UI will start but chat will fail)" -ForegroundColor Yellow
+    }
+    if ($llm.provider -eq 'claude' -and $llm.credential_present -eq $false) {
         Write-Host "[jarvis] No Claude credential found. Run 'ant auth login' or set ANTHROPIC_API_KEY (user env var). The UI will start but chat will fail." -ForegroundColor Yellow
     }
 
