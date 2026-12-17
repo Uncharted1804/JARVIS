@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useReducer, useRef } from "react";
 import { BRIDGE_HTTP, BRIDGE_WS, TOKEN } from "./config";
-import type { ClientMessage, SessionSummary } from "./protocol";
+import type { ClientMessage, Health, SessionSummary } from "./protocol";
 import { parseServerMessage } from "./protocol";
 import { initialState, reducer } from "./reducer";
 
 const authHeaders = { Authorization: `Bearer ${TOKEN}` };
+const HEALTH_POLL_MS = 15_000;
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BRIDGE_HTTP}${path}`, {
@@ -15,19 +16,39 @@ async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return (res.status === 204 ? undefined : await res.json()) as T;
 }
 
+function costOf(data: { today_cost_usd?: number }): { todayCost?: number } {
+  return data.today_cost_usd === undefined ? {} : { todayCost: data.today_cost_usd };
+}
+
 export function useBridge() {
   const [state, dispatch] = useReducer(reducer, initialState);
   const wsRef = useRef<WebSocket | null>(null);
 
   const refreshSessions = useCallback(async () => {
-    const data = await api<{ sessions: SessionSummary[]; today_cost_usd: number }>("/api/sessions");
+    const data = await api<{ sessions: SessionSummary[]; today_cost_usd?: number }>("/api/sessions");
     if (data.sessions.length === 0) {
       const s = await api<SessionSummary>("/api/sessions", { method: "POST", body: "{}" });
-      dispatch({ kind: "sessions", sessions: [s], todayCost: data.today_cost_usd });
+      dispatch({ kind: "sessions", sessions: [s], ...costOf(data) });
     } else {
-      dispatch({ kind: "sessions", sessions: data.sessions, todayCost: data.today_cost_usd });
+      dispatch({ kind: "sessions", sessions: data.sessions, ...costOf(data) });
     }
   }, []);
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const r = await fetch(`${BRIDGE_HTTP}/health`);
+      const h = (await r.json()) as Health;
+      dispatch({ kind: "health", llm: h.llm });
+    } catch {
+      // Bridge unreachable: the WebSocket state already shows it.
+    }
+  }, []);
+
+  // Poll the brain's health so the banner follows Ollama starting/stopping.
+  useEffect(() => {
+    const id = setInterval(() => void refreshHealth(), HEALTH_POLL_MS);
+    return () => clearInterval(id);
+  }, [refreshHealth]);
 
   // WebSocket with exponential backoff reconnect.
   useEffect(() => {
@@ -44,12 +65,7 @@ export function useBridge() {
       ws.onopen = () => {
         attempt = 0;
         dispatch({ kind: "conn", conn: "open" });
-        fetch(`${BRIDGE_HTTP}/health`)
-          .then((r) => r.json())
-          .then((h: { credential_present: boolean; model: string }) =>
-            dispatch({ kind: "health", credential: h.credential_present, model: h.model }),
-          )
-          .catch(() => undefined);
+        void refreshHealth();
         refreshSessions().catch(() =>
           dispatch({ kind: "banner", text: "Could not load sessions from the Bridge." }),
         );
@@ -85,7 +101,7 @@ export function useBridge() {
       if (timer) clearTimeout(timer);
       wsRef.current?.close();
     };
-  }, [refreshSessions]);
+  }, [refreshSessions, refreshHealth]);
 
   const sendRaw = useCallback((msg: ClientMessage) => {
     const ws = wsRef.current;

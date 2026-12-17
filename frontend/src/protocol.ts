@@ -17,20 +17,53 @@ export interface SessionSummary {
   busy: boolean;
 }
 
+/** GET /health → llm. `reachable`/`model_present` are null when not checked (Claude). */
+export interface LlmHealth {
+  provider: "ollama" | "claude";
+  model: string;
+  reachable: boolean | null;
+  model_present: boolean | null;
+  credential_present?: boolean;
+}
+
+export interface Health {
+  status: string;
+  version: string;
+  uptime_s: number;
+  llm: LlmHealth;
+}
+
 export type ServerMessage =
-  | { v: 1; type: "hello"; model: string; today_cost_usd: number; daily_cap_usd: number }
+  | {
+      v: 1;
+      type: "hello";
+      model: string;
+      provider: string;
+      paid: boolean;
+      // Only for a paid provider (Claude):
+      today_cost_usd?: number;
+      daily_cap_usd?: number;
+    }
   | { v: 1; type: "state"; state: ReactorState; session_id?: string }
   | { v: 1; type: "chat.delta"; session_id: string; text: string }
   | {
       v: 1;
       type: "chat.done";
       session_id: string;
+      // Normalised, Claude vocabulary: end_turn | max_tokens | refusal | cancelled | ...
+      // Always use this one. `done_reason` is Ollama's raw value (stop | length), info only.
       stop_reason: string | null;
+      done_reason?: string | null;
       model: string;
-      usage: Usage | null;
-      cost_usd: number | null;
-      today_cost_usd: number;
+      prompt_tokens: number | null;
+      output_tokens: number | null;
       detail: string | null;
+      // Free/local provider (Ollama):
+      tokens_per_s?: number | null;
+      // Paid provider (Claude) only:
+      usage?: Usage | null;
+      cost_usd?: number | null;
+      today_cost_usd?: number;
     }
   | { v: 1; type: "chat.error"; session_id: string | null; code: string; message: string };
 

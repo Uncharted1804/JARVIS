@@ -1,4 +1,4 @@
-import type { ReactorState, ServerMessage, SessionSummary } from "./protocol";
+import type { LlmHealth, ReactorState, ServerMessage, SessionSummary } from "./protocol";
 
 export type ConnState = "connecting" | "open" | "closed" | "unauthorized";
 
@@ -14,34 +14,43 @@ export interface ChatMessage {
 export interface AppState {
   conn: ConnState;
   model: string | null;
+  provider: string | null;
+  // Paid provider (Claude): show cost. Free/local (Ollama): show speed, never "$".
+  paid: boolean;
   todayCost: number;
   dailyCap: number | null;
+  lastTokensPerS: number | null;
   reactor: ReactorState;
-  credential: boolean | null;
   sessions: SessionSummary[];
   activeId: string | null;
   transcripts: Record<string, ChatMessage[]>;
   busy: Record<string, boolean>;
+  // Brain problem with a fix (Ollama down, model not pulled, no Claude credential).
+  llmBanner: string | null;
+  // Anything else worth a banner (rejected token, sessions failed to load).
   banner: string | null;
 }
 
 export const initialState: AppState = {
   conn: "connecting",
   model: null,
+  provider: null,
+  paid: false,
   todayCost: 0,
   dailyCap: null,
+  lastTokensPerS: null,
   reactor: "idle",
-  credential: null,
   sessions: [],
   activeId: null,
   transcripts: {},
   busy: {},
+  llmBanner: null,
   banner: null,
 };
 
 export type Action =
   | { kind: "conn"; conn: ConnState }
-  | { kind: "health"; credential: boolean; model: string }
+  | { kind: "health"; llm: LlmHealth }
   | { kind: "sessions"; sessions: SessionSummary[]; todayCost?: number }
   | { kind: "created"; session: SessionSummary }
   | { kind: "deleted"; id: string }
@@ -49,6 +58,27 @@ export type Action =
   | { kind: "sent"; sessionId: string; text: string }
   | { kind: "banner"; text: string | null }
   | { kind: "server"; msg: ServerMessage };
+
+export const OLLAMA_DOWN = "Ollama isn't running. Start the Ollama app and try again.";
+export const NO_CREDENTIAL =
+  "No Claude credential found. Run `ant auth login` (or set ANTHROPIC_API_KEY as a user environment variable), then restart JARVIS.";
+
+export function modelMissing(model: string): string {
+  return `Model ${model} isn't downloaded. Run: ollama pull ${model}`;
+}
+
+/** The banner text for a health report, or null when the brain is ready. */
+export function llmBannerFor(llm: LlmHealth): string | null {
+  if (llm.provider === "claude") {
+    return llm.credential_present === false ? NO_CREDENTIAL : null;
+  }
+  if (llm.reachable === false) return OLLAMA_DOWN;
+  if (llm.model_present === false) return modelMissing(llm.model);
+  return null;
+}
+
+// Error codes that describe the brain's state, so they also drive the banner.
+const BRAIN_ERRORS = new Set(["llm_unavailable", "model_missing", "no_credential"]);
 
 let counter = 0;
 const nextId = () => `m${++counter}`;
@@ -75,10 +105,17 @@ export function formatUsd(n: number): string {
   return n < 0.01 ? `$${n.toFixed(4)}` : `$${n.toFixed(2)}`;
 }
 
+export function formatTps(n: number | null): string {
+  return n === null ? "— tok/s" : `${n.toFixed(1)} tok/s`;
+}
+
 function doneMeta(msg: Extract<ServerMessage, { type: "chat.done" }>): string {
   const parts: string[] = [];
-  if (msg.usage) parts.push(`${msg.usage.input_tokens} in / ${msg.usage.output_tokens} out`);
-  if (msg.cost_usd !== null) parts.push(formatUsd(msg.cost_usd));
+  if (msg.prompt_tokens != null && msg.output_tokens != null) {
+    parts.push(`${msg.prompt_tokens} in / ${msg.output_tokens} out`);
+  }
+  if (msg.tokens_per_s != null) parts.push(formatTps(msg.tokens_per_s));
+  if (msg.cost_usd != null) parts.push(formatUsd(msg.cost_usd));
   if (msg.stop_reason === "cancelled") parts.push("stopped");
   return parts.join(" · ");
 }
@@ -86,7 +123,14 @@ function doneMeta(msg: Extract<ServerMessage, { type: "chat.done" }>): string {
 function reduceServer(state: AppState, msg: ServerMessage): AppState {
   switch (msg.type) {
     case "hello":
-      return { ...state, model: msg.model, todayCost: msg.today_cost_usd, dailyCap: msg.daily_cap_usd };
+      return {
+        ...state,
+        model: msg.model,
+        provider: msg.provider,
+        paid: msg.paid,
+        todayCost: msg.today_cost_usd ?? state.todayCost,
+        dailyCap: msg.daily_cap_usd ?? null,
+      };
     case "state":
       return { ...state, reactor: msg.state };
     case "chat.delta":
@@ -111,12 +155,19 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         }
         return closed;
       });
-      next = { ...next, todayCost: msg.today_cost_usd, busy: { ...next.busy, [msg.session_id]: false } };
+      next = {
+        ...next,
+        todayCost: msg.today_cost_usd ?? next.todayCost,
+        lastTokensPerS: msg.tokens_per_s ?? next.lastTokensPerS,
+        busy: { ...next.busy, [msg.session_id]: false },
+        // A completed reply proves the brain works again.
+        llmBanner: msg.stop_reason === "cancelled" ? next.llmBanner : null,
+      };
       return next;
     }
     case "chat.error": {
       let next: AppState = state;
-      if (msg.code === "no_credential") next = { ...next, banner: msg.message, credential: false };
+      if (BRAIN_ERRORS.has(msg.code)) next = { ...next, llmBanner: msg.message };
       const sid = msg.session_id;
       if (!sid) return { ...next, banner: next.banner ?? msg.message };
       next = updateTranscript(next, sid, (msgs) => [
@@ -137,11 +188,9 @@ export function reducer(state: AppState, action: Action): AppState {
     case "health":
       return {
         ...state,
-        credential: action.credential,
-        model: state.model ?? action.model,
-        banner: action.credential
-          ? state.banner
-          : "No Claude credential found. Run `ant auth login` (or set ANTHROPIC_API_KEY as a user environment variable), then restart JARVIS.",
+        model: state.model ?? action.llm.model,
+        provider: state.provider ?? action.llm.provider,
+        llmBanner: llmBannerFor(action.llm),
       };
     case "sessions": {
       const activeId =

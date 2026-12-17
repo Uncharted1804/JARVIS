@@ -1,7 +1,7 @@
 import { Chat } from "./components/Chat";
 import { Reactor } from "./components/Reactor";
 import { SessionList } from "./components/SessionList";
-import { formatUsd } from "./reducer";
+import { formatTps, formatUsd } from "./reducer";
 import { useBridge } from "./useBridge";
 
 const CONN_LABEL = {
@@ -27,11 +27,19 @@ export function App() {
           {CONN_LABEL[state.conn]}
         </div>
         <div className="header__right">
-          <span className="pill" title="Model">{state.model ?? "—"}</span>
-          <span className="pill" title="Today's estimated spend / daily cap">
-            Today {formatUsd(state.todayCost)}
-            {state.dailyCap !== null && ` / ${formatUsd(state.dailyCap)}`}
+          <span className="pill" title={`Model (${state.provider ?? "…"})`}>
+            {state.model ?? "—"}
           </span>
+          {state.paid ? (
+            <span className="pill" title="Today's estimated spend / daily cap">
+              Today {formatUsd(state.todayCost)}
+              {state.dailyCap !== null && ` / ${formatUsd(state.dailyCap)}`}
+            </span>
+          ) : (
+            <span className="pill" title="Generation speed of the last reply (local model, no cost)">
+              {formatTps(state.lastTokensPerS)}
+            </span>
+          )}
         </div>
       </header>
 
@@ -40,6 +48,7 @@ export function App() {
           No session token. Start JARVIS with scripts\start-dev.ps1 so the token is handed to the UI.
         </div>
       )}
+      {state.llmBanner && <div className="banner banner--error">{state.llmBanner}</div>}
       {state.banner && <div className="banner banner--error">{state.banner}</div>}
 
       <main className="main">

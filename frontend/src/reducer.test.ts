@@ -1,6 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { parseServerMessage } from "./protocol";
-import { initialState, reducer, type AppState } from "./reducer";
+import { parseServerMessage, type ServerMessage } from "./protocol";
+import {
+  initialState,
+  llmBannerFor,
+  NO_CREDENTIAL,
+  OLLAMA_DOWN,
+  reducer,
+  type AppState,
+} from "./reducer";
 
 const session = { id: "s1", created_at: 0, title: "New chat", message_count: 0, busy: false };
 
@@ -8,72 +15,134 @@ function withSession(): AppState {
   return reducer(initialState, { kind: "sessions", sessions: [session] });
 }
 
-describe("reducer", () => {
-  it("streams deltas into one assistant message and closes it on done", () => {
-    let s = withSession();
+function server(s: AppState, msg: ServerMessage): AppState {
+  return reducer(s, { kind: "server", msg });
+}
+
+describe("reducer (Ollama, free provider)", () => {
+  it("streams deltas, closes on done, records tokens/s and never shows cost", () => {
+    let s = server(withSession(), {
+      v: 1, type: "hello", model: "qwen3:8b", provider: "ollama", paid: false,
+    });
+    expect(s.paid).toBe(false);
     s = reducer(s, { kind: "sent", sessionId: "s1", text: "Good evening" });
     expect(s.busy.s1).toBe(true);
     expect(s.sessions[0]!.title).toBe("Good evening");
-    s = reducer(s, { kind: "server", msg: { v: 1, type: "state", state: "thinking", session_id: "s1" } });
+    s = server(s, { v: 1, type: "state", state: "thinking", session_id: "s1" });
     expect(s.reactor).toBe("thinking");
     for (const t of ["Good ", "evening, ", "sir."]) {
-      s = reducer(s, { kind: "server", msg: { v: 1, type: "chat.delta", session_id: "s1", text: t } });
+      s = server(s, { v: 1, type: "chat.delta", session_id: "s1", text: t });
     }
-    const t = s.transcripts.s1!;
-    expect(t).toHaveLength(2);
-    expect(t[1]).toMatchObject({ role: "assistant", text: "Good evening, sir.", streaming: true });
-
-    s = reducer(s, {
-      kind: "server",
-      msg: {
-        v: 1, type: "chat.done", session_id: "s1", stop_reason: "end_turn", model: "m",
-        usage: { input_tokens: 3000, output_tokens: 500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
-        cost_usd: 0.022, today_cost_usd: 0.5, detail: null,
-      },
+    expect(s.transcripts.s1![1]).toMatchObject({
+      role: "assistant", text: "Good evening, sir.", streaming: true,
     });
-    expect(s.transcripts.s1![1]!.streaming).toBe(false);
-    expect(s.transcripts.s1![1]!.meta).toContain("3000 in / 500 out");
-    expect(s.todayCost).toBe(0.5);
+
+    s = server(s, {
+      v: 1, type: "chat.done", session_id: "s1", stop_reason: "end_turn", done_reason: "stop",
+      model: "qwen3:8b", prompt_tokens: 285, output_tokens: 40, tokens_per_s: 41.7, detail: null,
+    });
+    const reply = s.transcripts.s1![1]!;
+    expect(reply.streaming).toBe(false);
+    expect(reply.meta).toBe("285 in / 40 out · 41.7 tok/s");
+    expect(reply.meta).not.toContain("$");
+    expect(s.lastTokensPerS).toBe(41.7);
     expect(s.busy.s1).toBe(false);
   });
 
-  it("marks a cancelled reply as stopped", () => {
-    let s = reducer(withSession(), { kind: "sent", sessionId: "s1", text: "x" });
-    s = reducer(s, { kind: "server", msg: { v: 1, type: "chat.delta", session_id: "s1", text: "part" } });
-    s = reducer(s, {
-      kind: "server",
-      msg: {
-        v: 1, type: "chat.done", session_id: "s1", stop_reason: "cancelled", model: "m",
-        usage: null, cost_usd: null, today_cost_usd: 0, detail: "Stopped.",
-      },
+  it("marks a cancelled reply as stopped and keeps the last speed", () => {
+    let s: AppState = { ...withSession(), lastTokensPerS: 30 };
+    s = reducer(s, { kind: "sent", sessionId: "s1", text: "x" });
+    s = server(s, { v: 1, type: "chat.delta", session_id: "s1", text: "part" });
+    s = server(s, {
+      v: 1, type: "chat.done", session_id: "s1", stop_reason: "cancelled", done_reason: null,
+      model: "qwen3:8b", prompt_tokens: null, output_tokens: null, tokens_per_s: null,
+      detail: "Stopped.",
     });
     const t = s.transcripts.s1!;
     expect(t[1]).toMatchObject({ text: "part", streaming: false, meta: "stopped" });
     expect(t[2]).toMatchObject({ role: "notice", text: "Stopped." });
     expect(s.busy.s1).toBe(false);
+    expect(s.lastTokensPerS).toBe(30);
   });
 
-  it("shows a no-credential error as a banner and a notice", () => {
-    let s = reducer(withSession(), { kind: "sent", sessionId: "s1", text: "hi" });
-    s = reducer(s, {
-      kind: "server",
-      msg: { v: 1, type: "chat.error", session_id: "s1", code: "no_credential", message: "No Claude credential found." },
+  it("shows the Ollama-down banner from health and from a chat error, and clears it", () => {
+    let s = reducer(withSession(), {
+      kind: "health",
+      llm: { provider: "ollama", model: "qwen3:8b", reachable: false, model_present: null },
     });
-    expect(s.banner).toBe("No Claude credential found.");
-    expect(s.credential).toBe(false);
+    expect(s.llmBanner).toBe(OLLAMA_DOWN);
+    s = reducer(s, {
+      kind: "health",
+      llm: { provider: "ollama", model: "qwen3:8b", reachable: true, model_present: true },
+    });
+    expect(s.llmBanner).toBeNull();
+
+    s = reducer(s, { kind: "sent", sessionId: "s1", text: "hi" });
+    s = server(s, {
+      v: 1, type: "chat.error", session_id: "s1", code: "llm_unavailable", message: OLLAMA_DOWN,
+    });
+    expect(s.llmBanner).toBe(OLLAMA_DOWN);
     expect(s.transcripts.s1!.at(-1)).toMatchObject({ role: "notice", error: true });
     expect(s.busy.s1).toBe(false);
   });
 
   it("keeps the busy flag on a busy error", () => {
     let s = reducer(withSession(), { kind: "sent", sessionId: "s1", text: "a" });
-    s = reducer(s, {
-      kind: "server",
-      msg: { v: 1, type: "chat.error", session_id: "s1", code: "busy", message: "busy" },
-    });
+    s = server(s, { v: 1, type: "chat.error", session_id: "s1", code: "busy", message: "busy" });
     expect(s.busy.s1).toBe(true);
+    expect(s.llmBanner).toBeNull();
   });
+});
 
+describe("llmBannerFor", () => {
+  it("covers Ollama down, model missing, ready, and Claude credential", () => {
+    expect(
+      llmBannerFor({ provider: "ollama", model: "qwen3:8b", reachable: false, model_present: null }),
+    ).toBe(OLLAMA_DOWN);
+    expect(
+      llmBannerFor({ provider: "ollama", model: "does-not-exist", reachable: true, model_present: false }),
+    ).toBe("Model does-not-exist isn't downloaded. Run: ollama pull does-not-exist");
+    expect(
+      llmBannerFor({ provider: "ollama", model: "qwen3:8b", reachable: true, model_present: true }),
+    ).toBeNull();
+    expect(
+      llmBannerFor({
+        provider: "claude", model: "claude-opus-5-5", reachable: null, model_present: null,
+        credential_present: false,
+      }),
+    ).toBe(NO_CREDENTIAL);
+    expect(
+      llmBannerFor({
+        provider: "claude", model: "claude-opus-5-5", reachable: null, model_present: null,
+        credential_present: true,
+      }),
+    ).toBeNull();
+  });
+});
+
+describe("reducer (Claude, paid provider)", () => {
+  it("tracks today's cost and shows it in the reply meta", () => {
+    let s = server(withSession(), {
+      v: 1, type: "hello", model: "claude-opus-5-5", provider: "claude", paid: true,
+      today_cost_usd: 0.1, daily_cap_usd: 5,
+    });
+    expect(s.paid).toBe(true);
+    expect(s.dailyCap).toBe(5);
+    s = reducer(s, { kind: "sent", sessionId: "s1", text: "x" });
+    s = server(s, { v: 1, type: "chat.delta", session_id: "s1", text: "hi" });
+    s = server(s, {
+      v: 1, type: "chat.done", session_id: "s1", stop_reason: "end_turn", model: "claude-opus-5-5",
+      prompt_tokens: 3000, output_tokens: 500, detail: null,
+      usage: { input_tokens: 3000, output_tokens: 500, cache_read_input_tokens: 0,
+               cache_creation_input_tokens: 0 },
+      cost_usd: 0.022, today_cost_usd: 0.122,
+    });
+    expect(s.todayCost).toBe(0.122);
+    expect(s.transcripts.s1![1]!.meta).toBe("3000 in / 500 out · $0.02");
+  });
+});
+
+describe("session list", () => {
   it("selects another session after deleting the active one", () => {
     let s = reducer(initialState, {
       kind: "sessions",
