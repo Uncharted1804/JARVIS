@@ -98,21 +98,34 @@ def create_app(
     if voice is None:
         voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
 
+    async def _warm_brain() -> None:
+        t0 = time.monotonic()
+        try:
+            await provider.warmup()  # type: ignore[attr-defined]
+            log.info("ollama warm-up: %s ready in %.1f s", provider.model, time.monotonic() - t0)
+        except Exception as e:  # Ollama down: chat reports it when used
+            log.warning("ollama warm-up failed: %s", type(e).__name__)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         if write_token_file:
             _write_token_file(settings.resolved_token_file(), token, restrict=restrict_token_file)
         costs.load_from_audit(settings.audit.dir)
-        warm = None
+        warming: list[asyncio.Task[None]] = []
         if settings.voice.enabled and settings.voice.warmup:
-            warm = asyncio.create_task(voice.warmup())
+            # Voice turns should never wait for a model to load: Whisper, Kokoro, and
+            # the local LLM (loaded and its fixed prompt prefix pre-filled).
+            warming.append(asyncio.create_task(voice.warmup()))
+            if callable(getattr(provider, "warmup", None)):
+                warming.append(asyncio.create_task(_warm_brain()))
         yield
         for s in store.list():
             if s.task and not s.task.done():
                 s.cancel.set()
                 s.task.cancel()
-        if warm and not warm.done():
-            warm.cancel()
+        for t in warming:
+            if not t.done():
+                t.cancel()
         await voice.close()
 
     app = FastAPI(title="JARVIS Bridge", version=__version__, lifespan=lifespan)

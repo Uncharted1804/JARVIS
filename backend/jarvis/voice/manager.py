@@ -35,6 +35,7 @@ from jarvis.voice.tts import Speaker, TextToSpeech
 log = logging.getLogger(__name__)
 
 LEVEL_HZ = 12
+GPU_WARM_EVERY_S = 1.0  # keep-warm interval while listening (see FasterWhisperSTT.keep_warm)
 NO_SPEECH = "Didn't catch that. Hold the mic button (or Space) while you speak."
 MIC_BLOCKED = (
     "Couldn't open the microphone. Check Windows Settings > Privacy & security > "
@@ -68,6 +69,7 @@ class _Listening:
     started: float
     timeout: asyncio.Task[None]
     levels: asyncio.Task[None]
+    warm: asyncio.Task[None] | None = None
 
 
 class VoiceManager:
@@ -95,9 +97,10 @@ class VoiceManager:
         )
         self._listening: _Listening | None = None
         self._transcribing = False
-        self._starting: object | None = None  # owner whose ptt_start is opening the mic
         self._speak_levels: asyncio.Task[None] | None = None
         self.start_chat: StartChat | None = None
+        self._stt_done_at: float | None = None  # when the last transcript was ready
+        self._starting: object | None = None  # owner whose ptt_start is opening the mic
 
     # ---- status ------------------------------------------------------------------------
 
@@ -193,6 +196,8 @@ class VoiceManager:
                 )
             ),
         )
+        if self.cfg.stt.keep_gpu_warm and callable(getattr(self.stt, "keep_warm", None)):
+            self._listening.warm = asyncio.create_task(self._keep_gpu_warm())
         if self.audit:
             self.audit.write("voice.listen", session_id=session.id)
         await send({"type": "state", "state": "listening", "session_id": session.id})
@@ -200,6 +205,16 @@ class VoiceManager:
     def _close_if_opened(self, opening: asyncio.Future[None]) -> None:
         if not opening.cancelled() and opening.exception() is None:
             asyncio.get_running_loop().run_in_executor(None, self.recorder.stop)
+
+    async def _keep_gpu_warm(self) -> None:
+        try:
+            while True:
+                await asyncio.to_thread(self.stt.keep_warm)  # type: ignore[attr-defined]
+                await asyncio.sleep(GPU_WARM_EVERY_S)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:  # never let this break listening
+            log.debug("keep-warm stopped: %s", e)
 
     async def _auto_stop(self, owner: Any, session: Any) -> None:
         await asyncio.sleep(self.cfg.max_record_s)
@@ -214,6 +229,8 @@ class VoiceManager:
         if reason != "max_length":
             lis.timeout.cancel()
         lis.levels.cancel()
+        if lis.warm is not None:
+            lis.warm.cancel()
         self._transcribing = True
         try:
             audio = await asyncio.to_thread(self.recorder.stop)
@@ -282,6 +299,7 @@ class VoiceManager:
             await send({"type": "state", "state": "idle", "session_id": sid})
             return
         if self.start_chat is not None:
+            self._stt_done_at = time.monotonic()
             code = await self.start_chat(lis.owner, lis.session, text, released)
             if code is not None:
                 await send({"type": "state", "state": "idle", "session_id": sid})
@@ -299,6 +317,8 @@ class VoiceManager:
                 await self._error(send, session_id, *problem)
             return False
         await self.speaker.begin(self._speaking_send(send), session_id, mark, owner)
+        if mark is not None and self._stt_done_at is not None:
+            self.speaker.note("stt_done", self._stt_done_at)
         return True
 
     def _speaking_send(self, send: Send) -> Send:
@@ -340,6 +360,8 @@ class VoiceManager:
             self._listening = None
             lis.timeout.cancel()
             lis.levels.cancel()
+            if lis.warm is not None:
+                lis.warm.cancel()
             await asyncio.to_thread(self.recorder.stop)  # discard: nobody to answer
         if self.speaker.owner is owner:
             await self.stop_speaking(reason="disconnect")
@@ -349,6 +371,8 @@ class VoiceManager:
         if lis is not None:
             lis.timeout.cancel()
             lis.levels.cancel()
+            if lis.warm is not None:
+                lis.warm.cancel()
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self.recorder.stop)
         if self._speak_levels:

@@ -160,6 +160,10 @@ class FakeSTT:
         self.fail = fail
         self.calls = 0
         self._loaded = False
+        self.warm_pings = 0
+
+    def keep_warm(self) -> None:
+        self.warm_pings += 1
 
     @property
     def device(self) -> str:
