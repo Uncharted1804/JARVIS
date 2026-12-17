@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import re
 import threading
 import time
@@ -143,6 +144,7 @@ class TTSError(RuntimeError):
 
 class TextToSpeech(Protocol):
     voice: str
+    sample_rate: int
 
     @property
     def loaded(self) -> bool: ...
@@ -155,9 +157,19 @@ def voice_lang(voice: str) -> str:
 
 
 class KokoroTTS:
+    sample_rate = 24_000  # kokoro_onnx.config.SAMPLE_RATE
+
     def __init__(
-        self, model_path: Path, voices_path: Path, voice: str = "bm_george", speed: float = 1.0
+        self,
+        model_path: Path,
+        voices_path: Path,
+        voice: str = "bm_george",
+        speed: float = 1.0,
+        cpu_threads: int = 0,
     ) -> None:
+        # ONNX Runtime defaults to every core, which starved the audio thread and made
+        # opening the output stream take ~735 ms; 8 threads here keep RTF ~0.39.
+        self.cpu_threads = cpu_threads or max(1, (os.cpu_count() or 2) // 2)
         self.model_path = model_path
         self.voices_path = voices_path
         self.voice = voice
@@ -175,10 +187,19 @@ class KokoroTTS:
                 return
             if not (self.model_path.is_file() and self.voices_path.is_file()):
                 raise TTSError("TTS model files missing")
+            import onnxruntime as ort
             from kokoro_onnx import Kokoro
 
             t = time.perf_counter()
-            k = Kokoro(str(self.model_path), str(self.voices_path))
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = self.cpu_threads
+            # Idle ORT threads otherwise busy-spin after each sentence, starving audio
+            # and burning battery; measured: no change in synthesis speed.
+            opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            session = ort.InferenceSession(
+                str(self.model_path), opts, providers=["CPUExecutionProvider"]
+            )
+            k = Kokoro.from_session(session, str(self.voices_path))
             if self.voice not in k.get_voices():
                 english = [v for v in k.get_voices() if v[:2] in ("af", "am", "bf", "bm")]
                 raise TTSError(
@@ -186,7 +207,12 @@ class KokoroTTS:
                 )
             k.create("Ready.", voice=self.voice, speed=self.speed, lang=voice_lang(self.voice))
             self._kokoro = k
-            log.info("TTS kokoro (%s) loaded in %.1f s", self.voice, time.perf_counter() - t)
+            log.info(
+                "TTS kokoro (%s, %d threads) loaded in %.1f s",
+                self.voice,
+                self.cpu_threads,
+                time.perf_counter() - t,
+            )
 
     async def load(self) -> None:
         await asyncio.to_thread(self._load_sync)
@@ -263,6 +289,11 @@ class Speaker:
         self._chunker = SentenceChunker()
         self._chars, self._audio_s, self._mark, self.first_audio_ms = 0, 0.0, mark, None
         self._ensure_workers()
+        # Open the output now, before synthesis loads the CPU (~70 ms instead of ~735 ms).
+        try:
+            await asyncio.to_thread(self.player.prepare, self.tts.sample_rate)
+        except Exception as e:  # reported again when the first chunk is played
+            log.warning("could not pre-open audio output: %s", e)
 
     def feed(self, text: str) -> None:
         for sentence in self._chunker.feed(text):
@@ -338,9 +369,12 @@ class Speaker:
                 continue
             if item is _END:
                 await asyncio.to_thread(self.player.wait_drained, 120)
-                if gen == self.gen and self.active:
+                if gen != self.gen:
+                    continue
+                # Close the stream even if nothing was spoken (it was opened at begin()).
+                await asyncio.to_thread(self.player.stop)
+                if self.active:
                     self.active = False
-                    await asyncio.to_thread(self.player.stop)  # close the stream
                     if self.audit:
                         self.audit.write(
                             "voice.spoken",

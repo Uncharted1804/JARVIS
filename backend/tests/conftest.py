@@ -134,6 +134,9 @@ class FakePlayer:
     def level(self) -> float:
         return 0.0 if self._drained.is_set() else 0.4
 
+    def prepare(self, sample_rate: int) -> None:
+        self.prepared = sample_rate
+
     def enqueue(self, samples: np.ndarray, sample_rate: int) -> None:
         self.enqueued.append(samples.size)
         if self.hold:
@@ -179,6 +182,7 @@ class FakeSTT:
 
 class FakeTTS:
     voice = "bm_george"
+    sample_rate = 24000
 
     def __init__(self, fail: bool = False) -> None:
         self.fail = fail

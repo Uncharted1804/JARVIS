@@ -73,6 +73,9 @@ class STTConfig(BaseModel):
 class TTSConfig(BaseModel):
     voice: str = "bm_george"
     speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    # ONNX Runtime threads for synthesis. 0 = half the logical CPUs (the physical cores
+    # here), which keeps RTF ~0.4 and leaves CPU for the audio thread and the Bridge.
+    cpu_threads: int = Field(default=0, ge=0, le=64)
 
 
 class VoiceConfig(BaseModel):

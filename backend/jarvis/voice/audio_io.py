@@ -54,9 +54,19 @@ class Recorder(Protocol):
 class Player(Protocol):
     @property
     def level(self) -> float: ...
+    def prepare(self, sample_rate: int) -> None: ...  # open the output stream early
     def enqueue(self, samples: np.ndarray, sample_rate: int) -> None: ...
     def wait_drained(self, timeout: float | None = None) -> bool: ...
     def stop(self) -> None: ...  # discard everything, silence now
+
+
+def init_portaudio() -> int:
+    """Import sounddevice, which initialises PortAudio and enumerates every endpoint.
+    With many remembered Bluetooth devices this took ~750 ms here, so the Bridge does it
+    during warm-up instead of on the first press (it would clip the first words)."""
+    import sounddevice as sd
+
+    return len(sd.query_devices())
 
 
 def _device(name: str, kind: str) -> int | str | None:
@@ -208,6 +218,11 @@ class SoundDevicePlayer:
             self._stream = None
             raise AudioOutputError(str(e)) from e
         self._rate = rate
+
+    def prepare(self, sample_rate: int) -> None:
+        """Open the stream before audio exists (plays silence until then). Opening it
+        later, while synthesis saturates the CPU, measured ~735 ms instead of ~70 ms."""
+        self._ensure_stream(sample_rate)
 
     def enqueue(self, samples: np.ndarray, sample_rate: int) -> None:
         with self._lock:

@@ -80,7 +80,9 @@ class VoiceManager:
         player: Player,
         audit=None,
         models_present: Callable[[], bool] | None = None,
+        audio_init: Callable[[], object] | None = None,
     ) -> None:
+        self._audio_init = audio_init
         self.cfg = cfg
         self.stt = stt
         self.tts = tts
@@ -123,7 +125,15 @@ class VoiceManager:
 
     async def warmup(self) -> None:
         """Load STT and TTS in the background so the first press is quick."""
-        if not (self.enabled and self.models_present()):
+        if not self.enabled:
+            return
+        if self._audio_init is not None:
+            try:
+                n = await asyncio.to_thread(self._audio_init)
+                log.info("audio ready (%s devices)", n)
+            except Exception as e:
+                log.warning("audio init failed: %s", e)
+        if not self.models_present():
             return
         for name, comp in (("STT", self.stt), ("TTS", self.tts)):
             try:
@@ -328,7 +338,7 @@ class VoiceManager:
 
 def build_voice(cfg: VoiceConfig, audit=None) -> VoiceManager:
     """The real components. Nothing is loaded and no device is opened here."""
-    from jarvis.voice.audio_io import SoundDevicePlayer, SoundDeviceRecorder
+    from jarvis.voice.audio_io import SoundDevicePlayer, SoundDeviceRecorder, init_portaudio
     from jarvis.voice.stt import FasterWhisperSTT
     from jarvis.voice.tts import KokoroTTS
 
@@ -344,9 +354,14 @@ def build_voice(cfg: VoiceConfig, audit=None) -> VoiceManager:
             cfg.stt.beam_size,
         ),
         tts=KokoroTTS(
-            kdir / models.KOKORO_MODEL, kdir / models.KOKORO_VOICES, cfg.tts.voice, cfg.tts.speed
+            kdir / models.KOKORO_MODEL,
+            kdir / models.KOKORO_VOICES,
+            cfg.tts.voice,
+            cfg.tts.speed,
+            cfg.tts.cpu_threads,
         ),
         recorder=SoundDeviceRecorder(cfg.input_device, cfg.max_record_s),
         player=SoundDevicePlayer(cfg.output_device),
         audit=audit,
+        audio_init=init_portaudio,
     )

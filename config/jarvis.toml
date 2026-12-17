@@ -45,6 +45,7 @@ beam_size = 5
 [voice.tts]
 voice = "bm_george"         # Kokoro voice; British: bf_alice bf_emma bf_isabella bf_lily bm_daniel bm_fable bm_george bm_lewis
 speed = 1.0
+cpu_threads = 0             # 0 = half the logical CPUs; synthesis runs on the CPU only
 
 # Claude prices, USD per 1M tokens (used only when llm.provider = "claude").
 # cache_write defaults to 1.25 x input.
