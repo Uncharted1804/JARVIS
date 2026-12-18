@@ -135,6 +135,13 @@ class SentenceChunker:
         return _PREFIX.sub("", line, count=1)
 
     def _emit(self, pieces: list[str]) -> list[str]:
+        # A sentence that starts the source list ("... Sources: Polygon, IGN.") ends
+        # what is spoken, even mid-line.
+        for i, p in enumerate(pieces):
+            if _SOURCES_HEAD.match(p):
+                self._in_sources = True
+                pieces = pieces[:i]
+                break
         out = [t for t in (to_speakable(p) for p in pieces) if t]
         self._started = self._started or bool(out)
         return out

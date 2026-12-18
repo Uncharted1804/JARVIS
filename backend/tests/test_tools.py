@@ -1036,3 +1036,23 @@ async def test_ddgs_times_out_when_nothing_returns(monkeypatch) -> None:
     monkeypatch.setattr(ddgs, "DDGS", _Slow)
     with pytest.raises(SearchError, match="timed out"):
         await DdgsSearch(timeout_s=0.3).search("q", 5)
+
+
+def test_tts_drops_a_sources_sentence_mid_line_and_what_follows() -> None:
+    from jarvis.voice.tts import SentenceChunker
+
+    c = SentenceChunker()
+    out = c.feed("No big new features this time. Sources: TechRepublic and Engadget. ")
+    out += c.feed("More words.")
+    out += c.flush()
+    assert out == ["No big new features this time."]
+
+
+def test_tts_strips_markdown_lists_and_bold() -> None:
+    from jarvis.voice.tts import SentenceChunker
+
+    c = SentenceChunker()
+    text = "The big stories:\n1. **Anthropic** grants, per BBC.\n- *Canada* warns on attacks.\n"
+    out = c.feed(text) + c.flush()
+    assert all("*" not in o and not o.startswith(("1.", "-")) for o in out)
+    assert "Anthropic grants, per BBC." in out and "Canada warns on attacks." in out

@@ -1,5 +1,6 @@
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import type { ToolSource } from "../protocol";
+import { cleanForDisplay } from "../display";
 import type { ChatMessage } from "../reducer";
 
 interface Props {
@@ -77,7 +78,7 @@ export function Chat({ messages, activity, approvals, busy, canSend, onSend, onS
             {/* Plain text only: React escapes it, so no HTML from the model is ever injected. */}
             {(m.text || m.streaming) && (
               <div className="msg__text">
-                {m.text}
+                {m.role === "assistant" ? cleanForDisplay(m.text) : m.text}
                 {m.streaming && <span className="msg__caret" aria-hidden="true" />}
               </div>
             )}
