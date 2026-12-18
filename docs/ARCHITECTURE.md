@@ -133,7 +133,7 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
       daily_cap_usd` when `paid`; then `state {idle}` and
       `voice.listening_mode {always_on}`
     - `state {state: idle|listening|transcribing|thinking|speaking|error, session_id?}`
-      (`executing` arrives with tools in Phase 3)
+      (`executing` while a tool runs, Phase 3a)
     - voice: `voice.transcript {session_id, text, stt_ms, audio_s}` (empty `text` =
       nothing understood, no chat request), `voice.speaking {active, session_id,
       release_to_audio_ms?}`, `voice.level {rms}` (≤ 12 Hz while listening or
@@ -174,6 +174,24 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
   starts Vite with `VITE_JARVIS_TOKEN` in that child process's environment.
   Vite inlines it into the dev bundle served on loopback. Tauri packaging
   replaces this (SUGGESTIONS S5).
+
+### Phase 3a additions (tools, ADR-0008)
+- HTTP: `GET /capabilities` (token required) → `{tools: [{name, description, level,
+  enabled, network, data_sent}], max_rounds}`.
+- client → server: `approval_response {id, approve}`. It only counts for a pending
+  request on the same socket; anything else is ignored and audited
+  (`tool.approval_ignored`).
+- server → client:
+  - `tool_started {session_id, call_id, tool, label}`, then `state executing`;
+  - `tool_finished {session_id, call_id, tool, decision, summary, error,
+    duration_ms}`, where `decision` is `allowed`, `approved`, `denied`, `timeout`,
+    `refused`, `invalid`, `unknown` or `cancelled`;
+  - `approval_request {id, session_id, tool, level, args, after_untrusted,
+    timeout_s}`. Deny is the default after `timeout_s` or on disconnect;
+  - `sources {session_id, sources: [{title, url}]}`, before `chat.done`, at most 5,
+    pages actually read first.
+- Text deltas of an answer built from web results arrive a sentence at a time, after
+  the grounding guard has checked each one (ADR-0009).
 
 ### Claude request settings (`brain/claude.py`)
 Optional, dormant (ADR-0005): implemented, not verified live, not used by default.
@@ -290,7 +308,37 @@ one InputStream ──► wake thread: 80 ms int16 frames ──► openWakeWord
   ~5% of one core.
 - Streaming STT was not needed and is not built.
 
-## 7. Computer control (Phase 3, preview)
+## 7. Tools (Phase 3a as built, ADR-0008, ADR-0009)
+
+```
+ user turn
+    │
+    ▼
+ Agent (brain/agent.py) ── tool schemas ──► model (qwen3:8b, think off)
+    ▲                                          │ ToolCall(name, args)
+    │                                          ▼
+    │                      executor: validate args → permission engine
+    │                        L1 run · L2 approval_request → Face card · L3 refuse
+    │                                          │ run with timeout, audit tool.call
+    │   untrusted results wrapped              ▼
+    └──── <untrusted_content> … ◄──── web_search / web_fetch / get_time / open_url
+          (at most 4 rounds, then answer without tools)
+    │
+    ▼ answer after web results
+ grounding guard (brain/grounding.py): sentence by sentence, claims vs results
+    ok → chat.delta + TTS │ fail → regenerate once │ fail again → drop the sentence
+```
+
+- `web_search` = ddgs news and web search in parallel, 5 s. It then reads the top
+  pages itself through `web_fetch`'s guarded path: 2 good pages, a 4 s read budget
+  and a skip-list.
+- `web_fetch` = the SSRF guard (public IPs only, connect to the checked IP, each
+  redirect re-checked) and trafilatura text extraction.
+- Stop cancels the turn's task, whatever is running: the model stream, a search or
+  a pending approval.
+- A denied or unanswered approval ends the turn with a fixed line.
+
+## 7b. Computer control (Phase 3, preview)
 
 Prefer structured APIs over GUI scripting, in this order: Python stdlib/
 filesystem → PowerShell (constrained, allowlisted cmdlets) → app-specific
@@ -304,7 +352,7 @@ release is old; we'll compare it with alternatives then).
 
 ```
 JARVIS/
-  backend/jarvis/        # python package: app.py, config.py, brain/, voice/, audit/
+  backend/jarvis/        # python package: app.py, config.py, brain/, voice/, tools/, audit
   models/                # voice model files, git-ignored, fetched by script
   backend/tests/
   frontend/              # vite + react + ts

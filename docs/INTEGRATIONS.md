@@ -51,6 +51,26 @@ Last full audit: **2026-12-17** (see `docs/ENVIRONMENT_AUDIT.md`).
 | openwakeword 0.6.0 (Phase 2b, ADR-0007) | "Hey JARVIS" wake word + Silero VAD end of speech, ONNX on the CPU | verified (2026-12-17): ~2–4 ms per 80 ms frame; fixtures score 0.998 / 0.000 | Code Apache-2.0; **pretrained models CC BY-NC-SA 4.0 (non-commercial; personal use OK)**. `tflite-runtime` (Linux-only) is overridden away in `pyproject.toml`. https://github.com/dscripka/openWakeWord |
 | pynput 1.8.2 (Phase 2b) | System-wide hotkeys (low-level keyboard hook) | verified (2026-12-17): no admin, keys seen with Chrome focused | LGPL-3.0. Pure Python; on Windows only needs `six`. https://pynput.readthedocs.io/ |
 
+## Web tools (Phase 3a, ADR-0008, ADR-0009)
+
+| Name | Purpose | Status | Notes |
+|---|---|---|---|
+| ddgs 9.16.1 | Web and news search (no account, no key) | verified working (2026-12-18): 15/15 eval searches returned results | MIT. Queries go to the engines ddgs picks; Yahoo sometimes returns 429. https://github.com/deedy5/ddgs |
+| trafilatura 2.4.0 | Main-text extraction from fetched pages | verified working (2026-12-18) | Apache-2.0. https://github.com/adbar/trafilatura |
+| SearXNG (Docker) | Self-hosted metasearch | not installed | Later option, SUGGESTIONS S19 |
+
+Some sites refuse `User-Agent: JARVIS/0.1`: Wikipedia, AP and The Mac Observer (403),
+Reuters (401), Ars Technica (405). `web_search` then reads the next result.
+
+### Capabilities (`GET /capabilities`)
+
+| Tool | Level | Network | Data sent |
+|---|---|---|---|
+| `web_search` | L1 | public search engines via ddgs; the top result pages (SSRF-guarded) | the search query; GET requests for the top result pages, User-Agent JARVIS/0.1, no cookies |
+| `web_fetch` | L1 | the requested public web page (SSRF-guarded) | a GET request for the URL, User-Agent JARVIS/0.1, no cookies |
+| `get_time` | L1 | none | nothing |
+| `open_url` | L2 (approve each time) | the browser opens the URL | whatever the browser sends to that site |
+
 ## Brain (ADR-0005)
 
 | Name | Purpose | Status | Notes |

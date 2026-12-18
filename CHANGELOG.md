@@ -3,6 +3,33 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 3a tools (ADR-0008, ADR-0009):
+  - The tool loop (`brain/agent.py`): at most 4 rounds; tool exchanges are kept for the turn only; Stop cancels a running tool.
+  - The permission engine, enforced in code:
+    - L1 runs; L2 asks in the Face (deny after 60 s or on disconnect); L3 is refused;
+    - a turn that has seen web content is tainted and flagged on approval cards.
+  - Tools:
+    - `web_search`: ddgs news and web search in parallel (5 s), then reads the top pages itself (2 good pages, 4 s budget, `msn.com` skip-list);
+    - `web_fetch`: SSRF guard pinned to the checked IP, redirects re-checked, 2 MB, trafilatura;
+    - `get_time`;
+    - `open_url` (L2; a bare domain becomes https).
+  - Untrusted content is wrapped in `<untrusted_content>` with tag neutralising and truncation.
+  - A "Current date and time" line on every request.
+  - The grounding guard (`brain/grounding.py`): each sentence of a web answer is checked for numbers, dates, scores and names that aren't in the results.
+    - A failing sentence is held back and the answer is regenerated once.
+    - A sentence that fails again is dropped, with "I couldn't confirm the rest."
+    - Audited as `tool.grounding` (counts only).
+  - Broken-promise re-prompt: "I'll open it" without a tool call → "Call the tool or say you can't."
+  - Protocol:
+    - server → client: `tool_started`, `tool_finished`, `approval_request`, `sources`, `state executing`;
+    - client → server: `approval_response`;
+    - `GET /capabilities`.
+  - Face: an approval card, tool activity and a source list. Markdown and "Sources:" lines are stripped before display and speech.
+  - `scripts/tool_eval.py`: 30 prompts, with gates for decisions, crashes, ungrounded answers, misattribution and median time.
+    - It reports stage timings, VRAM, `ollama ps` and the guard's trigger rate.
+    - Options: `--dump`, `--model`, `--think`, `--guard`, `--with-stt`.
+  - `scripts/voice_spike.py --e2e` measures release-to-first-audio for a model.
+  - Dependencies: `ddgs` (MIT), `trafilatura` (Apache-2.0).
 - Phase 2b hands-free (ADR-0007):
   - "Hey JARVIS" wake word: openWakeWord `hey_jarvis`, ONNX on the CPU, on its own thread.
   - After the wake word, a soft chime and listening until ~0.7 s of silence (Silero VAD, max 15 s).
@@ -52,9 +79,15 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - Phase 1 Face (`frontend/`): React + TypeScript shell with an animated reactor, streaming chat, Stop, a session list, and a header showing connection, model and today's cost.
 - `scripts/start-dev.ps1`, `scripts/check-env.ps1`.
 ### Changed
+- Phase 3a: `tools.think_after_tools` is off by default. In the model bake-off (qwen3:8b, qwen3.5:4b, qwen3.5:9b), thinking on the answer turn roughly doubled answer time and didn't improve grounding. The default model stays qwen3:8b (ADR-0009).
+- The system prompt adds tool rules: search triggers (roles and titles, "latest"), answer current facts only from the results, credit sources by name, never read URLs, and opening a website is `open_url`.
 - Persona: a conversational system prompt (short, spoken-style, honest about having no tools), the owner's name from `persona.user_name`, and six style examples in `config/persona_examples.toml` sent before every chat (never trimmed; old turns are trimmed to fit `num_ctx`).
 - Voice latency: release to first audio ~1.5 s → ~0.95 s (LLM warm-up with a pre-filled prompt, GPU kept clocked up while listening, Whisper without timestamps, shorter first spoken chunk); speech speed 1.15; per-reply timing in `voice.spoken`.
 ### Fixed
+- Phase 3a live acceptance:
+  - "open youtube.com" reached the approval card only after two fixes: a prompt line (a website isn't an app) and accepting a bare domain.
+  - After a denial, qwen3:8b claimed YouTube was open; the turn now ends with "Okay, I've left it."
+  - A regenerated continuation started in lowercase.
 - The mic could stay open if push-to-talk was cancelled while the device was opening.
 - `requires-python` is `>=3.12,<3.14` (kokoro-onnx); `start-dev.ps1` runs `uv sync --inexact` so optional extras stay installed.
 - `anthropic` moved to the optional extra `claude` and is imported lazily; the Claude provider is dormant (implemented, not verified live, not used by default). Cost meter and daily cap apply only to it.
