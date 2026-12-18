@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import logging
+import re
 import webbrowser
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -565,6 +566,10 @@ class GetTimeTool:
         return ToolResult(content=content, summary="Checked the time")
 
 
+# A bare domain with an optional path ("youtube.com", "www.bbc.co.uk/news"); no scheme.
+_BARE_HOST = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?$", re.I)
+
+
 class OpenUrlArgs(BaseModel):
     url: str = Field(min_length=8, max_length=2000, description="The http(s) URL to open.")
 
@@ -572,6 +577,8 @@ class OpenUrlArgs(BaseModel):
     @classmethod
     def _http_only(cls, v: str) -> str:
         v = v.strip()
+        if _BARE_HOST.match(v):  # "youtube.com" as the user said it -> https://youtube.com
+            v = "https://" + v
         if not v.lower().startswith(("http://", "https://")):
             raise ValueError("only http(s) URLs can be opened")
         return v

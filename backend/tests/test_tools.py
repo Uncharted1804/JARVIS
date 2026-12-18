@@ -509,6 +509,15 @@ async def test_open_url_validates_and_opens() -> None:
     assert opened == ["https://youtube.com"] and not r.error and tool.level == Level.L2
 
 
+def test_open_url_takes_a_bare_domain_as_https() -> None:
+    v = OpenUrlTool.params.model_validate
+    assert v({"url": "youtube.com"}).url == "https://youtube.com"
+    assert v({"url": "www.bbc.co.uk/news"}).url == "https://www.bbc.co.uk/news"
+    for bad in ["javascript:alert(1)", "file:///C:/x", "ftp://example.com", "not a url at all"]:
+        with pytest.raises(ValueError):
+            v({"url": bad})
+
+
 # ---- agent loop ----------------------------------------------------------------------------
 
 
