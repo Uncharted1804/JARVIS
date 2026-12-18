@@ -13,6 +13,7 @@ tool that is running.
 
 from __future__ import annotations
 
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 
@@ -26,6 +27,17 @@ FINAL_ANSWER_NUDGE = (
     "what you have, and say if something couldn't be checked."
 )
 MAX_SOURCES = 5
+# A reply that promises or claims an action ("I'll open that", "I've sent it", "let me
+# check again") in a round that made no tool call gets one re-prompt per turn.
+BROKEN_PROMISE = re.compile(
+    r"\b(?:I['\u2019]ll|I will|I['\u2019]m going to|let me)\s+(?:go ahead and |now |just )?"
+    r"(?:open|send|set|launch|start|play|call|text|book|order|remind|check|try|look|search)\b"
+    r"|\bI(?:['\u2019]ve| have)\s+(?:just |now )?"
+    r"(?:opened|sent|set|launched|started|played|booked|ordered|texted|called)\b"
+    r"|\bopening (?:it|that|this|the|[\w-]+\.(?:com|org|net|in|io))\b",
+    re.IGNORECASE,
+)
+REPROMPT = "Call the tool or say you can't."
 
 
 @dataclass(frozen=True)
@@ -92,6 +104,9 @@ class Agent:
         msgs: list[Message] = list(history)
         usage = Usage()
         rounds = 0
+        reprompted = False  # one re-prompt per turn for a promise without a tool call
+        acted = False  # an action tool (L2+) ran and worked this turn
+        separate = False  # put a space between the promise and the re-prompted reply
         while True:
             last = rounds >= self.max_rounds or not schemas
             if last and rounds:
@@ -103,6 +118,9 @@ class Agent:
                 msgs, cancel=ctx.cancel, tools=None if last else schemas
             ):
                 if isinstance(ev, TextDelta):
+                    if separate and ev.text and not ev.text[0].isspace():
+                        yield TextDelta(" ")
+                    separate = False
                     text.append(ev.text)
                     yield ev
                 elif isinstance(ev, ToolCall):
@@ -115,6 +133,12 @@ class Agent:
             if done is None:  # cancelled
                 return
             usage = _sum(usage, done.usage)
+            said = "".join(text)
+            if not calls and not reprompted and not acted and BROKEN_PROMISE.search(said):
+                reprompted = separate = True
+                msgs.append({"role": "assistant", "content": said})
+                msgs.append({"role": "system", "content": REPROMPT})
+                continue
             if not calls or last or self.executor is None:
                 stop = done.stop_reason if done.stop_reason != "tool_use" else "end_turn"
                 yield Done(
@@ -151,6 +175,7 @@ class Agent:
                 msgs.append(self._tool_message(call, content))
                 if not r.error:
                     self.found += [(call.name, s) for s in r.sources]
+                    acted = acted or out.decision == "approved"  # an L2 action ran
                 yield ToolFinished(
                     call.id, call.name, out.decision, r.summary, r.error, out.duration_ms
                 )

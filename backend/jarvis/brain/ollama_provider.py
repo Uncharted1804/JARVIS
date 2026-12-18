@@ -8,10 +8,11 @@ Ollama stop generating.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 import json
 import logging
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -28,6 +29,7 @@ from jarvis.brain.provider import (
     ToolSpec,
     Usage,
 )
+from jarvis.clock import format_now, local_now
 from jarvis.redact import redact
 from jarvis.sessions import estimate_tokens, fit_context
 
@@ -114,11 +116,13 @@ class OllamaProvider:
         request_timeout_s: float = 120.0,
         client: ollama.AsyncClient | None = None,
         health_client: ollama.AsyncClient | None = None,
+        now: Callable[[], dt.datetime] = local_now,
     ) -> None:
         self.model = model
         self.system_prompt = system_prompt
         # Style examples: sent after the system prompt on every request, never trimmed.
         self.examples = list(examples or [])
+        self._now = now
         self.base_url = base_url
         self.think = think
         self.num_ctx = num_ctx
@@ -136,11 +140,20 @@ class OllamaProvider:
     def _prefix(self) -> list[Message]:
         return [{"role": "system", "content": self.system_prompt}, *self.examples]
 
+    def _clock(self) -> Message:
+        """Today's date and time, on every request. It follows the fixed prefix so the
+        prefix stays cached in Ollama when the minute changes."""
+        return {
+            "role": "system",
+            "content": f"Current date and time: {format_now(self._now())}.",
+        }
+
     def _history_budget(self, tools: list[ToolSpec] | None = None) -> int:
         """Tokens left for the conversation once the prefix, the tool definitions and a
         reply are allowed for."""
         tool_tokens = len(json.dumps(tools)) // 3 if tools else 0
-        return self.num_ctx - estimate_tokens(self._prefix) - tool_tokens - REPLY_RESERVE_TOKENS
+        fixed = estimate_tokens([*self._prefix, self._clock()])
+        return self.num_ctx - fixed - tool_tokens - REPLY_RESERVE_TOKENS
 
     def _messages(
         self, messages: list[Message], tools: list[ToolSpec] | None = None
@@ -150,7 +163,7 @@ class OllamaProvider:
             log.info(
                 "context: dropped %d old messages to fit num_ctx", len(messages) - len(history)
             )
-        return [_to_ollama(m) for m in (*self._prefix, *history)]
+        return [_to_ollama(m) for m in (*self._prefix, self._clock(), *history)]
 
     async def warmup(self, tools: list[ToolSpec] | None = None) -> None:
         """Load the model and pre-fill the system prompt + examples (1 output token), so

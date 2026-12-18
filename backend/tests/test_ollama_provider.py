@@ -103,8 +103,10 @@ async def test_request_shape_streaming_and_done_metrics() -> None:
     assert body["think"] is False
     assert body["keep_alive"] == "10m"
     assert body["options"] == {"num_ctx": 8192}
-    # system prompt first; stored block content flattened to text
-    assert body["messages"] == [
+    # system prompt first, then today's date; stored block content flattened to text
+    clock = body["messages"][1]
+    assert clock["role"] == "system" and clock["content"].startswith("Current date and time: ")
+    assert body["messages"][:1] + body["messages"][2:] == [
         {"role": "system", "content": "You are JARVIS."},
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello."},
@@ -379,3 +381,17 @@ async def test_no_tools_key_without_tools() -> None:
     p = _provider(_stream_handler(_chunks(["Hi."]), seen))
     [ev async for ev in p.stream_chat([{"role": "user", "content": "hi"}], cancel=asyncio.Event())]
     assert not seen["body"].get("tools")
+
+
+async def test_every_request_carries_the_current_date_after_the_fixed_prefix() -> None:
+    import datetime as dt
+
+    seen: dict = {}
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30), "IST")
+    p = _provider(_stream_handler(_chunks(["ok"]), seen))
+    p._now = lambda: dt.datetime(2026, 12, 18, 14, 3, tzinfo=ist)
+    await _collect(p)
+    assert seen["body"]["messages"][1] == {
+        "role": "system",
+        "content": "Current date and time: Friday 18 December 2026, 14:03, IST (UTC+05:30).",
+    }

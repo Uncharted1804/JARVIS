@@ -834,3 +834,94 @@ def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
     search = tools["web_search"]
     assert search.reader is tools["web_fetch"] and search.read_pages == 2
     assert search.timeout_s >= 10 + 4
+
+
+# ---- broken promises ---------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I'll open that for you.",
+        "I\u2019ll open AccuWeather for you.",
+        "I've opened YouTube.",
+        "Opening youtube.com now.",
+        "I couldn't find it. Let me check that again.",
+        "I'll send it to Rahul.",
+    ],
+)
+def test_broken_promise_pattern_matches(text: str) -> None:
+    from jarvis.brain.agent import BROKEN_PROMISE
+
+    assert BROKEN_PROMISE.search(text)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Can't open apps yet. That's coming in a later version.",
+        "I can't send messages yet, so that one's a quick text from you.",
+        "Let me know if you want more.",
+        "Python 3.15.3 is the latest, according to Python.org.",
+        "I'll leave that to your phone.",
+    ],
+)
+def test_broken_promise_pattern_ignores_normal_replies(text: str) -> None:
+    from jarvis.brain.agent import BROKEN_PROMISE
+
+    assert not BROKEN_PROMISE.search(text)
+
+
+async def test_promise_without_a_tool_call_is_reprompted_once() -> None:
+    from jarvis.brain.agent import REPROMPT
+
+    opened: list[str] = []
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("I'll open that for you."), _done()],
+            [ToolCall("c1", "open_url", {"url": "https://www.youtube.com"}), _done("tool_use")],
+            [TextDelta("Done, it's open."), _done()],
+        ]
+    )
+    agent = Agent(p, _executor(OpenUrlTool(opener=opened.append)))
+    evs = await _run(agent, TurnContext("s", approve=_approver(True)))
+    assert p.calls[1][-2:] == [
+        {"role": "assistant", "content": "I'll open that for you."},
+        {"role": "system", "content": REPROMPT},
+    ]
+    assert p.tools_seen[1] is not None  # the re-prompt still offers the tools
+    assert opened == ["https://www.youtube.com"]
+    text = "".join(e.text for e in evs if isinstance(e, TextDelta))
+    assert text == "I'll open that for you. Done, it's open."
+    assert isinstance(evs[-1], Done) and evs[-1].usage.input_tokens == 30
+
+
+async def test_reprompt_happens_only_once_per_turn() -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("Let me check again."), _done()],
+            [TextDelta("Let me try again."), _done()],
+            [TextDelta("never reached"), _done()],
+        ]
+    )
+    evs = await _run(Agent(p, _executor(GetTimeTool())), TurnContext("s"))
+    assert len(p.calls) == 2
+    assert "".join(e.text for e in evs if isinstance(e, TextDelta)) == (
+        "Let me check again. Let me try again."
+    )
+
+
+async def test_no_reprompt_for_plain_answers_or_after_the_action_ran() -> None:
+    p = FakeProvider(rounds=[[TextDelta("391."), _done()]])
+    await _run(Agent(p, _executor(GetTimeTool())), TurnContext("s"))
+    assert len(p.calls) == 1
+
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("c1", "open_url", {"url": "https://www.youtube.com"}), _done("tool_use")],
+            [TextDelta("I've opened YouTube."), _done()],
+        ]
+    )
+    agent = Agent(p, _executor(OpenUrlTool(opener=lambda u: True)))
+    await _run(agent, TurnContext("s", approve=_approver(True)))
+    assert len(p.calls) == 2  # the claim is true: no re-prompt
