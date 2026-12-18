@@ -81,7 +81,7 @@ def test_config_loads_toml_defaults() -> None:
     assert s.prices["claude-opus-5-5"].input == 4.0
     prompt = s.load_system_prompt()
     assert "JARVIS" in prompt and "small local model" in prompt
-    assert "Never claim an action happened" in prompt and "no tools" in prompt
+    assert "Never claim an action happened" in prompt and "<untrusted_content>" in prompt
     assert s.voice.tts.speed == 1.15
 
 
