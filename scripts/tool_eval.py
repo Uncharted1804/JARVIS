@@ -191,13 +191,18 @@ class Row:
     @property
     def credited(self) -> list[str]:
         """Names the answer credits as a source."""
+        return [name for name, _ in self._credits()]
+
+    def _credits(self) -> list[tuple[str, bool]]:
+        """(name, strict): strict for "according to X" / "per X", which must be one of the
+        results' sources; "X says/reports" may also be someone the results quote."""
         out = []
-        for pat in CREDIT:
+        for k, pat in enumerate(CREDIT):
             for m in pat.finditer(self.answer):
                 name = re.sub(r"^The\s+", "", m[1]).rstrip(".")
                 name = re.sub(r"['\u2019]s$", "", name)
                 if name.lower() not in NOT_A_SOURCE and name.lower() not in NOT_A_NAME:
-                    out.append(name)
+                    out.append((name, k < 2))
         return out
 
     @property
@@ -205,8 +210,11 @@ class Row:
         """Credited names that match none of the results' sources (site names, domains)."""
         names = self.source_names() | {site.lower() for site, _, _ in self.result_heads}
         bad = []
-        for name in self.credited:
+        text = self.results.lower()
+        for name, strict in self._credits():
             low = name.lower()
+            if not strict and low in text:
+                continue  # a company or person the results quote ("Arqit Quantum reported")
             words = {w for w in re.findall(r"[a-z0-9]+", low) if len(w) >= 3}
             if not any(
                 low in n or n in low or words & set(re.findall(r"[a-z0-9]+", n)) for n in names
