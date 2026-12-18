@@ -204,6 +204,11 @@ class WebToolsConfig(BaseModel):
     fetch_timeout_s: float = Field(default=10.0, gt=0, le=60)
     max_download_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
     max_redirects: int = Field(default=3, ge=0, le=10)
+    # Search-then-read: web_search reads this many of the top results itself (0 = off),
+    # giving each page up to read_chars of text, all within read_budget_s.
+    read_pages: int = Field(default=2, ge=0, le=4)
+    read_chars: int = Field(default=2500, ge=200, le=20_000)
+    read_budget_s: float = Field(default=4.0, gt=0, le=30)
 
 
 class ToolsConfig(BaseModel):

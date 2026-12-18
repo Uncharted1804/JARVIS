@@ -215,8 +215,8 @@ def test_capabilities_needs_token_and_lists_levels(make_client) -> None:
     body = c.get("/capabilities", headers=auth()).json()
     caps = {t["name"]: t for t in body["tools"]}
     assert set(caps) == {"web_search", "web_fetch", "get_time", "open_url"}
-    assert (
-        caps["open_url"]["level"] == "L2" and caps["web_search"]["data_sent"] == "the search query"
+    assert caps["open_url"]["level"] == "L2" and caps["web_search"]["data_sent"].startswith(
+        "the search query"
     )
     assert body["max_rounds"] == 4
 

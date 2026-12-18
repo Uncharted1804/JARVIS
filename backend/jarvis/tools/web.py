@@ -12,12 +12,14 @@ import datetime as dt
 import logging
 import webbrowser
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
 from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel, Field, field_validator
 
+from jarvis.clock import format_now, local_now
 from jarvis.tools.base import Level, Source, ToolResult, TurnContext
 from jarvis.tools.netguard import (
     BlockedURL,
@@ -140,25 +142,99 @@ class SearchArgs(BaseModel):
     max_results: int = Field(default=5, ge=1, le=8, description="Number of results (1-8).")
 
 
+class PageReader(Protocol):
+    async def read(self, url: str) -> Page:
+        """Raises BlockedURL, TimeoutError, httpx.HTTPError, ValueError or OSError."""
+        ...
+
+
+@dataclass(frozen=True)
+class Page:
+    title: str
+    url: str  # final URL after redirects
+    text: str
+    site: str = ""  # site name from the page's metadata, if any
+
+
+def _site_name(row: dict[str, str], page: Page | None) -> str:
+    return row.get("source") or (page.site if page else "") or _domain(row["url"])
+
+
 class WebSearchTool:
     name: ClassVar[str] = "web_search"
     description: ClassVar[str] = (
         "Search the web. Use it for anything current or that you might not know: news, "
-        "leaks, rumours, prices, scores, results, releases, 'latest version of', events. "
-        "Returns titles, links and snippets; read a page with web_fetch for detail."
+        "leaks, rumours, prices, scores, results, releases, who currently holds a role "
+        "(CEO, president, captain), the most recent or latest anything. Reads the top pages "
+        "itself and returns numbered sources with their text."
     )
     params: ClassVar[type[BaseModel]] = SearchArgs
     level: ClassVar[Level] = Level.L1
-    network: ClassVar[str] = "public search engines via ddgs"
-    data_sent: ClassVar[str] = "the search query"
+    network: ClassVar[str] = "public search engines via ddgs; the top result pages (SSRF-guarded)"
+    data_sent: ClassVar[str] = (
+        "the search query; GET requests for the top result pages, User-Agent JARVIS/0.1, no cookies"
+    )
 
-    def __init__(self, provider: SearchProvider, max_chars: int = 6000) -> None:
+    def __init__(
+        self,
+        provider: SearchProvider,
+        max_chars: int = 6000,
+        *,
+        reader: PageReader | None = None,
+        read_pages: int = 2,
+        read_chars: int = 2500,
+        read_budget_s: float = 4.0,
+    ) -> None:
         self.provider = provider
         self.max_chars = max_chars
+        self.reader = reader
+        self.read_pages = read_pages if reader else 0
+        self.read_chars = read_chars
+        self.read_budget_s = read_budget_s
         self.timeout_s = getattr(provider, "timeout_s", 10.0) + 2.0
+        if self.read_pages:
+            self.timeout_s += read_budget_s + 1.0
 
     def describe(self, args: SearchArgs) -> str:
         return f"Searching the web: {args.query}"
+
+    async def _read_top(self, rows: list[dict[str, str]]) -> dict[int, Page]:
+        """Read the top results in parallel; on a failure (blocked, error, no text) move on
+        to the next result; stop at read_pages good pages or when the budget runs out."""
+        if not self.read_pages or self.reader is None:
+            return {}
+        reader = self.reader
+        good: dict[int, Page] = {}
+        todo = iter(range(len(rows)))
+        running: dict[asyncio.Task[Page], int] = {}
+
+        def start_next() -> None:
+            i = next(todo, None)
+            if i is not None:
+                running[asyncio.create_task(reader.read(rows[i]["url"]))] = i
+
+        for _ in range(self.read_pages + 1):
+            start_next()
+        try:
+            async with asyncio.timeout(self.read_budget_s):
+                while running and len(good) < self.read_pages:
+                    done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        i = running.pop(task)
+                        exc = task.exception()
+                        if exc is None and task.result().text.strip():
+                            good[i] = task.result()
+                        else:
+                            log.debug("search read skipped result %d (%s)", i, type(exc).__name__)
+                            start_next()
+        except TimeoutError:
+            log.info("search read: budget used up with %d page(s) read", len(good))
+        finally:
+            for task in running:
+                task.cancel()
+            if running:
+                await asyncio.gather(*running, return_exceptions=True)
+        return dict(sorted(good.items())[: self.read_pages])
 
     async def run(self, args: SearchArgs, ctx: TurnContext) -> ToolResult:
         summary = f"Searched: {args.query}"
@@ -170,14 +246,34 @@ class WebSearchTool:
             return ToolResult(
                 content="No results.", summary=summary, untrusted=True, source_url="web search"
             )
-        lines = []
-        for i, r in enumerate(rows, 1):
-            by = ", ".join(x for x in (r.get("source"), r.get("date")) if x)
-            head = f"{r['title']} ({by})" if by else r["title"]
-            lines.append(f"{i}. {head}\n   {r['url']}\n   {r['snippet']}")
+        pages = await self._read_top(rows)
+        if self.read_pages:
+            summary += f" (read {len(pages)} page{'' if len(pages) == 1 else 's'})"
+        # Pages read come first, then the other results as snippets.
+        order = [i for i in range(len(rows)) if i in pages]
+        order += [i for i in range(len(rows)) if i not in pages]
+        if pages:
+            head = f"[1] to [{len(pages)}] were read; the rest are search snippets only."
+        elif self.read_pages:
+            head = "Search snippets only (no page could be read)."
+        else:
+            head = "Search snippets."
+        lines = [f'Web results for "{args.query}". {head}']
+        sources = []
+        for n, i in enumerate(order, 1):
+            r, page = rows[i], pages.get(i)
+            title = (page.title if page else "") or r["title"] or _domain(r["url"])
+            by = ", ".join(x for x in (_site_name(r, page), r.get("date")) if x)
+            entry = f"[{n}] {by}: {title}\n    {page.url if page else r['url']}"
+            if r.get("snippet"):
+                entry += f"\n    Snippet: {r['snippet']}"
+            if page:
+                entry += f"\n    Page text: {truncate(page.text.strip(), self.read_chars)}"
+            lines.append(entry)
+            sources.append(Source(title, page.url if page else r["url"]))
         return ToolResult(
             content=truncate("\n".join(lines), self.max_chars),
-            sources=tuple(Source(r["title"] or _domain(r["url"]), r["url"]) for r in rows),
+            sources=tuple(sources),
             untrusted=True,
             summary=summary,
             source_url=f"web search: {args.query}",
@@ -191,8 +287,8 @@ class FetchArgs(BaseModel):
     url: str = Field(min_length=8, max_length=2000, description="The http(s) URL to read.")
 
 
-def extract_text(html: str, url: str) -> tuple[str, str]:
-    """Main text and title of a page (trafilatura, Apache-2.0)."""
+def extract_text(html: str, url: str) -> tuple[str, str, str]:
+    """Main text, title and site name of a page (trafilatura, Apache-2.0)."""
     import warnings
 
     # trafilatura imports urllib3's optional SOCKS module; harmless, JARVIS uses no proxy.
@@ -210,17 +306,17 @@ def extract_text(html: str, url: str) -> tuple[str, str]:
         favor_precision=True,
     )
     if doc is None:
-        return "", ""
+        return "", "", ""
     text = getattr(doc, "text", None) or ""
     title = getattr(doc, "title", None) or ""
-    return text, title
+    return text, title, getattr(doc, "sitename", None) or ""
 
 
 class WebFetchTool:
     name: ClassVar[str] = "web_fetch"
     description: ClassVar[str] = (
-        "Read a web page and return its main text. Use it on a result from web_search or a "
-        "URL the user gave. Only public http(s) pages."
+        "Read a web page and return its main text. Use it on a URL the user gave (web_search "
+        "already reads its top results). Only public http(s) pages."
     )
     params: ClassVar[type[BaseModel]] = FetchArgs
     level: ClassVar[Level] = Level.L1
@@ -288,32 +384,39 @@ class WebFetchTool:
                     return str(r.url), ctype or "text/html", bytes(body), r.charset_encoding
             raise ValueError(f"more than {self.max_redirects} redirects")
 
+    async def read(self, url: str) -> Page:
+        """Download and extract one page. Raises BlockedURL, TimeoutError, httpx.HTTPError,
+        ValueError (including 'no readable text') or OSError."""
+        async with asyncio.timeout(self.fetch_timeout_s):
+            final, ctype, body, charset = await self._download(url)
+        text_in = body.decode(charset or "utf-8", errors="replace")
+        if ctype == "text/plain":
+            text, title, site = text_in, _domain(final), ""
+        else:
+            text, title, site = await asyncio.to_thread(extract_text, text_in, final)
+        if not text.strip():
+            raise ValueError(f"found no readable text on {_domain(final)}")
+        return Page(title or _domain(final), final, text.strip(), site)
+
     async def run(self, args: FetchArgs, ctx: TurnContext) -> ToolResult:
         summary = f"Read: {_domain(args.url)}"
         try:
-            async with asyncio.timeout(self.fetch_timeout_s):
-                final, ctype, body, charset = await self._download(args.url)
+            page = await self.read(args.url)
         except BlockedURL as e:
             return ToolResult.fail(f"can't read that URL: {e}.", summary)
         except TimeoutError:
             return ToolResult.fail(f"{_domain(args.url)} took too long to answer.", summary)
         except (httpx.HTTPError, ValueError, OSError) as e:
             msg = str(e) if isinstance(e, ValueError) else type(e).__name__
+            if msg.startswith("found no readable text"):
+                return ToolResult.fail(f"{msg}.", summary)
             return ToolResult.fail(f"couldn't read {_domain(args.url)}: {msg}.", summary)
-        text_in = body.decode(charset or "utf-8", errors="replace")
-        if ctype == "text/plain":
-            text, title = text_in, _domain(final)
-        else:
-            text, title = await asyncio.to_thread(extract_text, text_in, final)
-        if not text.strip():
-            return ToolResult.fail(f"found no readable text on {_domain(final)}.", summary)
-        title = title or _domain(final)
         return ToolResult(
-            content=f"Title: {title}\nURL: {final}\n\n{text.strip()}",
-            sources=(Source(title, final),),
+            content=f"Title: {page.title}\nURL: {page.url}\n\n{page.text}",
+            sources=(Source(page.title, page.url),),
             untrusted=True,
             summary=summary,
-            source_url=final,
+            source_url=page.url,
         )
 
 
@@ -349,18 +452,14 @@ class GetTimeTool:
     timeout_s = 2.0
 
     def __init__(self, now: Callable[[], dt.datetime] | None = None) -> None:
-        self._now = now or (lambda: dt.datetime.now().astimezone())
+        self._now = now or local_now
 
     def describe(self, args: NoArgs) -> str:
         return "Checking the time"
 
     async def run(self, args: NoArgs, ctx: TurnContext) -> ToolResult:
         now = self._now()
-        off = now.strftime("%z")
-        content = (
-            f"{now:%A %d %B %Y}, {now:%H:%M}, {now.tzname()} (UTC{off[:3]}:{off[3:]}); "
-            f"ISO {now.isoformat(timespec='minutes')}"
-        )
+        content = f"{format_now(now)}; ISO {now.isoformat(timespec='minutes')}"
         return ToolResult(content=content, summary="Checked the time")
 
 

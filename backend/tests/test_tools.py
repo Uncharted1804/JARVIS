@@ -474,7 +474,8 @@ async def test_web_search_formats_results_as_untrusted() -> None:
     r = await tool.run(
         tool.params.model_validate({"query": "dune 3 leaks", "max_results": 2}), TurnContext("s")
     )
-    assert r.untrusted and "1. Dune 3 leak" in r.content and "https://variety.com/dune" in r.content
+    assert r.untrusted and "[1] variety.com: Dune 3 leak" in r.content
+    assert "https://variety.com/dune" in r.content and "Snippet: Rumour..." in r.content
     assert [s.url for s in r.sources] == ["https://variety.com/dune", "https://deadline.com/x"]
     assert r.summary == "Searched: dune 3 leaks" and fs.queries == ["dune 3 leaks"]
 
@@ -720,7 +721,7 @@ async def test_ddgs_merges_news_and_web_results(monkeypatch) -> None:
     assert rows[0]["source"] == "Polygon" and rows[0]["date"] == "2026-12-15"
     tool = WebSearchTool(DdgsSearch())
     r = await tool.run(tool.params(query="q"), TurnContext("s"))
-    assert "1. N1 (Polygon, 2026-12-15)" in r.content
+    assert "[1] Polygon, 2026-12-15: N1" in r.content
 
     class _Broken(_DDGS):
         def news(self, query, **kw):
@@ -728,3 +729,108 @@ async def test_ddgs_merges_news_and_web_results(monkeypatch) -> None:
 
     monkeypatch.setattr(ddgs, "DDGS", _Broken)
     assert len(await DdgsSearch().search("q", 5)) == 2  # one side empty: the other still counts
+
+
+# ---- search-then-read --------------------------------------------------------------------
+
+
+class FakeReader:
+    """Pages by URL: a Page, an exception to raise, or a delay before a Page."""
+
+    def __init__(self, pages: dict) -> None:
+        self.pages = pages
+        self.asked: list[str] = []
+
+    async def read(self, url: str):
+        from jarvis.tools.web import Page
+
+        self.asked.append(url)
+        v = self.pages.get(url, ValueError("the site answered HTTP 404"))
+        if isinstance(v, tuple):  # (delay, text)
+            await asyncio.sleep(v[0])
+            v = v[1]
+        if isinstance(v, BaseException):
+            raise v
+        return Page(f"Title of {url[-1]}", url, v, site="Site " + url[-1])
+
+
+def _rows(n: int) -> list[dict]:
+    return [
+        {"title": f"R{i}", "url": f"https://s{i}.test/{i}", "snippet": f"snip {i}"}
+        for i in range(1, n + 1)
+    ]
+
+
+async def test_search_reads_top_two_pages_and_numbers_sources() -> None:
+    from jarvis.tools.netguard import BlockedURL
+
+    rows = _rows(5)
+    reader = FakeReader(
+        {
+            "https://s1.test/1": BlockedURL("points to a private or reserved address"),
+            "https://s2.test/2": "Page two " * 500,
+            "https://s3.test/3": ValueError("found no readable text on s3.test"),
+            "https://s4.test/4": "Page four text.",
+            "https://s5.test/5": "Never needed.",
+        }
+    )
+    tool = WebSearchTool(FakeSearch(rows), reader=reader, read_pages=2, read_chars=300)
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert not r.error and r.untrusted
+    assert r.summary == "Searched: q (read 2 pages)"
+    # pages read first, in rank order, then the other results as snippets
+    assert [s.url for s in r.sources][:2] == ["https://s2.test/2", "https://s4.test/4"]
+    assert len(r.sources) == 5
+    assert "[1] Site 2: Title of 2" in r.content and "[2] Site 4: Title of 4" in r.content
+    assert "[3] s1.test: R1" in r.content and "Page text: Page four text." in r.content
+    assert r.content.count("Page text:") == 2
+    assert "[truncated]" in r.content  # read_chars cap on page two
+    assert "Never needed." not in r.content  # stopped after two good pages
+
+
+async def test_search_read_budget_keeps_what_finished() -> None:
+    rows = _rows(3)
+    reader = FakeReader(
+        {
+            "https://s1.test/1": (5.0, "slow"),
+            "https://s2.test/2": "Fast page.",
+            "https://s3.test/3": (5.0, "slow"),
+        }
+    )
+    tool = WebSearchTool(FakeSearch(rows), reader=reader, read_pages=2, read_budget_s=0.3)
+    t0 = asyncio.get_running_loop().time()
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert asyncio.get_running_loop().time() - t0 < 1.5
+    assert r.summary.endswith("(read 1 page)") and r.sources[0].url == "https://s2.test/2"
+    assert r.content.count("Page text:") == 1
+
+
+async def test_search_with_no_readable_page_falls_back_to_snippets() -> None:
+    tool = WebSearchTool(FakeSearch(_rows(2)), reader=FakeReader({}), read_pages=2)
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert not r.error and "Search snippets only" in r.content and "Page text" not in r.content
+    assert r.summary.endswith("(read 0 pages)")
+
+
+async def test_search_reads_through_the_ssrf_guard(server) -> None:
+    rows = [
+        {"title": "internal", "url": "http://internal.test/admin", "snippet": "x"},
+        {"title": "meta", "url": "http://169.254.169.254/latest/", "snippet": "x"},
+        {"title": "news", "url": f"http://news.test:{server}/page", "snippet": "x"},
+        {"title": "plain", "url": f"http://news.test:{server}/plain", "snippet": "x"},
+    ]
+    tool = WebSearchTool(FakeSearch(rows), reader=_fetch_tool(), read_pages=2)
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert [s.url for s in r.sources][:2] == [rows[2]["url"], rows[3]["url"]]
+    assert "Spice harvest" in r.content and r.content.count("Page text:") == 2
+    assert "[3] internal.test: internal" in r.content  # blocked: snippet only
+
+
+def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
+    from jarvis.config import ToolsConfig
+    from jarvis.tools.factory import build_tools
+
+    tools = {t.name: t for t in build_tools(ToolsConfig())}
+    search = tools["web_search"]
+    assert search.reader is tools["web_fetch"] and search.read_pages == 2
+    assert search.timeout_s >= 10 + 4
