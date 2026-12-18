@@ -80,5 +80,8 @@ class PermissionEngine:
             False,
             "denied",
             after_untrusted=tainted,
-            message="The user denied this action, so it was not done. Don't retry it.",
+            message=(
+                "The user said no, so it was not done. Say you've left it; it didn't fail. "
+                "Don't retry it."
+            ),
         )

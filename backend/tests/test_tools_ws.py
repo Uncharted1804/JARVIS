@@ -134,7 +134,7 @@ def test_l2_denied_does_not_run(make_client, settings) -> None:
     )
     assert opened == []
     assert next(m for m in msgs if m["type"] == "tool_finished")["decision"] == "denied"
-    assert "denied" in p.calls[1][-1]["content"]
+    assert "The user said no" in p.calls[1][-1]["content"]
 
 
 def test_approval_timeout_is_deny(make_client, settings) -> None:
