@@ -14,7 +14,7 @@ import os
 import re
 import tomllib
 from pathlib import Path
-from typing import Any, Literal
+from typing import Literal
 from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -343,13 +343,10 @@ class Settings(BaseSettings):
         text = self.system_prompt_path.read_text(encoding="utf-8").strip()
         return personalise(text, self.persona.user_name)
 
-    def load_persona_examples(self, with_tools: bool = True) -> list[dict[str, Any]]:
+    def load_persona_examples(self) -> list[dict[str, str]]:
         """Style examples as alternating user/assistant messages ([] if the file is absent).
 
-        An example with `tool`, `args` and `result` is a worked tool exchange: user, an
-        assistant tool call, the tool result (wrapped as untrusted, exactly as real results
-        are), then the answer. with_tools=False leaves those out (providers that don't take
-        tools). Raises ValueError if the file exists but is malformed.
+        Raises ValueError if the file exists but is malformed.
         """
         path = self.persona.examples_path
         if not path.is_file():
@@ -358,9 +355,7 @@ class Settings(BaseSettings):
             data = tomllib.loads(path.read_text(encoding="utf-8"))
         except tomllib.TOMLDecodeError as e:
             raise ValueError(f"{path.name}: {e}") from e
-        from jarvis.tools.untrusted import wrap_untrusted
-
-        out: list[dict[str, Any]] = []
+        out: list[dict[str, str]] = []
         for i, ex in enumerate(data.get("example", []), 1):
             user, reply = ex.get("user"), ex.get("assistant")
             if not (
@@ -368,34 +363,6 @@ class Settings(BaseSettings):
             ):
                 raise ValueError(f"{path.name}: example {i} needs non-empty 'user' and 'assistant'")
             name = self.persona.user_name
-            tool = ex.get("tool")
-            if tool is not None:
-                args, result = ex.get("args"), ex.get("result")
-                if not (tool in KNOWN_TOOLS and isinstance(args, dict) and isinstance(result, str)):
-                    raise ValueError(
-                        f"{path.name}: example {i}: a tool example needs a known 'tool', "
-                        "an 'args' table and a 'result' string"
-                    )
-                if not with_tools:
-                    continue
             out.append({"role": "user", "content": personalise(user.strip(), name)})
-            if tool is not None:
-                call_id = f"example_{i}"
-                source = f"web search: {args.get('query', '')}" if tool == "web_search" else tool
-                out.append(
-                    {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{"id": call_id, "name": tool, "arguments": args}],
-                    }
-                )
-                out.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": call_id,
-                        "name": tool,
-                        "content": wrap_untrusted(result.strip(), source, self.tools.web.max_chars),
-                    }
-                )
             out.append({"role": "assistant", "content": personalise(reply.strip(), name)})
         return out
