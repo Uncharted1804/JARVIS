@@ -8,8 +8,9 @@ invalid arguments, invented tool names, pages read, time to first token and to t
 answer and, for search, whether the answer credits a source by name and whether every
 number or date in it appears in the results (printed beside the result titles and
 dates). open_url is always denied.
-Bar: >= 90% right decisions, 0 crashes, >= 70% of search answers credit a source by
-name, at most 1 ungrounded search answer in 15, median search answer < 12 s.
+Gates: >= 90% right decisions, 0 crashes, at most 1 ungrounded search answer in 15,
+0 misattributions (crediting a source that isn't in the results), median search answer
+< 12 s. Crediting a source by name is reported, not gated (ADR-0009).
 Needs no microphone; nothing is written to disk.
 """
 
@@ -79,6 +80,19 @@ NOT_FOUND = re.compile(
 RESULT_LINE = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
 URL_IN = re.compile(r"https?://([^/\s]+)")
 NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*")
+
+
+# Phrases that credit someone as the source: "according to X", "as per X", "X says".
+_NAME = r"((?:[A-Z][\w.&'\u2019-]*)(?:\s+(?:of\s+)?[A-Z][\w.&'\u2019-]*)*)"
+CREDIT = [
+    # "according to Polygon", "according to the latest update from Rockstar Games"
+    re.compile(rf"\b[Aa]ccording to (?:[a-z][\w ]{{0,40}}? from )?(?:the |a )?{_NAME}"),
+    re.compile(rf"\b(?:[Aa]s per|per|via) (?:the )?{_NAME}"),
+    re.compile(
+        rf"{_NAME}(?:['\u2019]s)? (?:says|said|reports|reported|(?:is )?reporting|writes|notes)\b"
+    ),
+]
+NOT_A_SOURCE = {"it", "this", "that", "he", "she", "they", "there", "which", "the", "i"}
 
 
 def _norm_numbers(text: str) -> str:
@@ -151,6 +165,32 @@ class Row:
         return any(
             re.search(rf"(?<![a-z]){re.escape(n)}(?![a-z])", low) for n in self.source_names()
         )
+
+    @property
+    def credited(self) -> list[str]:
+        """Names the answer credits as a source."""
+        out = []
+        for pat in CREDIT:
+            for m in pat.finditer(self.answer):
+                name = re.sub(r"^The\s+", "", m[1]).rstrip(".")
+                name = re.sub(r"['\u2019]s$", "", name)
+                if name.lower() not in NOT_A_SOURCE:
+                    out.append(name)
+        return out
+
+    @property
+    def misattributed(self) -> list[str]:
+        """Credited names that match none of the results' sources (site names, domains)."""
+        names = self.source_names() | {site.lower() for site, _, _ in self.result_heads}
+        bad = []
+        for name in self.credited:
+            low = name.lower()
+            words = {w for w in re.findall(r"[a-z0-9]+", low) if len(w) >= 3}
+            if not any(
+                low in n or n in low or words & set(re.findall(r"[a-z0-9]+", n)) for n in names
+            ):
+                bad.append(name)
+        return bad
 
     @property
     def ungrounded(self) -> list[str]:
@@ -276,6 +316,8 @@ def main() -> int:
                     print(f"        | {site}{', ' + date if date else ''}: {title[:90]}")
                 if r.ungrounded:
                     print(f"        ! not in any result: {', '.join(r.ungrounded)}")
+                if r.misattributed:
+                    print(f"        ! credits a source not in the results: {r.misattributed}")
 
     asyncio.run(go())
 
@@ -285,6 +327,7 @@ def main() -> int:
     search = [r for r in rows if r.kind == "search"]
     credited = sum(r.credits_source for r in search if "web_search" in r.tools)
     ungrounded = sum(bool(r.ungrounded) for r in search)
+    misattributed = sum(bool(r.misattributed) for r in search)
     searched = sum("web_search" in r.tools for r in search)
     times = [r.total_s for r in search if "web_search" in r.tools]
     firsts = [r.first_token_s for r in rows if r.first_token_s is not None]
@@ -304,9 +347,11 @@ def main() -> int:
             f"  search answers saying they couldn't find or confirm it: "
             f"{sum(r.found_nothing for r in search if 'web_search' in r.tools)}/{searched}\n"
             f"  search answers crediting a source by name: {credited}/{searched} = "
-            f"{credited / searched * 100:.0f}%  (bar >= 70%)\n"
+            f"{credited / searched * 100:.0f}%  (reported, not a gate)\n"
+            f"  misattributed search answers (credit a source not in the results): "
+            f"{misattributed}/{len(search)}  (gate 0)\n"
             f"  ungrounded search answers (a number or date in no result): "
-            f"{ungrounded}/{len(search)}  (bar <= 1)"
+            f"{ungrounded}/{len(search)}  (gate <= 1)"
         )
         print(
             f"  search answer time: median {statistics.median(times):.1f} s, "
