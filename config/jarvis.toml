@@ -32,6 +32,7 @@ max_tokens = 16000
 enabled = ["web_search", "web_fetch", "get_time", "open_url"]
 max_rounds = 4              # tool rounds per question, then it must answer
 think_after_tools = false   # think before answering from tool results (slower, no better grounding: ADR-0009)
+grounding_guard = true      # hold back numbers, dates and names that aren't in the web results
 
 [tools.web]
 # web_search sends your query to public search engines via ddgs (ADR-0009).

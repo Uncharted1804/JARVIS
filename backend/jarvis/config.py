@@ -230,6 +230,9 @@ class ToolsConfig(BaseModel):
     # Let the model think (qwen3 think=true) on the turn that answers from tool results;
     # tool decisions and no-tool replies stay fast. The thinking text is never shown.
     think_after_tools: bool = False
+    # Check each sentence of an answer built from web results against those results;
+    # hold back claims that aren't there (ADR-0009).
+    grounding_guard: bool = True
     web: WebToolsConfig = Field(default_factory=WebToolsConfig)
 
     @field_validator("enabled")

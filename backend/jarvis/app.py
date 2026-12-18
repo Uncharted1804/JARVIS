@@ -406,6 +406,7 @@ def create_app(
             max_rounds=settings.tools.max_rounds,
             max_chars=settings.tools.web.max_chars,
             think_after_tools=settings.tools.think_after_tools,
+            grounding_guard=settings.tools.grounding_guard,
         )
         gen = agent.run(list(s.messages), ctx)
         try:
@@ -462,6 +463,17 @@ def create_app(
                             await voice.stop_speaking(reason="refusal")
                         else:
                             voice.speaker.end()
+                    g = agent.grounding
+                    if g.active:  # counts only: never the claims (they're web text)
+                        audit.write(
+                            "tool.grounding",
+                            session_id=sid,
+                            guard_triggered=g.triggered,
+                            retry=g.retry,
+                            dropped_count=g.dropped,
+                            hold_ms=g.hold_ms,
+                            retry_ms=g.retry_ms if g.retry else None,
+                        )
                     if agent.sources and ev.stop_reason != "refusal":
                         await conn.send(
                             {

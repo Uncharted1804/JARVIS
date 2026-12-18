@@ -5,7 +5,11 @@
           └──── tool result (untrusted = wrapped) ◄─────┘   at most `max_rounds` times,
                                                              then one answer without tools
 
-Text streams to the caller as it arrives. Tool exchanges live only for this turn: the
+Text streams to the caller as it arrives. On a turn that answers from web results, text
+streams sentence by sentence through the grounding guard (grounding.py): a sentence with
+a claim that's in no result is held back, the answer is regenerated once with a note
+listing those claims, and any sentence of the second attempt that still fails is dropped
+("I couldn't confirm the rest."). Tool exchanges live only for this turn: the
 session stores the final answer, not the tool results (they would crowd the 8k context).
 Stop cancels the task running this generator, which cancels the provider stream or the
 tool that is running.
@@ -14,10 +18,22 @@ tool that is running.
 from __future__ import annotations
 
 import re
+import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
-from jarvis.brain.provider import Done, Error, LLMProvider, Message, TextDelta, ToolCall, Usage
+from jarvis.brain.grounding import Evidence, SentenceSplitter, unsupported
+from jarvis.brain.provider import (
+    BrainEvent,
+    Done,
+    Error,
+    LLMProvider,
+    Message,
+    TextDelta,
+    ToolCall,
+    Usage,
+)
+from jarvis.clock import format_now, local_now
 from jarvis.tools.base import Source, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.untrusted import wrap_untrusted
@@ -38,6 +54,37 @@ BROKEN_PROMISE = re.compile(
     re.IGNORECASE,
 )
 REPROMPT = "Call the tool or say you can't."
+# Tools whose results an answer must stay within (the grounding guard's evidence).
+GROUNDED_TOOLS = frozenset({"web_search", "web_fetch"})
+GUARD_NOTE = "These are not in the results: {claims}. Remove them or say you couldn't confirm them."
+GUARD_CONTINUE = (
+    "You've already said: \"{said}\". Write only the rest of the answer; don't repeat that."
+)
+COULDNT_CONFIRM_REST = "I couldn't confirm the rest."
+COULDNT_CONFIRM = "I couldn't confirm that from what I found."
+
+
+@dataclass
+class GroundingStats:
+    """What the guard did this turn (audited; never the claims themselves)."""
+
+    active: bool = False  # the turn answered from web results
+    triggered: bool = False  # a sentence had a claim that's in no result
+    retry: bool = False  # the answer was regenerated once
+    dropped: int = 0  # sentences of the second attempt left out
+    hold_ms: int = 0  # first model token -> first sentence released
+    retry_ms: int = 0  # failed sentence found -> end of the regenerated answer
+
+
+@dataclass
+class _Gate:
+    evidence: Evidence
+    stats: GroundingStats
+    said: list[str]  # sentences released so far this turn
+    drop: bool = False  # second attempt: drop failing sentences instead of stopping
+    raw: list[str] = field(default_factory=list)  # everything the model wrote
+    failed: list[str] | None = None  # unsupported claims of the sentence that failed
+    started: float | None = None
 
 
 @dataclass(frozen=True)
@@ -58,6 +105,13 @@ class ToolFinished:
 
 
 AgentEvent = TextDelta | ToolStarted | ToolFinished | Done | Error
+
+
+def _same(a: str, b: str) -> bool:
+    def norm(t: str) -> str:
+        return re.sub(r"\W+", " ", t).strip().lower()
+
+    return norm(a) == norm(b)
 
 
 def pick_sources(found: list[tuple[str, Source]]) -> list[Source]:
@@ -90,13 +144,123 @@ class Agent:
         max_rounds: int = 4,
         max_chars: int = 6000,
         think_after_tools: bool = False,
+        grounding_guard: bool = False,
     ) -> None:
         self.provider = provider
         self.executor = executor
         self.max_rounds = max_rounds
         self.max_chars = max_chars
         self.think_after_tools = think_after_tools
+        self.grounding_guard = grounding_guard
+        self.grounding = GroundingStats()
         self.found: list[tuple[str, Source]] = []
+        self._evidence: list[str] = []  # web tool results this turn
+
+    def _passes(self, sentence: str, gate: _Gate) -> bool:
+        """Release this sentence? Records a failure (first attempt) or a drop (second)."""
+        if not sentence.strip():
+            return True
+        claims = unsupported(sentence, gate.evidence)
+        if not claims:
+            if gate.drop and any(_same(sentence, s) for s in gate.said):
+                return False  # the retry repeated something already said
+            if not gate.said and gate.started is not None:
+                gate.stats.hold_ms = round((time.monotonic() - gate.started) * 1000)
+            gate.said.append(sentence)
+            return True
+        gate.stats.triggered = True
+        if gate.drop:
+            gate.stats.dropped += 1
+        else:
+            gate.failed = claims
+        return False
+
+    async def _gated(
+        self, stream: AsyncIterator[BrainEvent], gate: _Gate
+    ) -> AsyncIterator[BrainEvent]:
+        """Release text a sentence at a time, each only once it's checked. Stops at the
+        first failing sentence of a first attempt (gate.failed is then set)."""
+        split = SentenceSplitter()
+        try:
+            async for ev in stream:
+                if isinstance(ev, TextDelta):
+                    if gate.started is None:
+                        gate.started = time.monotonic()
+                    gate.raw.append(ev.text)
+                    for sentence in split.feed(ev.text):
+                        if self._passes(sentence, gate):
+                            yield TextDelta(sentence)
+                        elif gate.failed:
+                            return
+                    continue
+                if isinstance(ev, Done):
+                    rest = split.flush()
+                    if self._passes(rest, gate):
+                        if rest:
+                            yield TextDelta(rest)
+                    elif gate.failed:
+                        return
+                yield ev
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
+
+    async def _regenerate(
+        self, msgs: list[Message], gate: _Gate, usage: Usage, ctx: TurnContext
+    ) -> AsyncIterator[AgentEvent]:
+        """One more attempt with the unsupported claims named; failing sentences dropped."""
+        t0 = time.monotonic()
+        gate.stats.retry = True
+        msgs.append({"role": "assistant", "content": "".join(gate.raw)})
+        note = GUARD_NOTE.format(claims=", ".join(gate.failed or []))
+        if gate.said:
+            note += " " + GUARD_CONTINUE.format(said="".join(gate.said).strip())
+        msgs.append({"role": "system", "content": note})
+        again = _Gate(gate.evidence, gate.stats, gate.said, drop=True)
+        had_said = bool(gate.said)
+        first = True
+        done: Done | None = None
+        stream = self._gated(
+            self.provider.stream_chat(msgs, cancel=ctx.cancel, tools=None, think=None), again
+        )
+        async for ev in stream:
+            if isinstance(ev, TextDelta):
+                if first and had_said and ev.text and not ev.text[0].isspace():
+                    yield TextDelta(" ")
+                first = False
+                yield ev
+            elif isinstance(ev, Error):
+                yield ev
+                return
+            elif isinstance(ev, Done):
+                done = ev
+        if done is None:  # cancelled
+            return
+        if again.stats.dropped or not gate.said:
+            tail = COULDNT_CONFIRM_REST if gate.said else COULDNT_CONFIRM
+            yield TextDelta((" " if gate.said else "") + tail)
+        gate.stats.retry_ms = round((time.monotonic() - t0) * 1000)
+        stop = done.stop_reason if done.stop_reason != "tool_use" else "end_turn"
+        yield Done(
+            usage=_sum(usage, done.usage),
+            stop_reason=stop,
+            model=done.model,
+            content=[],  # store the released text, not either attempt verbatim
+            detail=done.detail,
+            tokens_per_s=done.tokens_per_s,
+            done_reason=done.done_reason,
+        )
+
+    def _gate(self, msgs: list[Message]) -> _Gate | None:
+        if not (self.grounding_guard and self._evidence):
+            return None
+        self.grounding.active = True
+        users = [
+            m["content"] for m in msgs if m["role"] == "user" and isinstance(m["content"], str)
+        ]
+        ev = Evidence(*self._evidence, *users, format_now(local_now()))
+        return _Gate(ev, self.grounding, said=[])
 
     def _tool_message(self, call: ToolCall, content: str) -> Message:
         return {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": content}
@@ -119,9 +283,13 @@ class Agent:
             # Think only on a turn that answers from tool results (rounds > 0); the tool
             # decision and plain replies keep the provider's default (fast).
             think = True if self.think_after_tools and rounds else None
-            async for ev in self.provider.stream_chat(
+            stream = self.provider.stream_chat(
                 msgs, cancel=ctx.cancel, tools=None if last else schemas, think=think
-            ):
+            )
+            gate = self._gate(msgs)
+            if gate is not None:
+                stream = self._gated(stream, gate)
+            async for ev in stream:
                 if isinstance(ev, TextDelta):
                     if separate and ev.text and not ev.text[0].isspace():
                         yield TextDelta(" ")
@@ -135,6 +303,10 @@ class Agent:
                     return
                 elif isinstance(ev, Done):
                     done = ev
+            if gate is not None and gate.failed:
+                async for out in self._regenerate(msgs, gate, usage, ctx):
+                    yield out
+                return
             if done is None:  # cancelled
                 return
             usage = _sum(usage, done.usage)
@@ -178,6 +350,8 @@ class Agent:
                     else r.content
                 )
                 msgs.append(self._tool_message(call, content))
+                if call.name in GROUNDED_TOOLS:
+                    self._evidence.append(r.content)
                 if not r.error:
                     self.found += [(call.name, s) for s in r.sources]
                     acted = acted or out.decision == "approved"  # an L2 action ran
