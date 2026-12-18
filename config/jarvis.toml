@@ -42,7 +42,8 @@ max_download_bytes = 2000000
 max_redirects = 3
 read_pages = 2              # web_search reads the top results itself; falls through on failures
 read_chars = 2500           # text kept per page read that way
-read_budget_s = 4           # time allowed for those page reads
+read_budget_s = 6           # time allowed for those page reads (all start at once)
+read_skip_domains = ["msn.com"]  # sites a plain fetch can't read: listed, never read
 
 [permissions]
 approval_timeout_s = 60     # an unanswered approval request counts as "deny"

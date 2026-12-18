@@ -23,6 +23,7 @@ def build_tools(cfg: ToolsConfig) -> list[Tool]:
             read_pages=w.read_pages,
             read_chars=w.read_chars,
             read_budget_s=w.read_budget_s,
+            skip_domains=w.read_skip_domains,
         ),
         fetch,
         GetTimeTool(),

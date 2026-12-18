@@ -183,7 +183,8 @@ class WebSearchTool:
         reader: PageReader | None = None,
         read_pages: int = 2,
         read_chars: int = 2500,
-        read_budget_s: float = 4.0,
+        read_budget_s: float = 6.0,
+        skip_domains: list[str] | tuple[str, ...] = (),
     ) -> None:
         self.provider = provider
         self.max_chars = max_chars
@@ -191,6 +192,7 @@ class WebSearchTool:
         self.read_pages = read_pages if reader else 0
         self.read_chars = read_chars
         self.read_budget_s = read_budget_s
+        self.skip_domains = tuple(skip_domains)
         self.timeout_s = getattr(provider, "timeout_s", 10.0) + 2.0
         if self.read_pages:
             self.timeout_s += read_budget_s + 1.0
@@ -199,13 +201,14 @@ class WebSearchTool:
         return f"Searching the web: {args.query}"
 
     async def _read_top(self, rows: list[dict[str, str]]) -> dict[int, Page]:
-        """Read the top results in parallel; on a failure (blocked, error, no text) move on
-        to the next result; stop at read_pages good pages or when the budget runs out."""
+        """Read all results at once (except skip-listed sites); keep the first read_pages
+        that come back with text; failures (blocked, error, no text) are just skipped.
+        Whatever hasn't finished when the budget runs out is cancelled."""
         if not self.read_pages or self.reader is None:
             return {}
         reader = self.reader
         good: dict[int, Page] = {}
-        todo = iter(range(len(rows)))
+        todo = iter(i for i in range(len(rows)) if not self._skipped(rows[i]["url"]))
         running: dict[asyncio.Task[Page], int] = {}
 
         def start_next() -> None:
@@ -213,7 +216,7 @@ class WebSearchTool:
             if i is not None:
                 running[asyncio.create_task(reader.read(rows[i]["url"]))] = i
 
-        for _ in range(self.read_pages + 1):
+        for _ in range(len(rows)):
             start_next()
         try:
             async with asyncio.timeout(self.read_budget_s):
@@ -235,6 +238,10 @@ class WebSearchTool:
             if running:
                 await asyncio.gather(*running, return_exceptions=True)
         return dict(sorted(good.items())[: self.read_pages])
+
+    def _skipped(self, url: str) -> bool:
+        host = _domain(url).lower()
+        return any(host == d or host.endswith("." + d) for d in self.skip_domains)
 
     async def run(self, args: SearchArgs, ctx: TurnContext) -> ToolResult:
         summary = f"Searched: {args.query}"

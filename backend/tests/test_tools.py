@@ -925,3 +925,26 @@ async def test_no_reprompt_for_plain_answers_or_after_the_action_ran() -> None:
     agent = Agent(p, _executor(OpenUrlTool(opener=lambda u: True)))
     await _run(agent, TurnContext("s", approve=_approver(True)))
     assert len(p.calls) == 2  # the claim is true: no re-prompt
+
+
+async def test_search_starts_all_reads_and_skips_listed_domains() -> None:
+    rows = _rows(4)
+    rows[0]["url"] = "https://www.msn.com/en-us/news/1"
+    rows[1]["url"] = "https://news.msn.com/2"
+    reader = FakeReader({"https://s3.test/3": (0.2, "Three."), "https://s4.test/4": "Four."})
+    tool = WebSearchTool(FakeSearch(rows), reader=reader, read_pages=2, skip_domains=["msn.com"])
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert reader.asked == ["https://s3.test/3", "https://s4.test/4"]  # both at once
+    assert [s.url for s in r.sources][:2] == ["https://s3.test/3", "https://s4.test/4"]
+    assert "[3] msn.com: R1" in r.content  # still listed as a snippet
+
+
+def test_skip_domains_config_is_validated() -> None:
+    from jarvis.config import WebToolsConfig
+
+    assert WebToolsConfig().read_skip_domains == ["msn.com"]
+    assert WebToolsConfig(read_skip_domains=["WWW.Example.com"]).read_skip_domains == [
+        "example.com"
+    ]
+    with pytest.raises(ValueError):
+        WebToolsConfig(read_skip_domains=["http://x.com/"])
