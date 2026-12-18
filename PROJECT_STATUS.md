@@ -5,7 +5,7 @@ _Last updated: 2026-12-18_
 ## Current phase
 Phase 3a (tools behind a permission engine: web search that reads the top pages,
 page reading, time, opening a web page with approval, the grounding guard) is
-**built** on branch `feat/phase3a-tools-web` (local commits, not pushed).
+**built** on branch `feat/phase3a-tools-web` (pushed, no PR).
 Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
 
 ## Done (verified)
@@ -100,14 +100,14 @@ Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
 
 ## Next step
 Do the spoken pass of the Phase 3a acceptance, review `feat/phase3a-tools-web`,
-then push and open a PR.
+then open a PR.
 
 ## Needs from you
 - **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
   say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
   the gist" (or type the URL), "open youtube.com" (approve once, deny once), and
   press Stop during a search. The typed pass is done; the spoken pass needs your mic.
-- Approval to push the branch.
+- Approval to open a PR and merge.
 - **Blocked-mic banner (Phase 2b):** turn off "Let desktop apps access your
   microphone", press the mic button, check the banner, then turn it back on. Not done
   for you, because it changes your Windows settings. It is covered by a unit test.
@@ -150,4 +150,4 @@ then push and open a PR.
 ## GitHub status
 - Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–2b (Phase 2b via PRs #4
   and #5).
-- `feat/phase3a-tools-web` exists locally only; not pushed.
+- `feat/phase3a-tools-web` is pushed (2026-12-18), with no PR.
