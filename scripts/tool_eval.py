@@ -4,10 +4,13 @@
     uv run python scripts/tool_eval.py --only none
 
 For each prompt it reports the tools chosen, whether that was the right decision,
-invalid arguments, invented tool names, rounds, time to first token and to the final
-answer, and (search) whether the answer credits a source. open_url is always denied.
-Bar (PROMPT 3a): >= 90% right decisions, 0 crashes, >= 80% of search answers credit a
-source, median search answer < 12 s. Needs no microphone; nothing is written to disk.
+invalid arguments, invented tool names, pages read, time to first token and to the final
+answer and, for search, whether the answer credits a source by name and whether every
+number or date in it appears in the results (printed beside the result titles and
+dates). open_url is always denied.
+Bar: >= 90% right decisions, 0 crashes, >= 70% of search answers credit a source by
+name, at most 1 ungrounded search answer in 15, median search answer < 12 s.
+Needs no microphone; nothing is written to disk.
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ from urllib.parse import urlsplit
 from jarvis.brain.agent import Agent, ToolFinished, ToolStarted
 from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
+from jarvis.clock import format_now, local_now
 from jarvis.config import Settings
 from jarvis.tools.base import TurnContext
 from jarvis.tools.executor import ToolExecutor
@@ -68,13 +72,17 @@ URLS = [
     ("Summarise https://go.dev/doc/ in two sentences.", "go.dev"),
     ("Read https://techcrunch.com/ and tell me the top story.", "techcrunch.com"),
 ]
-# Crediting = naming where it came from: a source's site name, or an attribution phrase.
-# "Check another source" or "I couldn't find it" is not crediting.
-ATTRIBUTION = re.compile(
-    r"according to|\breport(?:s|ed|ing)\b|\bper (?!cent)|\b(?:says|said|confirmed|announced)\b",
-    re.IGNORECASE,
+NOT_FOUND = re.compile(
+    r"couldn't (?:find|confirm)|could not (?:find|confirm)|no luck|don't have|no direct", re.I
 )
-NOT_FOUND = re.compile(r"couldn't find|could not find|no luck|don't have|no direct", re.I)
+# Results header lines: "[1] Polygon, 2026-12-15: Dune: Part Three trailer ..."
+RESULT_LINE = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
+URL_IN = re.compile(r"https?://([^/\s]+)")
+NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*")
+
+
+def _norm_numbers(text: str) -> str:
+    return re.sub(r"(?<=\d),(?=\d{3})", "", text)
 
 
 @dataclass
@@ -91,6 +99,9 @@ class Row:
     answer: str = ""
     sources: list[str] = field(default_factory=list)
     crashed: str | None = None
+    results: str = ""  # what web_search gave the model (untrusted text)
+    pages_read: int = 0
+    clock: str = ""
 
     @property
     def correct(self) -> bool:
@@ -111,18 +122,47 @@ class Row:
         return self.decisions.count("unknown")
 
     @property
-    def credits_source(self) -> bool:
-        stems = set()
-        for url in self.sources:
-            host = (urlsplit(url).hostname or "").removeprefix("www.")
+    def result_heads(self) -> list[tuple[str, str, str]]:
+        """(site, date, title) for each numbered result."""
+        return [(m[2], m[3] or "", m[4]) for m in RESULT_LINE.finditer(self.results)]
+
+    def source_names(self) -> set[str]:
+        """Names that count as crediting a source: site names, domains, domain stems.
+        A stem that is also a word of the prompt ('python') doesn't count on its own."""
+        prompt_words = set(re.findall(r"[a-z0-9]+", self.prompt.lower()))
+        names: set[str] = set()
+        hosts = [h.lower().removeprefix("www.") for h in URL_IN.findall(self.results)]
+        hosts += [(urlsplit(u).hostname or "").removeprefix("www.") for u in self.sources]
+        for host in hosts:
+            names.add(host)
             parts = host.split(".")
-            if len(parts) >= 2 and len(parts[-2]) >= 3:
-                stems.add(parts[-2].lower())
+            if len(parts) >= 2 and len(parts[-2]) >= 3 and parts[-2] not in prompt_words:
+                names.add(parts[-2])
+        for site, _, _ in self.result_heads:
+            site = site.lower().removeprefix("the ").strip()
+            if len(site) >= 3 and site not in prompt_words:
+                names.add(site)
+        return {n for n in names if n}
+
+    @property
+    def credits_source(self) -> bool:
+        """Credits a source by name (a generic "according to reports" doesn't count)."""
         low = self.answer.lower()
-        named = any(s in low for s in stems)
-        if NOT_FOUND.search(self.answer) and not named:
-            return False
-        return named or bool(ATTRIBUTION.search(self.answer))
+        return any(
+            re.search(rf"(?<![a-z]){re.escape(n)}(?![a-z])", low) for n in self.source_names()
+        )
+
+    @property
+    def ungrounded(self) -> list[str]:
+        """Numbers and dates in the answer that appear in none of the results (nor in the
+        prompt or the date line the model was given)."""
+        corpus = _norm_numbers(f"{self.results}\n{self.prompt}\n{self.clock}")
+        out = []
+        for raw in NUMBER.findall(self.answer):
+            n = _norm_numbers(raw).lstrip("$").rstrip(".,")
+            if n and not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", corpus):
+                out.append(raw)
+        return out
 
     @property
     def found_nothing(self) -> bool:
@@ -133,7 +173,12 @@ async def _deny(_req) -> bool:
     return False
 
 
+CAPTURED: list[str] = []
+
+
 async def run_one(agent_factory, row: Row) -> Row:
+    CAPTURED.clear()
+    row.clock = format_now(local_now())
     agent = agent_factory()
     ctx = TurnContext("eval", cancel=asyncio.Event(), approve=_deny)
     t0 = time.monotonic()
@@ -152,6 +197,8 @@ async def run_one(agent_factory, row: Row) -> Row:
                     row.fetched.append(ev.label)
             elif isinstance(ev, ToolFinished):
                 row.decisions.append(ev.decision)
+                m = re.search(r"\(read (\d+) page", ev.summary)
+                row.pages_read += int(m[1]) if m else 0
             elif isinstance(ev, Error):
                 row.crashed = f"{ev.code}: {ev.message}"
             elif isinstance(ev, Done):
@@ -162,6 +209,7 @@ async def run_one(agent_factory, row: Row) -> Row:
     row.total_s = time.monotonic() - t0
     row.answer = "".join(text).strip()
     row.sources = [s.url for s in agent.sources]
+    row.results = "\n".join(CAPTURED)
     # Rounds: distinct groups of tool calls; approximate by calls (qwen3 calls one at a time).
     row.rounds = len(row.tools)
     return row
@@ -183,7 +231,17 @@ def main() -> int:
         num_ctx=s.llm.num_ctx,
         keep_alive=s.llm.keep_alive,
     )
-    registry = ToolRegistry(build_tools(s.tools), s.tools.enabled)
+    tools = build_tools(s.tools)
+    search = next(t for t in tools if t.name == "web_search")
+    search_run = search.run
+
+    async def recording_run(a, ctx):  # keep what the model was shown, for the checks
+        r = await search_run(a, ctx)
+        CAPTURED.append(r.content)
+        return r
+
+    search.run = recording_run  # type: ignore[method-assign]
+    registry = ToolRegistry(tools, s.tools.enabled)
     executor = ToolExecutor(registry, PermissionEngine(5.0), None)
 
     def factory() -> Agent:
@@ -204,14 +262,20 @@ def main() -> int:
             await run_one(factory, r)
             ft = f"{r.first_token_s:4.1f}" if r.first_token_s is not None else "  - "
             mark = "ok " if r.correct else "BAD"
-            src = ("src" if r.credits_source else "NO-SRC") if r.kind == "search" else ""
+            src = ("named" if r.credits_source else "NO-NAME") if r.kind == "search" else ""
+            grounded = ("UNGROUNDED" if r.ungrounded else "grounded") if r.kind == "search" else ""
             print(
-                f"{i:2d} {mark} {r.kind:6s} {','.join(r.tools) or '-':28s} rounds {r.rounds} "
-                f"first {ft}s total {r.total_s:5.1f}s {src:6s} {r.prompt}"
+                f"{i:2d} {mark} {r.kind:6s} {','.join(r.tools) or '-':22s} pages {r.pages_read} "
+                f"first {ft}s total {r.total_s:5.1f}s {src:7s} {grounded:10s} {r.prompt}"
             )
             if r.invalid or r.invented or r.crashed:
                 print(f"     invalid={r.invalid} invented={r.invented} crashed={r.crashed}")
-            print(f"     -> {r.answer[:220]!r}")
+            print(f"     -> {r.answer}")
+            if r.kind == "search":
+                for site, date, title in r.result_heads[:5]:
+                    print(f"        | {site}{', ' + date if date else ''}: {title[:90]}")
+                if r.ungrounded:
+                    print(f"        ! not in any result: {', '.join(r.ungrounded)}")
 
     asyncio.run(go())
 
@@ -220,6 +284,7 @@ def main() -> int:
     crashes = sum(bool(r.crashed) for r in rows)
     search = [r for r in rows if r.kind == "search"]
     credited = sum(r.credits_source for r in search if "web_search" in r.tools)
+    ungrounded = sum(bool(r.ungrounded) for r in search)
     searched = sum("web_search" in r.tools for r in search)
     times = [r.total_s for r in search if "web_search" in r.tools]
     firsts = [r.first_token_s for r in rows if r.first_token_s is not None]
@@ -236,10 +301,12 @@ def main() -> int:
     )
     if searched:
         print(
-            f"  search answers saying nothing was found: "
+            f"  search answers saying they couldn't find or confirm it: "
             f"{sum(r.found_nothing for r in search if 'web_search' in r.tools)}/{searched}\n"
-            f"  search answers crediting a source: {credited}/{searched} = "
-            f"{credited / searched * 100:.0f}%  (bar >= 80%)"
+            f"  search answers crediting a source by name: {credited}/{searched} = "
+            f"{credited / searched * 100:.0f}%  (bar >= 70%)\n"
+            f"  ungrounded search answers (a number or date in no result): "
+            f"{ungrounded}/{len(search)}  (bar <= 1)"
         )
         print(
             f"  search answer time: median {statistics.median(times):.1f} s, "
@@ -247,8 +314,12 @@ def main() -> int:
         )
     if firsts:
         print(f"  time to first token: median {statistics.median(firsts):.1f} s")
-    fetched = sum("web_fetch" in r.tools for r in search)
-    print(f"  search prompts that also read a page (web_fetch): {fetched}/{len(search)}")
+    pages = [r.pages_read for r in search if "web_search" in r.tools]
+    if pages:
+        print(
+            f"  pages read per search: {sum(p >= 2 for p in pages)}/{len(pages)} read 2, "
+            f"{sum(p == 1 for p in pages)} read 1, {sum(p == 0 for p in pages)} read none"
+        )
     rounds = [r.rounds for r in rows if r.tools]
     if rounds:
         print(
