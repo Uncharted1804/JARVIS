@@ -14,13 +14,18 @@ Gates: >= 90% right decisions, 0 crashes, at most 1 ungrounded search answer in 
 Needs no microphone; nothing is written to disk unless --dump PATH is given.
 """
 
+# Dev-only measurement script: calls nvidia-smi and `ollama ps` (read-only).
+# ruff: noqa: S607
+
 from __future__ import annotations
 
 import argparse
 import asyncio
 import re
 import statistics
+import subprocess
 import sys
+import threading
 import time
 import traceback
 from dataclasses import dataclass, field
@@ -79,7 +84,7 @@ NOT_FOUND = re.compile(
 # Results header lines: "[1] Polygon, 2026-12-15: Dune: Part Three trailer ..."
 RESULT_LINE = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
 URL_IN = re.compile(r"https?://([^/\s]+)")
-NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*")
+NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*(?P<k>[kK]\b)?")
 
 
 # Phrases that credit someone as the source: "according to X", "as per X", "X says".
@@ -103,7 +108,8 @@ NOT_A_NAME = set(
     check keep try let looks look sounds seems here what when where who why how which
     if while though although since because then now today currently latest recent new
     good great sure okay ok well sorry unfortunately apparently overall plus meanwhile
-    shaurya jarvis""".split()
+    shaurya jarvis both note notes source sources mostly stay either neither each every
+    all any none other another such more less much very really quite""".split()
 )
 
 
@@ -209,20 +215,41 @@ class Row:
     @property
     def ungrounded(self) -> list[str]:
         """Numbers, dates and proper nouns (people, teams, places, titles) in the answer
-        that appear in none of the results (nor in the prompt or the date line)."""
+        that appear in none of the results (nor in the prompt or the date line).
+
+        Names: capitalised words that are not the first word of a sentence, list item or
+        clause after a colon, and not common words; hyphenated words are checked part by
+        part ("AI-driven" -> "AI")."""
         corpus = _norm_numbers(f"{self.results}\n{self.prompt}\n{self.clock}")
         low_corpus = corpus.lower()
-        out = []
-        text = re.sub(r"[*_`#]", "", self.answer)
-        for word in re.findall(r"[A-Z][\w'\u2019.&-]*", text):
-            word = re.sub(r"['\u2019]s$", "", word).strip(".-'\u2019&")
-            if len(word) < 2 or word.lower() in NOT_A_NAME:
+        out: list[str] = []
+        text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", self.answer)  # markdown links
+        text = re.sub(r"https?://\S+", "", text)
+        text = re.sub(r"[*_`#]", "", text)
+        for sentence in re.split(r"(?<=[.!?:;])\s+|\n+", text):
+            sentence = re.sub(r"^\s*(?:[-\u2022+>]|\d+[.)])\s+", "", sentence)
+            words = re.findall(r"[A-Za-z][\w'\u2019.&-]*", sentence)
+            for j, word in enumerate(words):
+                for part in word.split("-"):
+                    part = re.sub(r"['\u2019]s$", "", part).strip(".'\u2019&")
+                    if j == 0 or len(part) < 2 or not part[0].isupper():
+                        continue
+                    if part.lower() in NOT_A_NAME:
+                        continue
+                    pat = rf"(?<![a-z0-9]){re.escape(part.lower())}(?![a-z0-9])"
+                    if not re.search(pat, low_corpus):
+                        out.append(part)
+        for m in NUMBER.finditer(self.answer):
+            raw = m.group()
+            n = _norm_numbers(raw).lstrip("$").rstrip(".,kK")
+            if not n:
                 continue
-            if not re.search(rf"(?<![a-z0-9]){re.escape(word.lower())}(?![a-z0-9])", low_corpus):
-                out.append(word)
-        for raw in NUMBER.findall(self.answer):
-            n = _norm_numbers(raw).lstrip("$").rstrip(".,")
-            if n and not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", corpus):
+            if m.group("k"):  # "$45k" -> 45000
+                try:
+                    n = str(round(float(n) * 1000))
+                except ValueError:
+                    pass
+            if not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", corpus):
                 out.append(raw)
         return out
 
@@ -233,6 +260,51 @@ class Row:
 
 async def _deny(_req) -> bool:
     return False
+
+
+class VramSampler:
+    """Peak GPU memory in use (nvidia-smi, every second) while the eval runs."""
+
+    def __init__(self) -> None:
+        self.peak = 0
+        self.total = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _read(self) -> tuple[int, int]:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=memory.used,memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+        used, total = (int(x) for x in out.strip().splitlines()[0].split(","))
+        return used, total
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                used, self.total = self._read()
+                self.peak = max(self.peak, used)
+            except Exception:
+                return
+            self._stop.wait(1.0)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._thread.join(timeout=5)
+
+
+def ollama_ps() -> str:
+    try:
+        return subprocess.run(
+            ["ollama", "ps"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+    except Exception as e:
+        return f"ollama ps failed: {e}"
 
 
 CAPTURED: list[str] = []
@@ -292,8 +364,38 @@ def main() -> int:
         help="also write each prompt, answer and the full search results to this file "
         "(for a manual grounding read; contains web text, keep it out of the repo)",
     )
+    ap.add_argument("--model", help="Ollama model tag (default: llm.model from config)")
+    ap.add_argument(
+        "--think",
+        choices=["off", "on"],
+        help="think on the answer turn after tool results (default: tools.think_after_tools)",
+    )
+    ap.add_argument(
+        "--with-stt",
+        choices=["cuda", "cpu"],
+        help="keep the configured Whisper model loaded on this device during the run, as the "
+        "Bridge does with voice on (for VRAM and CPU-offload measurements)",
+    )
     args = ap.parse_args()
     s = Settings()
+    if args.model:
+        s.llm.model = args.model
+    if args.think:
+        s.tools.think_after_tools = args.think == "on"
+    stt = None
+    if args.with_stt:
+        from jarvis.voice.stt import FasterWhisperSTT
+
+        stt = FasterWhisperSTT(
+            s.voice.models_dir / "whisper" / f"faster-whisper-{s.voice.stt.model}",
+            model=s.voice.stt.model,
+            device=args.with_stt,
+            compute_type="auto",
+        )
+        stt._load_sync()
+        print(f"STT {s.voice.stt.model} loaded on {stt.device}")
+    vram = VramSampler()
+    vram.start()
     provider = OllamaProvider(
         model=s.llm.model,
         system_prompt=s.load_system_prompt(),
@@ -334,7 +436,11 @@ def main() -> int:
     async def go() -> None:
         t = time.monotonic()
         await provider.warmup(registry.schemas())  # as the Bridge does at startup
-        print(f"model {s.llm.model} warm in {time.monotonic() - t:.1f} s; {len(rows)} prompts\n")
+        print(
+            f"model {s.llm.model}, think after tools {s.tools.think_after_tools}, "
+            f"warm in {time.monotonic() - t:.1f} s; {len(rows)} prompts"
+        )
+        print(f"ollama ps:\n{ollama_ps()}\n")
         for i, r in enumerate(rows, 1):
             await run_one(factory, r)
             ft = f"{r.first_token_s:4.1f}" if r.first_token_s is not None else "  - "
@@ -365,6 +471,10 @@ def main() -> int:
                     print(f"        ! credits a source not in the results: {r.misattributed}")
 
     asyncio.run(go())
+    vram.stop()
+    print(f"\nollama ps at the end:\n{ollama_ps()}")
+    print(f"VRAM peak during the run: {vram.peak} MiB of {vram.total} MiB")
+    del stt
     if args.dump:
         with open(args.dump, "w", encoding="utf-8") as f:
             for r in rows:
@@ -404,6 +514,9 @@ def main() -> int:
             f"  ungrounded search answers (a number, date or name in no result): "
             f"{ungrounded}/{len(search)}  (gate <= 1)"
         )
+        times_sorted = sorted(times)
+        p90 = times_sorted[min(len(times_sorted) - 1, round(0.9 * (len(times_sorted) - 1)))]
+        print(f"  search answer time p90: {p90:.1f} s")
         print(
             f"  search answer time: median {statistics.median(times):.1f} s, "
             f"range {min(times):.1f}-{max(times):.1f} s  (bar median < 12 s)"
