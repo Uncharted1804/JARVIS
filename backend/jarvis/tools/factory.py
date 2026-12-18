@@ -17,7 +17,7 @@ def build_tools(cfg: ToolsConfig) -> list[Tool]:
     )
     return [
         WebSearchTool(
-            DdgsSearch(w.region, w.search_timeout_s),
+            DdgsSearch(w.region, w.search_timeout_s, w.search_grace_s),
             max_chars=w.max_chars,
             reader=fetch,  # same SSRF guard and limits as web_fetch
             read_pages=w.read_pages,

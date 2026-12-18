@@ -833,7 +833,7 @@ def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
     tools = {t.name: t for t in build_tools(ToolsConfig())}
     search = tools["web_search"]
     assert search.reader is tools["web_fetch"] and search.read_pages == 2
-    assert search.timeout_s >= 10 + 4
+    assert search.timeout_s == 5 + 2 + 4 + 1  # search + margin + reads + margin
 
 
 # ---- broken promises ---------------------------------------------------------------------
@@ -963,3 +963,76 @@ async def test_think_only_on_the_turn_after_tool_results() -> None:
     p = FakeProvider(rounds=[[TextDelta("391."), _done()]])
     await _run(Agent(p, _executor(GetTimeTool()), think_after_tools=True), TurnContext("s"))
     assert p.think_seen == [None]  # no tools used: no thinking
+
+
+class StagedSearch:
+    """search_parts with scripted delays: [(delay_s, index, rows)]."""
+
+    timeout_s = 5.0
+
+    def __init__(self, parts) -> None:
+        self.parts = parts
+
+    async def search_parts(self, query, max_results):
+        for delay, i, rows in self.parts:
+            await asyncio.sleep(delay)
+            yield i, rows
+
+
+async def test_reads_start_before_the_slower_search_list_arrives() -> None:
+    news = _rows(2)
+    web = [{"title": "W", "url": "https://w.test/9", "snippet": "late"}]
+    reader = FakeReader({"https://s1.test/1": "One.", "https://s2.test/2": (0.3, "Two.")})
+    tool = WebSearchTool(StagedSearch([(0.0, 0, news), (0.2, 1, web)]), reader=reader, read_pages=2)
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert r.summary.endswith("(read 2 pages)")
+    assert reader.asked[:2] == ["https://s1.test/1", "https://s2.test/2"]
+    assert "https://w.test/9" in r.content  # the later list still shows as a snippet
+    assert r.timing["first_results_ms"] < 150 and r.timing["reads_start_ms"] < 150
+
+
+async def test_ddgs_slow_list_is_dropped_after_the_grace(monkeypatch) -> None:
+    import time as _time
+
+    import ddgs
+
+    from jarvis.tools.web import DdgsSearch
+
+    class _DDGS:
+        def __init__(self, **kw) -> None:
+            pass
+
+        def news(self, query, **kw):
+            return [{"title": "N", "url": "https://n.test/1", "body": "b"}]
+
+        def text(self, query, **kw):
+            _time.sleep(1.5)
+            return [{"title": "W", "href": "https://w.test/1", "body": "b"}]
+
+    monkeypatch.setattr(ddgs, "DDGS", _DDGS)
+    t0 = _time.monotonic()
+    rows = await DdgsSearch(timeout_s=5, grace_s=0.3).search("q", 5)
+    assert _time.monotonic() - t0 < 1.0
+    assert [r["url"] for r in rows] == ["https://n.test/1"]
+
+
+async def test_ddgs_times_out_when_nothing_returns(monkeypatch) -> None:
+    import time as _time
+
+    import ddgs
+
+    from jarvis.tools.web import DdgsSearch
+
+    class _Slow:
+        def __init__(self, **kw) -> None:
+            pass
+
+        def news(self, query, **kw):
+            _time.sleep(1.0)
+            return []
+
+        text = news
+
+    monkeypatch.setattr(ddgs, "DDGS", _Slow)
+    with pytest.raises(SearchError, match="timed out"):
+        await DdgsSearch(timeout_s=0.3).search("q", 5)

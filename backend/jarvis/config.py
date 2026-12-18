@@ -200,7 +200,9 @@ class WebToolsConfig(BaseModel):
     # Characters of a search result list / page text given to the model (per result).
     max_chars: int = Field(default=6000, ge=500, le=50_000)
     region: str = Field(default="us-en", pattern=r"^[a-z]{2}-[a-z]{2}$")  # ddgs region
-    search_timeout_s: float = Field(default=10.0, gt=0, le=60)
+    search_timeout_s: float = Field(default=5.0, gt=0, le=60)
+    # Once one of the parallel searches (news, web) returns, the other gets this long.
+    search_grace_s: float = Field(default=1.0, ge=0, le=30)
     fetch_timeout_s: float = Field(default=10.0, gt=0, le=60)
     max_download_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
     max_redirects: int = Field(default=3, ge=0, le=10)
@@ -208,7 +210,7 @@ class WebToolsConfig(BaseModel):
     # giving each page up to read_chars of text, all within read_budget_s.
     read_pages: int = Field(default=2, ge=0, le=4)
     read_chars: int = Field(default=2500, ge=200, le=20_000)
-    read_budget_s: float = Field(default=6.0, gt=0, le=30)
+    read_budget_s: float = Field(default=4.0, gt=0, le=30)
     # Sites whose pages give no readable text to a plain fetch (domain or its subdomains):
     # listed as snippets, never read.
     read_skip_domains: list[str] = Field(default_factory=lambda: ["msn.com"])

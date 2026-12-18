@@ -38,6 +38,8 @@ class ToolResult:
     summary: str = ""  # short label for the UI, e.g. "Searched: dune 3 leaks"
     error: bool = False
     source_url: str | None = None  # what untrusted content came from (for the wrapper)
+    # Stage timings in ms (web_search: search, reads); diagnostics only, never sent.
+    timing: dict[str, int] | None = field(default=None, compare=False)
 
     @classmethod
     def fail(cls, message: str, summary: str = "") -> ToolResult:

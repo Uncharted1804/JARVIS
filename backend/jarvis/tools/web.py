@@ -11,7 +11,7 @@ import asyncio
 import datetime as dt
 import logging
 import webbrowser
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
 from urllib.parse import urlsplit
@@ -61,16 +61,18 @@ class SearchProvider(Protocol):
 class DdgsSearch:
     """Metasearch through the `ddgs` library (MIT). Queries go to public search engines.
 
-    Runs ddgs's web and news searches in parallel and interleaves them: single engines
+    Runs ddgs's news and web searches in parallel and interleaves them: single engines
     often return nothing or only relative redirect links, and news results carry the
-    publication and date the model can credit (measured: ADR-0009).
+    publication and date the model can credit (measured: ADR-0009). Results stream out
+    as each search returns, so page reads can start early.
     """
 
     name = "ddgs"
 
-    def __init__(self, region: str = "us-en", timeout_s: float = 10.0) -> None:
+    def __init__(self, region: str = "us-en", timeout_s: float = 5.0, grace_s: float = 1.0) -> None:
         self.region = region
         self.timeout_s = timeout_s
+        self.grace_s = grace_s
 
     def _query(self, kind: str, query: str, max_results: int) -> list[dict[str, str]]:
         from ddgs import DDGS
@@ -108,21 +110,55 @@ class DdgsSearch:
     def _search_sync(self, query: str, max_results: int) -> list[dict[str, str]]:
         return self._query("text", query, max_results)
 
-    async def search(self, query: str, max_results: int) -> list[dict[str, str]]:
-        jobs = [
-            asyncio.to_thread(self._query, kind, query, max_results) for kind in ("news", "text")
-        ]
+    async def search_parts(
+        self, query: str, max_results: int
+    ) -> AsyncIterator[tuple[int, list[dict[str, str]]]]:
+        """Yield (0, news) and (1, web) results as each arrives. Once one list has results,
+        the other gets grace_s more; whatever isn't back by then (or by timeout_s) is
+        dropped. Raises SearchError if nothing came back."""
+        loop = asyncio.get_running_loop()
+        kinds = ("news", "text")
+        tasks = {
+            asyncio.ensure_future(asyncio.to_thread(self._query, kind, query, max_results)): i
+            for i, kind in enumerate(kinds)
+        }
+        deadline = loop.time() + self.timeout_s
+        errors: list[BaseException] = []
+        got = False
         try:
-            results = await asyncio.wait_for(
-                asyncio.gather(*jobs, return_exceptions=True), self.timeout_s
-            )
-        except TimeoutError as e:
-            raise SearchError("the search timed out") from e
-        lists = [r for r in results if isinstance(r, list)]
-        if not lists:
-            err = next(r for r in results if isinstance(r, BaseException))
+            while tasks:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                done, _ = await asyncio.wait(
+                    tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    i = tasks.pop(task)
+                    exc = task.exception()
+                    if exc is not None:
+                        errors.append(exc)
+                        continue
+                    if task.result():
+                        if not got:
+                            got = True
+                            deadline = min(deadline, loop.time() + self.grace_s)
+                        yield i, task.result()
+            timed_out = bool(tasks)
+        finally:
+            for task in tasks:
+                task.cancel()
+        if got:
+            return
+        if errors and not timed_out:
+            err = errors[0]
             raise err if isinstance(err, SearchError) else SearchError("the search failed")
-        return interleave(lists, max_results)
+        if timed_out:
+            raise SearchError("the search timed out")
+
+    async def search(self, query: str, max_results: int) -> list[dict[str, str]]:
+        parts = dict([p async for p in self.search_parts(query, max_results)])
+        return interleave([parts[i] for i in sorted(parts)], max_results)
 
 
 def interleave(lists: list[list[dict[str, str]]], limit: int) -> list[dict[str, str]]:
@@ -183,7 +219,7 @@ class WebSearchTool:
         reader: PageReader | None = None,
         read_pages: int = 2,
         read_chars: int = 2500,
-        read_budget_s: float = 6.0,
+        read_budget_s: float = 4.0,
         skip_domains: list[str] | tuple[str, ...] = (),
     ) -> None:
         self.provider = provider
@@ -193,97 +229,156 @@ class WebSearchTool:
         self.read_chars = read_chars
         self.read_budget_s = read_budget_s
         self.skip_domains = tuple(skip_domains)
-        self.timeout_s = getattr(provider, "timeout_s", 10.0) + 2.0
+        self.timeout_s = getattr(provider, "timeout_s", 5.0) + 2.0
         if self.read_pages:
             self.timeout_s += read_budget_s + 1.0
 
     def describe(self, args: SearchArgs) -> str:
         return f"Searching the web: {args.query}"
 
-    async def _read_top(self, rows: list[dict[str, str]]) -> dict[int, Page]:
-        """Read all results at once (except skip-listed sites); keep the first read_pages
-        that come back with text; failures (blocked, error, no text) are just skipped.
-        Whatever hasn't finished when the budget runs out is cancelled."""
-        if not self.read_pages or self.reader is None:
-            return {}
-        reader = self.reader
-        good: dict[int, Page] = {}
-        todo = iter(i for i in range(len(rows)) if not self._skipped(rows[i]["url"]))
-        running: dict[asyncio.Task[Page], int] = {}
-
-        def start_next() -> None:
-            i = next(todo, None)
-            if i is not None:
-                running[asyncio.create_task(reader.read(rows[i]["url"]))] = i
-
-        for _ in range(len(rows)):
-            start_next()
-        try:
-            async with asyncio.timeout(self.read_budget_s):
-                while running and len(good) < self.read_pages:
-                    done, _ = await asyncio.wait(running, return_when=asyncio.FIRST_COMPLETED)
-                    for task in done:
-                        i = running.pop(task)
-                        exc = task.exception()
-                        if exc is None and task.result().text.strip():
-                            good[i] = task.result()
-                        else:
-                            log.debug("search read skipped result %d (%s)", i, type(exc).__name__)
-                            start_next()
-        except TimeoutError:
-            log.info("search read: budget used up with %d page(s) read", len(good))
-        finally:
-            for task in running:
-                task.cancel()
-            if running:
-                await asyncio.gather(*running, return_exceptions=True)
-        return dict(sorted(good.items())[: self.read_pages])
-
     def _skipped(self, url: str) -> bool:
         host = _domain(url).lower()
         return any(host == d or host.endswith("." + d) for d in self.skip_domains)
 
+    async def _parts(self, args: SearchArgs) -> AsyncIterator[tuple[int, list[dict[str, str]]]]:
+        parts = getattr(self.provider, "search_parts", None)
+        if parts is not None:
+            async for part in parts(args.query, args.max_results):
+                yield part
+        else:
+            yield 0, await self.provider.search(args.query, args.max_results)
+
+    async def _search_and_read(
+        self, args: SearchArgs, timing: dict[str, int]
+    ) -> tuple[list[dict[str, str]], dict[str, Page]]:
+        """Search, and read every result (bar skip-listed sites) as soon as its list
+        arrives; keep the first read_pages pages with text. Reads stop at read_pages good
+        pages or read_budget_s after the first read started; the rest become snippets."""
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+
+        def ms() -> int:
+            return int((loop.time() - t0) * 1000)
+
+        parts: dict[int, list[dict[str, str]]] = {}
+        pages: dict[str, Page] = {}
+        running: dict[asyncio.Future[Page], str] = {}
+        started: set[str] = set()
+        read_deadline: float | None = None
+        reads_open = bool(self.read_pages and self.reader)
+        it = self._parts(args).__aiter__()
+        next_part: asyncio.Future | None = asyncio.ensure_future(it.__anext__())
+
+        def start_reads(rows: list[dict[str, str]]) -> None:
+            nonlocal read_deadline
+            if not reads_open or self.reader is None:
+                return
+            for r in rows:
+                if r["url"] not in started and not self._skipped(r["url"]):
+                    started.add(r["url"])
+                    running[asyncio.ensure_future(self.reader.read(r["url"]))] = r["url"]
+            if running and read_deadline is None:
+                read_deadline = loop.time() + self.read_budget_s
+                timing["reads_start_ms"] = ms()
+
+        try:
+            while next_part is not None or running:
+                if self.read_pages and len(pages) >= self.read_pages:
+                    break  # enough pages: don't wait for a slower search list
+                timeout = None if read_deadline is None else read_deadline - loop.time()
+                if timeout is not None and timeout <= 0:
+                    reads_open = False  # budget spent: unread results stay snippets
+                    for task in running:
+                        task.cancel()
+                    running.clear()
+                    read_deadline = None
+                    continue
+                waiting = set(running) | ({next_part} if next_part else set())
+                done, _ = await asyncio.wait(
+                    waiting, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    if task is next_part:
+                        try:
+                            i, rows = task.result()
+                        except StopAsyncIteration:
+                            next_part = None
+                            timing["search_ms"] = ms()
+                            continue
+                        timing.setdefault("first_results_ms", ms())
+                        parts[i] = rows
+                        start_reads(rows)
+                        next_part = asyncio.ensure_future(it.__anext__())
+                    else:
+                        url = running.pop(task)
+                        if task.exception() is None and task.result().text.strip():
+                            pages[url] = task.result()
+                        else:
+                            exc = task.exception()
+                            log.debug("search read skipped a result (%s)", type(exc).__name__)
+        finally:
+            pending = [*running, *([next_part] if next_part else [])]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            await it.aclose()  # type: ignore[attr-defined]
+            timing.setdefault("search_ms", ms())
+            if "reads_start_ms" in timing:
+                timing["reads_ms"] = ms() - timing["reads_start_ms"]
+        total = sum(len(p) for p in parts.values())
+        rows = interleave([parts[i] for i in sorted(parts)], total)
+        return rows, pages
+
     async def run(self, args: SearchArgs, ctx: TurnContext) -> ToolResult:
         summary = f"Searched: {args.query}"
+        timing: dict[str, int] = {}
         try:
-            rows = await self.provider.search(args.query, args.max_results)
+            rows, pages = await self._search_and_read(args, timing)
         except SearchError as e:
             return ToolResult.fail(f"web search unavailable: {e}. Tell the user.", summary)
         if not rows:
             return ToolResult(
-                content="No results.", summary=summary, untrusted=True, source_url="web search"
+                content="No results.",
+                summary=summary,
+                untrusted=True,
+                source_url="web search",
+                timing=timing,
             )
-        pages = await self._read_top(rows)
+        # Pages read come first (best-ranked first, at most read_pages), then snippets.
+        read = [r for r in rows if r["url"] in pages][: self.read_pages]
+        rest = [r for r in rows if r not in read]
+        shown = read + rest[: max(0, args.max_results - len(read))]
+        n_read = len(read)
         if self.read_pages:
-            summary += f" (read {len(pages)} page{'' if len(pages) == 1 else 's'})"
-        # Pages read come first, then the other results as snippets.
-        order = [i for i in range(len(rows)) if i in pages]
-        order += [i for i in range(len(rows)) if i not in pages]
-        if pages:
-            head = f"[1] to [{len(pages)}] were read; the rest are search snippets only."
+            summary += f" (read {n_read} page{'' if n_read == 1 else 's'})"
+        if read:
+            head = f"[1] to [{n_read}] were read; the rest are search snippets only."
         elif self.read_pages:
             head = "Search snippets only (no page could be read)."
         else:
             head = "Search snippets."
         lines = [f'Web results for "{args.query}". {head}']
         sources = []
-        for n, i in enumerate(order, 1):
-            r, page = rows[i], pages.get(i)
+        for n, r in enumerate(shown, 1):
+            page = pages.get(r["url"]) if n <= n_read else None
             title = (page.title if page else "") or r["title"] or _domain(r["url"])
             by = ", ".join(x for x in (_site_name(r, page), r.get("date")) if x)
-            entry = f"[{n}] {by}: {title}\n    {page.url if page else r['url']}"
+            url = page.url if page else r["url"]
+            entry = f"[{n}] {by}: {title}\n    {url}"
             if r.get("snippet"):
                 entry += f"\n    Snippet: {r['snippet']}"
             if page:
                 entry += f"\n    Page text: {truncate(page.text.strip(), self.read_chars)}"
             lines.append(entry)
-            sources.append(Source(title, page.url if page else r["url"]))
+            sources.append(Source(title, url))
         return ToolResult(
             content=truncate("\n".join(lines), self.max_chars),
             sources=tuple(sources),
             untrusted=True,
             summary=summary,
             source_url=f"web search: {args.query}",
+            timing=timing,
         )
 
 
