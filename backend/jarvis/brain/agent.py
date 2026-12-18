@@ -226,8 +226,9 @@ class Agent:
         )
         async for ev in stream:
             if isinstance(ev, TextDelta):
-                if first and had_said and ev.text and not ev.text[0].isspace():
-                    yield TextDelta(" ")
+                if first and had_said:  # a continuation: its own sentence, capitalised
+                    body = ev.text.lstrip()
+                    ev = TextDelta(" " + body[:1].upper() + body[1:])
                 first = False
                 yield ev
             elif isinstance(ev, Error):

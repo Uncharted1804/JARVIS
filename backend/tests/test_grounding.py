@@ -183,6 +183,18 @@ async def test_a_good_first_sentence_streams_and_the_retry_continues_after_it() 
     assert agent.grounding.dropped == 0
 
 
+async def test_a_lowercase_continuation_is_capitalised() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("PSG won the final.", " They beat Real Madrid 3-0."), _done()],
+            [*_deltas("they beat Inter 2-1 in Budapest."), _done()],
+        ]
+    )
+    _, _, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
+    assert text == "PSG won the final. They beat Inter 2-1 in Budapest."
+
+
 async def test_second_failure_drops_the_sentence_and_says_so() -> None:
     p = FakeProvider(
         rounds=[
