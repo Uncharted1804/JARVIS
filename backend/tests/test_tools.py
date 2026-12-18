@@ -663,3 +663,68 @@ def test_tts_never_speaks_urls_or_source_lists() -> None:
 
 def test_tts_sources_word_mid_sentence_is_still_spoken() -> None:
     assert _speak("Their sources say it's real.") == ["Their sources say it's real."]
+
+
+def test_ddgs_rows_without_http_urls_are_dropped(monkeypatch) -> None:
+    import ddgs
+
+    from jarvis.tools.web import DdgsSearch
+
+    class _DDGS:
+        def __init__(self, **kw) -> None:
+            pass
+
+        def text(self, query, **kw):
+            return [
+                {"title": "ok", "href": "https://a.test/x", "body": "s"},
+                {"title": "rel", "href": "//r.test/l/?u=abc", "body": "s"},
+                {"title": "none", "body": "s"},
+            ]
+
+    monkeypatch.setattr(ddgs, "DDGS", _DDGS)
+    rows = DdgsSearch()._search_sync("q", 5)
+    assert [r["url"] for r in rows] == ["https://a.test/x"]
+
+
+async def test_ddgs_merges_news_and_web_results(monkeypatch) -> None:
+    import ddgs
+    from ddgs.exceptions import DDGSException
+
+    from jarvis.tools.web import DdgsSearch
+
+    class _DDGS:
+        def __init__(self, **kw) -> None:
+            pass
+
+        def news(self, query, **kw):
+            return [
+                {
+                    "title": "N1",
+                    "url": "https://n.test/1",
+                    "body": "b",
+                    "source": "Polygon",
+                    "date": "2026-12-15T10:00:00+00:00",
+                },
+                {"title": "dup", "url": "https://w.test/1", "body": "b"},
+            ]
+
+        def text(self, query, **kw):
+            return [
+                {"title": "W1", "href": "https://w.test/1", "body": "b"},
+                {"title": "W2", "href": "https://w.test/2", "body": "b"},
+            ]
+
+    monkeypatch.setattr(ddgs, "DDGS", _DDGS)
+    rows = await DdgsSearch().search("q", 5)
+    assert [r["url"] for r in rows] == ["https://n.test/1", "https://w.test/1", "https://w.test/2"]
+    assert rows[0]["source"] == "Polygon" and rows[0]["date"] == "2026-12-15"
+    tool = WebSearchTool(DdgsSearch())
+    r = await tool.run(tool.params(query="q"), TurnContext("s"))
+    assert "1. N1 (Polygon, 2026-12-15)" in r.content
+
+    class _Broken(_DDGS):
+        def news(self, query, **kw):
+            raise DDGSException("No results found.")
+
+    monkeypatch.setattr(ddgs, "DDGS", _Broken)
+    assert len(await DdgsSearch().search("q", 5)) == 2  # one side empty: the other still counts

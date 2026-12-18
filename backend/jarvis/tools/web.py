@@ -57,7 +57,12 @@ class SearchProvider(Protocol):
 
 
 class DdgsSearch:
-    """Metasearch through the `ddgs` library (MIT). Queries go to public search engines."""
+    """Metasearch through the `ddgs` library (MIT). Queries go to public search engines.
+
+    Runs ddgs's web and news searches in parallel and interleaves them: single engines
+    often return nothing or only relative redirect links, and news results carry the
+    publication and date the model can credit (measured: ADR-0009).
+    """
 
     name = "ddgs"
 
@@ -65,12 +70,12 @@ class DdgsSearch:
         self.region = region
         self.timeout_s = timeout_s
 
-    def _search_sync(self, query: str, max_results: int) -> list[dict[str, str]]:
+    def _query(self, kind: str, query: str, max_results: int) -> list[dict[str, str]]:
         from ddgs import DDGS
         from ddgs.exceptions import DDGSException, RatelimitException, TimeoutException
 
         try:
-            rows = DDGS(timeout=int(self.timeout_s)).text(
+            rows = getattr(DDGS(timeout=int(self.timeout_s)), kind)(
                 query, region=self.region, safesearch="moderate", max_results=max_results
             )
         except RatelimitException as e:
@@ -81,23 +86,53 @@ class DdgsSearch:
             if "no results" in str(e).lower():
                 return []
             raise SearchError("the search failed") from e
-        return [
-            {
-                "title": str(r.get("title") or ""),
-                "url": str(r.get("href") or r.get("url") or ""),
-                "snippet": str(r.get("body") or ""),
-            }
-            for r in rows
-            if r.get("href") or r.get("url")
-        ]
+        out = []
+        for r in rows:
+            url = str(r.get("href") or r.get("url") or "")
+            # Engines sometimes return relative or scheme-less redirect links: drop them.
+            if not url.lower().startswith(("http://", "https://")) or len(url) > 2000:
+                continue
+            out.append(
+                {
+                    "title": str(r.get("title") or ""),
+                    "url": url,
+                    "snippet": str(r.get("body") or ""),
+                    "source": str(r.get("source") or ""),
+                    "date": str(r.get("date") or "")[:10],
+                }
+            )
+        return out
+
+    def _search_sync(self, query: str, max_results: int) -> list[dict[str, str]]:
+        return self._query("text", query, max_results)
 
     async def search(self, query: str, max_results: int) -> list[dict[str, str]]:
+        jobs = [
+            asyncio.to_thread(self._query, kind, query, max_results) for kind in ("news", "text")
+        ]
         try:
-            return await asyncio.wait_for(
-                asyncio.to_thread(self._search_sync, query, max_results), self.timeout_s
+            results = await asyncio.wait_for(
+                asyncio.gather(*jobs, return_exceptions=True), self.timeout_s
             )
         except TimeoutError as e:
             raise SearchError("the search timed out") from e
+        lists = [r for r in results if isinstance(r, list)]
+        if not lists:
+            err = next(r for r in results if isinstance(r, BaseException))
+            raise err if isinstance(err, SearchError) else SearchError("the search failed")
+        return interleave(lists, max_results)
+
+
+def interleave(lists: list[list[dict[str, str]]], limit: int) -> list[dict[str, str]]:
+    """Round-robin merge with duplicate URLs removed."""
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for i in range(max((len(x) for x in lists), default=0)):
+        for rows in lists:
+            if i < len(rows) and rows[i]["url"] not in seen:
+                seen.add(rows[i]["url"])
+                out.append(rows[i])
+    return out[:limit]
 
 
 class SearchArgs(BaseModel):
@@ -137,7 +172,9 @@ class WebSearchTool:
             )
         lines = []
         for i, r in enumerate(rows, 1):
-            lines.append(f"{i}. {r['title']}\n   {r['url']}\n   {r['snippet']}")
+            by = ", ".join(x for x in (r.get("source"), r.get("date")) if x)
+            head = f"{r['title']} ({by})" if by else r["title"]
+            lines.append(f"{i}. {head}\n   {r['url']}\n   {r['snippet']}")
         return ToolResult(
             content=truncate("\n".join(lines), self.max_chars),
             sources=tuple(Source(r["title"] or _domain(r["url"]), r["url"]) for r in rows),
@@ -156,6 +193,10 @@ class FetchArgs(BaseModel):
 
 def extract_text(html: str, url: str) -> tuple[str, str]:
     """Main text and title of a page (trafilatura, Apache-2.0)."""
+    import warnings
+
+    # trafilatura imports urllib3's optional SOCKS module; harmless, JARVIS uses no proxy.
+    warnings.filterwarnings("ignore", message="SOCKS support in urllib3")
     import trafilatura
 
     doc = trafilatura.bare_extraction(
