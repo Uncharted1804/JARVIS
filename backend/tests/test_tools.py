@@ -948,3 +948,18 @@ def test_skip_domains_config_is_validated() -> None:
     ]
     with pytest.raises(ValueError):
         WebToolsConfig(read_skip_domains=["http://x.com/"])
+
+
+async def test_think_only_on_the_turn_after_tool_results() -> None:
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("c1", "get_time", {}), _done("tool_use")],
+            [TextDelta("It's two."), _done()],
+        ]
+    )
+    await _run(Agent(p, _executor(GetTimeTool()), think_after_tools=True), TurnContext("s"))
+    assert p.think_seen == [None, True]
+
+    p = FakeProvider(rounds=[[TextDelta("391."), _done()]])
+    await _run(Agent(p, _executor(GetTimeTool()), think_after_tools=True), TurnContext("s"))
+    assert p.think_seen == [None]  # no tools used: no thinking

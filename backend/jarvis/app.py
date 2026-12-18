@@ -405,6 +405,7 @@ def create_app(
             executor if registry.enabled else None,
             max_rounds=settings.tools.max_rounds,
             max_chars=settings.tools.web.max_chars,
+            think_after_tools=settings.tools.think_after_tools,
         )
         gen = agent.run(list(s.messages), ctx)
         try:

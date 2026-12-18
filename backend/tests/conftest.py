@@ -50,6 +50,7 @@ class FakeProvider:
         self.events = events
         self.calls: list[list[Message]] = []
         self.tools_seen: list[list[dict] | None] = []
+        self.think_seen: list[bool | None] = []
         # Scripted tool rounds: each stream_chat call plays the next list of events.
         self.rounds = list(rounds) if rounds is not None else None
         self.has_credential = True
@@ -67,10 +68,16 @@ class FakeProvider:
         )
 
     async def stream_chat(
-        self, messages: list[Message], *, cancel: asyncio.Event, tools: list[dict] | None = None
+        self,
+        messages: list[Message],
+        *,
+        cancel: asyncio.Event,
+        tools: list[dict] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[BrainEvent]:
         self.calls.append(list(messages))
         self.tools_seen.append(tools)
+        self.think_seen.append(think)
         if self.rounds is not None:
             events = self.rounds.pop(0) if self.rounds else [TextDelta("(no more script)")]
             for ev in events:

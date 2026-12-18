@@ -395,3 +395,39 @@ async def test_every_request_carries_the_current_date_after_the_fixed_prefix() -
         "role": "system",
         "content": "Current date and time: Friday 18 December 2026, 14:03, IST (UTC+05:30).",
     }
+
+
+async def test_think_override_per_turn_and_thinking_text_is_dropped() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        lines = [
+            {
+                "model": "qwen3:8b",
+                "done": False,
+                "message": {"role": "assistant", "content": "", "thinking": "secret plan"},
+            },
+            {
+                "model": "qwen3:8b",
+                "done": False,
+                "message": {"role": "assistant", "content": "Answer."},
+            },
+            {
+                "model": "qwen3:8b",
+                "done": True,
+                "done_reason": "stop",
+                "message": {"role": "assistant", "content": ""},
+            },
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines))
+
+    p = _provider(handler)
+    events = [
+        ev
+        async for ev in p.stream_chat(
+            [{"role": "user", "content": "q"}], cancel=asyncio.Event(), think=True
+        )
+    ]
+    assert seen["body"]["think"] is True
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["Answer."]

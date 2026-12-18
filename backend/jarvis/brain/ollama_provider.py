@@ -197,6 +197,7 @@ class OllamaProvider:
         *,
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[BrainEvent]:
         stream: AsyncIterator[ollama.ChatResponse] | None = None
         final: ollama.ChatResponse | None = None
@@ -207,14 +208,15 @@ class OllamaProvider:
                 messages=self._messages(messages, tools),
                 tools=tools or None,
                 stream=True,
-                think=self.think,
+                think=self.think if think is None else think,
                 keep_alive=self.keep_alive,
                 options={"num_ctx": self.num_ctx},
             )
             async for part in stream:
                 if cancel.is_set():
                     return
-                # Thinking text (only when think=true) is never shown as the answer.
+                # Thinking arrives in message.thinking (think=true) and is dropped here:
+                # never shown, spoken or stored.
                 text = part.message.content if part.message else None
                 if text:
                     yield TextDelta(text)

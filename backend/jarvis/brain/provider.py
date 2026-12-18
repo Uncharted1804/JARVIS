@@ -105,8 +105,12 @@ class LLMProvider(Protocol):
         *,
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[BrainEvent]:
         """Stream one assistant turn. Must stop promptly once ``cancel`` is set.
+
+        ``think`` overrides the provider's thinking setting for this turn (None = its
+        default); thinking text is never yielded as TextDelta.
 
         With ``tools``, the model may yield ToolCall events and end with
         ``Done(stop_reason="tool_use")``."""

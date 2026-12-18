@@ -197,6 +197,7 @@ class ClaudeProvider:
         *,
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
+        think: bool | None = None,  # ignored: the dormant provider uses its own effort setting
     ) -> AsyncIterator[BrainEvent]:
         if tools and not ClaudeProvider._warned_tools:
             # Dormant provider (ADR-0005): tool mapping is not built; it answers without.

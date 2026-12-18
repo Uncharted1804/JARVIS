@@ -89,11 +89,13 @@ class Agent:
         *,
         max_rounds: int = 4,
         max_chars: int = 6000,
+        think_after_tools: bool = False,
     ) -> None:
         self.provider = provider
         self.executor = executor
         self.max_rounds = max_rounds
         self.max_chars = max_chars
+        self.think_after_tools = think_after_tools
         self.found: list[tuple[str, Source]] = []
 
     def _tool_message(self, call: ToolCall, content: str) -> Message:
@@ -114,8 +116,11 @@ class Agent:
             calls: list[ToolCall] = []
             text: list[str] = []
             done: Done | None = None
+            # Think only on a turn that answers from tool results (rounds > 0); the tool
+            # decision and plain replies keep the provider's default (fast).
+            think = True if self.think_after_tools and rounds else None
             async for ev in self.provider.stream_chat(
-                msgs, cancel=ctx.cancel, tools=None if last else schemas
+                msgs, cancel=ctx.cancel, tools=None if last else schemas, think=think
             ):
                 if isinstance(ev, TextDelta):
                     if separate and ev.text and not ev.text[0].isspace():
