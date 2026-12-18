@@ -134,14 +134,19 @@ def test_l2_denied_does_not_run(make_client, settings) -> None:
     )
     assert opened == []
     assert next(m for m in msgs if m["type"] == "tool_finished")["decision"] == "denied"
-    assert "The user said no" in p.calls[1][-1]["content"]
+    # The turn ends with a fixed line: the model (scripted here to say "Opened.") isn't
+    # asked again, so it can't claim the page opened.
+    assert len(p.calls) == 1
+    assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta") == "Okay, I've left it."
 
 
 def test_approval_timeout_is_deny(make_client, settings) -> None:
     settings.permissions = PermissionsConfig.model_construct(approval_timeout_s=0.2)
-    _, msgs, opened, _ = _approval_turn(make_client, settings, lambda ws, r: None)
+    _, msgs, opened, p = _approval_turn(make_client, settings, lambda ws, r: None)
     assert opened == []
     assert next(m for m in msgs if m["type"] == "tool_finished")["decision"] == "timeout"
+    shown = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+    assert shown == "No answer, so I've left it." and len(p.calls) == 1
 
 
 def test_unknown_or_foreign_approval_ids_are_ignored_and_audited(make_client, settings) -> None:

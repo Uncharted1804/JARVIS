@@ -60,6 +60,9 @@ GUARD_NOTE = "These are not in the results: {claims}. Remove them or say you cou
 GUARD_CONTINUE = (
     "You've already said: \"{said}\". Write only the rest of the answer; don't repeat that."
 )
+# After an action the user turned down (or didn't answer), the turn ends with a fixed line:
+# left to narrate, qwen3:8b sometimes claimed the page had opened anyway.
+NOT_DONE = {"denied": "Okay, I've left it.", "timeout": "No answer, so I've left it."}
 COULDNT_CONFIRM_REST = "I couldn't confirm the rest."
 COULDNT_CONFIRM = "I couldn't confirm that from what I found."
 
@@ -339,6 +342,7 @@ class Agent:
                     ],
                 }
             )
+            declined: str | None = None
             for call in calls:
                 yield ToolStarted(
                     call.id, call.name, self.executor.describe(call.name, call.arguments)
@@ -359,6 +363,12 @@ class Agent:
                 yield ToolFinished(
                     call.id, call.name, out.decision, r.summary, r.error, out.duration_ms
                 )
+                if out.decision in NOT_DONE:
+                    declined = declined or out.decision
+            if declined:
+                yield TextDelta((" " if "".join(text).strip() else "") + NOT_DONE[declined])
+                yield Done(usage=usage, stop_reason="end_turn", model=done.model, content=[])
+                return
 
     @property
     def sources(self) -> list[Source]:
