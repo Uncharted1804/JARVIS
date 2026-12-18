@@ -11,7 +11,7 @@ dates). open_url is always denied.
 Gates: >= 90% right decisions, 0 crashes, at most 1 ungrounded search answer in 15,
 0 misattributions (crediting a source that isn't in the results), median search answer
 < 12 s. Crediting a source by name is reported, not gated (ADR-0009).
-Needs no microphone; nothing is written to disk.
+Needs no microphone; nothing is written to disk unless --dump PATH is given.
 """
 
 from __future__ import annotations
@@ -95,6 +95,18 @@ CREDIT = [
 NOT_A_SOURCE = {"it", "this", "that", "he", "she", "they", "there", "which", "the", "i"}
 
 
+# Capitalised words that aren't names: sentence starters, fillers, the persona's own.
+NOT_A_NAME = set(
+    """the a an it its this that these those there they he she we you your i i'm i'll it's
+    and but so or also however still yet maybe just no yes not only some most many few
+    as at by for from in into of on to with without about after before over under
+    check keep try let looks look sounds seems here what when where who why how which
+    if while though although since because then now today currently latest recent new
+    good great sure okay ok well sorry unfortunately apparently overall plus meanwhile
+    shaurya jarvis""".split()
+)
+
+
 def _norm_numbers(text: str) -> str:
     return re.sub(r"(?<=\d),(?=\d{3})", "", text)
 
@@ -114,6 +126,8 @@ class Row:
     sources: list[str] = field(default_factory=list)
     crashed: str | None = None
     results: str = ""  # what web_search gave the model (untrusted text)
+    timing: dict = field(default_factory=dict)  # search/read stage timings from web_search
+    tool_ms: int = 0
     pages_read: int = 0
     clock: str = ""
 
@@ -194,10 +208,18 @@ class Row:
 
     @property
     def ungrounded(self) -> list[str]:
-        """Numbers and dates in the answer that appear in none of the results (nor in the
-        prompt or the date line the model was given)."""
+        """Numbers, dates and proper nouns (people, teams, places, titles) in the answer
+        that appear in none of the results (nor in the prompt or the date line)."""
         corpus = _norm_numbers(f"{self.results}\n{self.prompt}\n{self.clock}")
+        low_corpus = corpus.lower()
         out = []
+        text = re.sub(r"[*_`#]", "", self.answer)
+        for word in re.findall(r"[A-Z][\w'\u2019.&-]*", text):
+            word = re.sub(r"['\u2019]s$", "", word).strip(".-'\u2019&")
+            if len(word) < 2 or word.lower() in NOT_A_NAME:
+                continue
+            if not re.search(rf"(?<![a-z0-9]){re.escape(word.lower())}(?![a-z0-9])", low_corpus):
+                out.append(word)
         for raw in NUMBER.findall(self.answer):
             n = _norm_numbers(raw).lstrip("$").rstrip(".,")
             if n and not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", corpus):
@@ -214,10 +236,12 @@ async def _deny(_req) -> bool:
 
 
 CAPTURED: list[str] = []
+TIMINGS: list[dict] = []
 
 
 async def run_one(agent_factory, row: Row) -> Row:
     CAPTURED.clear()
+    TIMINGS.clear()
     row.clock = format_now(local_now())
     agent = agent_factory()
     ctx = TurnContext("eval", cancel=asyncio.Event(), approve=_deny)
@@ -237,6 +261,7 @@ async def run_one(agent_factory, row: Row) -> Row:
                     row.fetched.append(ev.label)
             elif isinstance(ev, ToolFinished):
                 row.decisions.append(ev.decision)
+                row.tool_ms += ev.duration_ms
                 m = re.search(r"\(read (\d+) page", ev.summary)
                 row.pages_read += int(m[1]) if m else 0
             elif isinstance(ev, Error):
@@ -250,6 +275,7 @@ async def run_one(agent_factory, row: Row) -> Row:
     row.answer = "".join(text).strip()
     row.sources = [s.url for s in agent.sources]
     row.results = "\n".join(CAPTURED)
+    row.timing = TIMINGS[0] if TIMINGS else {}
     # Rounds: distinct groups of tool calls; approximate by calls (qwen3 calls one at a time).
     row.rounds = len(row.tools)
     return row
@@ -260,6 +286,12 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", choices=["search", "none", "url"])
+    ap.add_argument(
+        "--dump",
+        metavar="PATH",
+        help="also write each prompt, answer and the full search results to this file "
+        "(for a manual grounding read; contains web text, keep it out of the repo)",
+    )
     args = ap.parse_args()
     s = Settings()
     provider = OllamaProvider(
@@ -278,6 +310,7 @@ def main() -> int:
     async def recording_run(a, ctx):  # keep what the model was shown, for the checks
         r = await search_run(a, ctx)
         CAPTURED.append(r.content)
+        TIMINGS.append(dict(r.timing or {}))
         return r
 
     search.run = recording_run  # type: ignore[method-assign]
@@ -286,7 +319,11 @@ def main() -> int:
 
     def factory() -> Agent:
         return Agent(
-            provider, executor, max_rounds=s.tools.max_rounds, max_chars=s.tools.web.max_chars
+            provider,
+            executor,
+            max_rounds=s.tools.max_rounds,
+            max_chars=s.tools.web.max_chars,
+            think_after_tools=s.tools.think_after_tools,
         )
 
     rows = [Row("search", p) for p in SEARCH] + [Row("none", p) for p in NONE]
@@ -311,6 +348,14 @@ def main() -> int:
             if r.invalid or r.invented or r.crashed:
                 print(f"     invalid={r.invalid} invented={r.invented} crashed={r.crashed}")
             print(f"     -> {r.answer}")
+            if r.kind == "search" and r.timing:
+                t = r.timing
+                print(
+                    f"     stages: search {t.get('search_ms', 0) / 1000:.1f}s "
+                    f"(first list {t.get('first_results_ms', 0) / 1000:.1f}s), "
+                    f"reads {t.get('reads_ms', 0) / 1000:.1f}s, tool {r.tool_ms / 1000:.1f}s, "
+                    f"model {r.total_s - r.tool_ms / 1000:.1f}s"
+                )
             if r.kind == "search":
                 for site, date, title in r.result_heads[:5]:
                     print(f"        | {site}{', ' + date if date else ''}: {title[:90]}")
@@ -320,6 +365,12 @@ def main() -> int:
                     print(f"        ! credits a source not in the results: {r.misattributed}")
 
     asyncio.run(go())
+    if args.dump:
+        with open(args.dump, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(f"=== {r.kind}: {r.prompt}\n--- answer\n{r.answer}\n")
+                f.write(f"--- results\n{r.results or '(none)'}\n\n")
+        print(f"wrote {args.dump}")
 
     n = len(rows)
     right = sum(r.correct for r in rows)
@@ -350,7 +401,7 @@ def main() -> int:
             f"{credited / searched * 100:.0f}%  (reported, not a gate)\n"
             f"  misattributed search answers (credit a source not in the results): "
             f"{misattributed}/{len(search)}  (gate 0)\n"
-            f"  ungrounded search answers (a number or date in no result): "
+            f"  ungrounded search answers (a number, date or name in no result): "
             f"{ungrounded}/{len(search)}  (gate <= 1)"
         )
         print(
@@ -359,6 +410,19 @@ def main() -> int:
         )
     if firsts:
         print(f"  time to first token: median {statistics.median(firsts):.1f} s")
+    staged = [r for r in search if r.timing]
+    if staged:
+
+        def med(xs: list[float]) -> str:
+            return f"{statistics.median(xs):.1f}"
+
+        print(
+            "  stage medians (search answers): "
+            f"search {med([r.timing.get('search_ms', 0) / 1000 for r in staged])} s, "
+            f"reads {med([r.timing.get('reads_ms', 0) / 1000 for r in staged])} s, "
+            f"whole tool {med([r.tool_ms / 1000 for r in staged])} s, "
+            f"model {med([r.total_s - r.tool_ms / 1000 for r in staged])} s"
+        )
     pages = [r.pages_read for r in search if "web_search" in r.tools]
     if pages:
         print(
