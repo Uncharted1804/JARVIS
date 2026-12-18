@@ -31,7 +31,8 @@ import traceback
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from jarvis.brain.agent import Agent, ToolFinished, ToolStarted
+from jarvis.brain.agent import Agent, GroundingStats, ToolFinished, ToolStarted
+from jarvis.brain.grounding import NOT_A_NAME, Evidence, unsupported
 from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
 from jarvis.clock import format_now, local_now
@@ -84,7 +85,6 @@ NOT_FOUND = re.compile(
 # Results header lines: "[1] Polygon, 2026-12-15: Dune: Part Three trailer ..."
 RESULT_LINE = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
 URL_IN = re.compile(r"https?://([^/\s]+)")
-NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*(?P<k>[kK]\b)?")
 
 
 # Phrases that credit someone as the source: "according to X", "as per X", "X says".
@@ -100,23 +100,6 @@ CREDIT = [
     ),
 ]
 NOT_A_SOURCE = {"it", "this", "that", "he", "she", "they", "there", "which", "the", "i"}
-
-
-# Capitalised words that aren't names: sentence starters, fillers, the persona's own.
-NOT_A_NAME = set(
-    """the a an it its this that these those there they he she we you your i i'm i'll it's
-    and but so or also however still yet maybe just no yes not only some most many few
-    as at by for from in into of on to with without about after before over under
-    check keep try let looks look sounds seems here what when where who why how which
-    if while though although since because then now today currently latest recent new
-    good great sure okay ok well sorry unfortunately apparently overall plus meanwhile
-    shaurya jarvis both note notes source sources mostly stay either neither each every
-    all any none other another such more less much very really quite""".split()
-)
-
-
-def _norm_numbers(text: str) -> str:
-    return re.sub(r"(?<=\d),(?=\d{3})", "", text)
 
 
 @dataclass
@@ -138,6 +121,7 @@ class Row:
     tool_ms: int = 0
     pages_read: int = 0
     clock: str = ""
+    guard: GroundingStats = field(default_factory=GroundingStats)
 
     @property
     def correct(self) -> bool:
@@ -224,47 +208,10 @@ class Row:
 
     @property
     def ungrounded(self) -> list[str]:
-        """Numbers, dates and proper nouns (people, teams, places, titles) in the answer
-        that appear in none of the results (nor in the prompt or the date line).
-
-        Names: capitalised words that are not the first word of a sentence, list item or
-        clause after a colon, and not common words; hyphenated words are checked part by
-        part ("AI-driven" -> "AI")."""
-        corpus = _norm_numbers(f"{self.results}\n{self.prompt}\n{self.clock}")
-        low_corpus = corpus.lower()
-        out: list[str] = []
-        text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", self.answer)  # markdown links
-        text = re.sub(r"https?://\S+", "", text)
-        text = re.sub(r"[*_`#]", "", text)
-        for sentence in re.split(r"(?<=[.!?:;])\s+|\n+", text):
-            sentence = re.sub(r"^\s*(?:[-\u2022+>]|\d+[.)])\s+", "", sentence)
-            words = re.findall(r"[A-Za-z][\w'\u2019.&-]*", sentence)
-            for j, word in enumerate(words):
-                for part in word.split("-"):
-                    part = re.sub(r"['\u2019]s$", "", part).strip(".'\u2019&")
-                    if j == 0 or len(part) < 2 or not part[0].isupper():
-                        continue
-                    if part.lower() in NOT_A_NAME:
-                        continue
-                    pat = rf"(?<![a-z0-9]){re.escape(part.lower())}(?![a-z0-9])"
-                    in_host = len(part) >= 4 and any(  # "Guardian" in theguardian.com
-                        part.lower() in h.lower() for h in URL_IN.findall(self.results)
-                    )
-                    if not (re.search(pat, low_corpus) or in_host):
-                        out.append(part)
-        for m in NUMBER.finditer(self.answer):
-            raw = m.group()
-            n = _norm_numbers(raw).lstrip("$").rstrip(".,kK")
-            if not n:
-                continue
-            if m.group("k"):  # "$45k" -> 45000
-                try:
-                    n = str(round(float(n) * 1000))
-                except ValueError:
-                    pass
-            if not re.search(rf"(?<![\d.]){re.escape(n)}(?!\d)", corpus):
-                out.append(raw)
-        return out
+        """Numbers, dates and proper names in the answer that appear in none of the results
+        (nor in the prompt or the date line): the grounding guard's own check, run on the
+        whole answer as released. The manual read is the gate; this is a pointer for it."""
+        return unsupported(self.answer, Evidence(self.results, self.prompt, self.clock))
 
     @property
     def found_nothing(self) -> bool:
@@ -359,6 +306,7 @@ async def run_one(agent_factory, row: Row) -> Row:
     row.total_s = time.monotonic() - t0
     row.answer = "".join(text).strip()
     row.sources = [s.url for s in agent.sources]
+    row.guard = agent.grounding
     row.results = "\n".join(CAPTURED)
     row.timing = TIMINGS[0] if TIMINGS else {}
     # Rounds: distinct groups of tool calls; approximate by calls (qwen3 calls one at a time).
@@ -389,10 +337,17 @@ def main() -> int:
         help="keep the configured Whisper model loaded on this device during the run, as the "
         "Bridge does with voice on (for VRAM and CPU-offload measurements)",
     )
+    ap.add_argument(
+        "--guard",
+        choices=["off", "on"],
+        help="the grounding guard on web answers (default: tools.grounding_guard)",
+    )
     args = ap.parse_args()
     s = Settings()
     if args.model:
         s.llm.model = args.model
+    if args.guard:
+        s.tools.grounding_guard = args.guard == "on"
     if args.think:
         s.tools.think_after_tools = args.think == "on"
     stt = None
@@ -439,6 +394,7 @@ def main() -> int:
             max_rounds=s.tools.max_rounds,
             max_chars=s.tools.web.max_chars,
             think_after_tools=s.tools.think_after_tools,
+            grounding_guard=s.tools.grounding_guard,
         )
 
     rows = [Row("search", p) for p in SEARCH] + [Row("none", p) for p in NONE]
@@ -480,6 +436,16 @@ def main() -> int:
                     print(f"        | {site}{', ' + date if date else ''}: {title[:90]}")
                 if r.ungrounded:
                     print(f"        ! not in any result: {', '.join(r.ungrounded)}")
+                g = r.guard
+                if g.active:
+                    print(
+                        f"        guard: held first sentence {g.hold_ms / 1000:.1f}s"
+                        + (
+                            f"; TRIGGERED, retry {g.retry_ms / 1000:.1f}s, dropped {g.dropped}"
+                            if g.triggered
+                            else ""
+                        )
+                    )
                 if r.misattributed:
                     print(f"        ! credits a source not in the results: {r.misattributed}")
 
@@ -555,6 +521,23 @@ def main() -> int:
             f"  pages read per search: {sum(p >= 2 for p in pages)}/{len(pages)} read 2, "
             f"{sum(p == 1 for p in pages)} read 1, {sum(p == 0 for p in pages)} read none"
         )
+    guarded = [r for r in search if r.guard.active]
+    if guarded:
+        hit = [r for r in guarded if r.guard.triggered]
+        clean = [r for r in guarded if not r.guard.triggered]
+        line = (
+            f"  grounding guard: triggered on {len(hit)}/{len(guarded)} web answers, "
+            f"{sum(r.guard.dropped > 0 for r in hit)} dropped a sentence; first sentence held "
+            f"median {statistics.median(r.guard.hold_ms for r in guarded) / 1000:.1f} s"
+        )
+        if hit:
+            line += (
+                f"; retry median {statistics.median(r.guard.retry_ms for r in hit) / 1000:.1f}"
+                f" s; total median {statistics.median(r.total_s for r in hit):.1f} s triggered"
+            )
+            if clean:
+                line += f" vs {statistics.median(r.total_s for r in clean):.1f} s not"
+        print(line)
     rounds = [r.rounds for r in rows if r.tools]
     if rounds:
         print(
