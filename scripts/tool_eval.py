@@ -88,7 +88,9 @@ NUMBER = re.compile(r"(?<![\w.])\$?\d[\d,]*(?:\.\d+)*(?P<k>[kK]\b)?")
 
 
 # Phrases that credit someone as the source: "according to X", "as per X", "X says".
-_NAME = r"((?:[A-Z][\w.&'\u2019-]*)(?:\s+(?:of\s+)?[A-Z][\w.&'\u2019-]*)*)"
+# A name: capitalised words; a dot only inside a word ("Python.org"), never "AI. Next".
+_WORD = r"[A-Z][\w&'\u2019-]*(?:\.[\w&'\u2019-]+)*"
+_NAME = rf"((?:{_WORD})(?:\s+(?:of\s+)?{_WORD})*)"
 CREDIT = [
     # "according to Polygon", "according to the latest update from Rockstar Games"
     re.compile(rf"\b[Aa]ccording to (?:[a-z][\w ]{{0,40}}? from )?(?:the |a )?{_NAME}"),
@@ -194,7 +196,7 @@ class Row:
             for m in pat.finditer(self.answer):
                 name = re.sub(r"^The\s+", "", m[1]).rstrip(".")
                 name = re.sub(r"['\u2019]s$", "", name)
-                if name.lower() not in NOT_A_SOURCE:
+                if name.lower() not in NOT_A_SOURCE and name.lower() not in NOT_A_NAME:
                     out.append(name)
         return out
 
@@ -237,7 +239,10 @@ class Row:
                     if part.lower() in NOT_A_NAME:
                         continue
                     pat = rf"(?<![a-z0-9]){re.escape(part.lower())}(?![a-z0-9])"
-                    if not re.search(pat, low_corpus):
+                    in_host = len(part) >= 4 and any(  # "Guardian" in theguardian.com
+                        part.lower() in h.lower() for h in URL_IN.findall(self.results)
+                    )
+                    if not (re.search(pat, low_corpus) or in_host):
                         out.append(part)
         for m in NUMBER.finditer(self.answer):
             raw = m.group()
