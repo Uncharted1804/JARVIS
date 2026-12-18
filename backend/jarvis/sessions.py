@@ -45,19 +45,31 @@ def estimate_tokens(messages: list[Message]) -> int:
     return total
 
 
+TOOL_RESULT_OMITTED = "[earlier tool result omitted to fit the context window]"
+
+
 def fit_context(messages: list[Message], budget_tokens: int) -> list[Message]:
     """Drop the oldest turns of the conversation until it fits ``budget_tokens``.
 
     Only the conversation is trimmed: the system prompt and style examples are sent
-    separately and are never dropped. The latest message is always kept, and the
-    result still starts with a ``user`` message.
+    separately and are never dropped. The current turn (the last user message and any
+    tool exchange after it) is always kept; if it alone is too big, its oldest tool
+    results are replaced by a short note. The result still starts with a ``user`` message.
     """
     msgs = list(messages)
-    while len(msgs) > 1 and estimate_tokens(msgs) > budget_tokens:
-        msgs.pop(0)
-        while len(msgs) > 1 and msgs[0]["role"] != "user":
-            msgs.pop(0)
-    return msgs
+    last_user = max((i for i, m in enumerate(msgs) if m["role"] == "user"), default=0)
+    turn = msgs[last_user:]
+    history = msgs[:last_user]
+    while history and estimate_tokens(history + turn) > budget_tokens:
+        history.pop(0)
+        while history and history[0]["role"] != "user":
+            history.pop(0)
+    tool_idx = [i for i, m in enumerate(turn) if m["role"] == "tool"]
+    for i in tool_idx[:-1]:  # never the newest result
+        if estimate_tokens(history + turn) <= budget_tokens:
+            break
+        turn[i] = {**turn[i], "content": TOOL_RESULT_OMITTED}
+    return history + turn
 
 
 @dataclass

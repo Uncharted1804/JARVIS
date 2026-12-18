@@ -305,3 +305,77 @@ def test_factory_claude() -> None:
     else:
         p = make_provider(s)
         assert p.name == "claude" and p.paid is True
+
+
+# ---- tool calling (Phase 3a) -------------------------------------------------------------
+
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+]
+
+
+async def test_tool_calls_stream_as_events_and_end_with_tool_use() -> None:
+    chunks = [
+        {
+            "model": "qwen3:8b",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "web_search", "arguments": {"query": "dune 3"}}}
+                ],
+            },
+            "done": False,
+        },
+        *_chunks([]),
+    ]
+    seen: dict = {}
+    p = _provider(_stream_handler(chunks, seen))
+    evs = [
+        ev
+        async for ev in p.stream_chat(
+            [{"role": "user", "content": "any dune 3 leaks?"}], cancel=asyncio.Event(), tools=_TOOLS
+        )
+    ]
+    from jarvis.brain.provider import ToolCall
+
+    calls = [e for e in evs if isinstance(e, ToolCall)]
+    assert len(calls) == 1 and calls[0].name == "web_search"
+    assert calls[0].arguments == {"query": "dune 3"} and calls[0].id.startswith("call_")
+    assert isinstance(evs[-1], Done) and evs[-1].stop_reason == "tool_use"
+    assert seen["body"]["tools"] == _TOOLS
+
+
+async def test_tool_exchange_is_sent_in_ollama_shape() -> None:
+    seen: dict = {}
+    p = _provider(_stream_handler(_chunks(["Variety says so."]), seen))
+    history = [
+        {"role": "user", "content": "any dune 3 leaks?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "web_search", "arguments": {"query": "dune 3"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "web_search", "content": "1. Leak"},
+    ]
+    evs = [ev async for ev in p.stream_chat(history, cancel=asyncio.Event(), tools=_TOOLS)]
+    assert evs[-1].stop_reason == "end_turn"
+    msgs = seen["body"]["messages"]
+    assert msgs[-2]["tool_calls"] == [
+        {"function": {"name": "web_search", "arguments": {"query": "dune 3"}}}
+    ]
+    assert msgs[-1] == {"role": "tool", "content": "1. Leak", "tool_name": "web_search"}
+
+
+async def test_no_tools_key_without_tools() -> None:
+    seen: dict = {}
+    p = _provider(_stream_handler(_chunks(["Hi."]), seen))
+    [ev async for ev in p.stream_chat([{"role": "user", "content": "hi"}], cancel=asyncio.Event())]
+    assert not seen["body"].get("tools")

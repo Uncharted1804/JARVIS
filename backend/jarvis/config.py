@@ -193,6 +193,38 @@ class LLMConfig(BaseModel):
         return self.provider == "claude"
 
 
+KNOWN_TOOLS = ("web_search", "web_fetch", "get_time", "open_url")
+
+
+class WebToolsConfig(BaseModel):
+    # Characters of a search result list / page text given to the model (per result).
+    max_chars: int = Field(default=6000, ge=500, le=50_000)
+    region: str = Field(default="us-en", pattern=r"^[a-z]{2}-[a-z]{2}$")  # ddgs region
+    search_timeout_s: float = Field(default=10.0, gt=0, le=60)
+    fetch_timeout_s: float = Field(default=10.0, gt=0, le=60)
+    max_download_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
+    max_redirects: int = Field(default=3, ge=0, le=10)
+
+
+class ToolsConfig(BaseModel):
+    enabled: list[str] = Field(default_factory=lambda: list(KNOWN_TOOLS))
+    max_rounds: int = Field(default=4, ge=1, le=10)  # tool rounds per user turn
+    web: WebToolsConfig = Field(default_factory=WebToolsConfig)
+
+    @field_validator("enabled")
+    @classmethod
+    def _known(cls, v: list[str]) -> list[str]:
+        unknown = sorted(set(v) - set(KNOWN_TOOLS))
+        if unknown:
+            raise ValueError(f"tools.enabled: unknown tools {unknown}; known: {KNOWN_TOOLS}")
+        return v
+
+
+class PermissionsConfig(BaseModel):
+    # L2 (approval) requests: no answer within this time = deny.
+    approval_timeout_s: float = Field(default=60.0, ge=5, le=600)
+
+
 class PersonaConfig(BaseModel):
     # Substituted for {user_name} in the system prompt and the style examples.
     user_name: str = Field(default="", max_length=60)
@@ -242,6 +274,8 @@ class Settings(BaseSettings):
     audit: AuditConfig = Field(default_factory=AuditConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     persona: PersonaConfig = Field(default_factory=PersonaConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
 
     @field_validator("host")
     @classmethod

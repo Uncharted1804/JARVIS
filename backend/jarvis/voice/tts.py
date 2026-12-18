@@ -40,6 +40,14 @@ _FENCE = re.compile(r"^\s*(```|~~~)")
 _TABLE_SEP = re.compile(r"^\s*\|?\s*:?-{2,}")
 _ABBREV = {"e.g", "i.e", "mr", "mrs", "ms", "dr", "vs", "etc", "st", "no", "approx", "fig"}
 _BOUNDARY = re.compile(r"[.!?…]+[\"'”’)\]]*(?=\s)")  # noqa: RUF001  (closing quotes)
+# A "Sources:" / "References:" line starts the source list: nothing after it is spoken
+# (the Face shows sources on screen).
+_SOURCES_HEAD = re.compile(
+    r"^\s*(?:[#>*_\-]+\s*)*(?:\*\*)?(?:sources?|references?|citations?|links?|read more)"
+    r"(?:\*\*)?\s*:",
+    re.IGNORECASE,
+)
+_URL = re.compile(r"\(?<?(?:https?://|www\.)[^\s<>()]*(?:\([^\s()]*\))?[^\s<>()]*>?\)?")
 
 
 def to_speakable(text: str) -> str:
@@ -47,7 +55,9 @@ def to_speakable(text: str) -> str:
     s = text
     s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", s)  # images -> alt text
     s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)  # links -> text
-    s = re.sub(r"https?://\S+", "a link", s)
+    s = _URL.sub("", s)  # bare URLs are never read aloud (sources are on screen)
+    s = re.sub(r"\(\s*\)|\[\s*\]", "", s)  # brackets left empty
+    s = re.sub(r"\s+([,.;:!?])", r"\1", s)
     s = re.sub(r"<[^>]+>", "", s)  # html tags
     s = re.sub(r"`([^`]*)`", r"\1", s)  # inline code -> its text
     s = re.sub(r"(\*\*|__)(.+?)\1", r"\2", s)  # bold
@@ -114,6 +124,7 @@ class SentenceChunker:
         self._in_code = False
         self._code_noted = False
         self._started = False  # anything emitted yet in this reply
+        self._in_sources = False  # past a "Sources:" line: stay silent
 
     def _split(self, text: str) -> tuple[list[str], int]:
         cut = 0 if self._started else _first_clause(text)
@@ -130,6 +141,11 @@ class SentenceChunker:
 
     def _finish_line(self, line: str) -> list[str]:
         done, self._done = self._done, 0
+        if self._in_sources:
+            return []
+        if not self._in_code and _SOURCES_HEAD.match(line):
+            self._in_sources = True
+            return []
         if _FENCE.match(line):
             self._in_code = not self._in_code
             if self._in_code and not self._code_noted:
@@ -145,8 +161,13 @@ class SentenceChunker:
 
     def _partial(self) -> list[str]:
         line = self._line
-        if self._in_code:
+        if self._in_code or self._in_sources:
             return []
+        if _SOURCES_HEAD.match(line):
+            self._in_sources = True
+            return []
+        if self._done == 0 and re.fullmatch(r"\s*(?:[#>*_\-]+\s*)*\**[A-Za-z ]{0,12}", line):
+            return []  # could still become "Sources:"; wait for more
         head = line.lstrip()
         if head.startswith(("`", "~")) and (len(head) < 3 or _FENCE.match(line)):
             return []  # may be a code fence; wait for the line to complete

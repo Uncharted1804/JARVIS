@@ -1,0 +1,102 @@
+"""Tool interface: what a tool is, what it returns, and the per-turn context it runs in."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from enum import StrEnum
+from typing import Any, ClassVar, Protocol
+
+from pydantic import BaseModel
+
+
+class Level(StrEnum):
+    """Permission level (SECURITY.md). Enforced by the permission engine, not the prompt."""
+
+    L1 = "L1"  # autonomous: read-only, no side effects on the machine
+    L2 = "L2"  # needs the user's approval in the Face, every time
+    L3 = "L3"  # restricted: always refused in Phase 3a
+
+
+@dataclass(frozen=True)
+class Source:
+    title: str
+    url: str
+
+    def as_dict(self) -> dict[str, str]:
+        return {"title": self.title, "url": self.url}
+
+
+@dataclass(frozen=True)
+class ToolResult:
+    content: str  # for the model
+    sources: tuple[Source, ...] = ()
+    # Content came from outside (the web): it is wrapped as <untrusted_content> for the
+    # model, and it taints the rest of the turn.
+    untrusted: bool = False
+    summary: str = ""  # short label for the UI, e.g. "Searched: dune 3 leaks"
+    error: bool = False
+    source_url: str | None = None  # what untrusted content came from (for the wrapper)
+
+    @classmethod
+    def fail(cls, message: str, summary: str = "") -> ToolResult:
+        return cls(content=f"Error: {message}", summary=summary or message, error=True)
+
+
+@dataclass(frozen=True)
+class ApprovalRequest:
+    id: str
+    session_id: str
+    tool: str
+    level: Level
+    args: dict[str, Any]
+    after_untrusted: bool
+    timeout_s: float
+
+
+# Asks the user; returns True (approve), False (deny). Timeouts/disconnects are False.
+Approver = Callable[[ApprovalRequest], Awaitable[bool]]
+
+
+async def _deny(_: ApprovalRequest) -> bool:
+    return False
+
+
+@dataclass
+class TurnContext:
+    """State for one user turn (all of its tool rounds)."""
+
+    session_id: str
+    cancel: asyncio.Event = field(default_factory=asyncio.Event)
+    approve: Approver = _deny
+    tainted: bool = False  # untrusted content has entered this turn
+    sources: list[Source] = field(default_factory=list)
+
+
+class Tool(Protocol):
+    name: ClassVar[str]
+    description: ClassVar[str]
+    params: ClassVar[type[BaseModel]]
+    level: ClassVar[Level]
+    timeout_s: float
+    network: ClassVar[str]  # for /capabilities: "none" | what it contacts
+    data_sent: ClassVar[str]  # for /capabilities: what leaves the laptop
+
+    def describe(self, args: BaseModel) -> str:
+        """Activity line for the UI, e.g. "Searching the web: dune 3 leaks"."""
+        ...
+
+    async def run(self, args: BaseModel, ctx: TurnContext) -> ToolResult: ...
+
+
+def tool_schema(tool: Tool) -> dict[str, Any]:
+    """The function definition given to the model (Ollama / OpenAI shape)."""
+    schema = tool.params.model_json_schema()
+    schema.pop("title", None)
+    for prop in schema.get("properties", {}).values():
+        prop.pop("title", None)
+    return {
+        "type": "function",
+        "function": {"name": tool.name, "description": tool.description, "parameters": schema},
+    }

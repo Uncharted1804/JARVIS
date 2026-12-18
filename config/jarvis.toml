@@ -26,6 +26,24 @@ request_timeout_s = 120
 effort = "medium"           # low | medium | high | xhigh | max
 max_tokens = 16000
 
+[tools]
+# Tools the model may call (ADR-0008). Every call goes through the permission engine:
+# L1 runs, L2 asks you in the Face first, L3 is refused.
+enabled = ["web_search", "web_fetch", "get_time", "open_url"]
+max_rounds = 4              # tool rounds per question, then it must answer
+
+[tools.web]
+# web_search sends your query to public search engines via ddgs (ADR-0009).
+max_chars = 6000            # text from one search or page given to the model
+region = "us-en"            # search region, e.g. "in-en", "uk-en"
+search_timeout_s = 10
+fetch_timeout_s = 10
+max_download_bytes = 2000000
+max_redirects = 3
+
+[permissions]
+approval_timeout_s = 60     # an unanswered approval request counts as "deny"
+
 [audit]
 log_content = false         # never log message text unless you turn this on
 

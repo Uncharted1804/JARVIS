@@ -8,7 +8,11 @@ from dataclasses import dataclass, field
 from typing import Any, Protocol
 
 # A message in Messages-API shape: {"role": "user"|"assistant", "content": str | list[dict]}.
+# Within a tool turn (never stored in a session) two more shapes appear:
+#   {"role": "assistant", "content": str, "tool_calls": [{"id", "name", "arguments"}]}
+#   {"role": "tool", "tool_call_id": str, "name": str, "content": str}
 Message = dict[str, Any]
+ToolSpec = dict[str, Any]  # {"type": "function", "function": {name, description, parameters}}
 
 
 @dataclass(frozen=True)
@@ -36,9 +40,17 @@ class TextDelta:
 
 
 @dataclass(frozen=True)
+class ToolCall:
+    id: str
+    name: str
+    arguments: Any  # normally a dict; validated by the tool executor, never trusted
+
+
+@dataclass(frozen=True)
 class Done:
     usage: Usage
-    # Normalised stop reason: end_turn | max_tokens | refusal | ... (Claude vocabulary).
+    # Normalised stop reason: end_turn | max_tokens | refusal | tool_use | ... (Claude
+    # vocabulary). tool_use: run the ToolCalls just yielded, then call again.
     stop_reason: str | None
     model: str
     # Assistant content to store in history (already safe to send back to the API).
@@ -58,7 +70,7 @@ class Error:
     message: str
 
 
-BrainEvent = TextDelta | Done | Error
+BrainEvent = TextDelta | ToolCall | Done | Error
 
 
 @dataclass(frozen=True)
@@ -88,9 +100,16 @@ class LLMProvider(Protocol):
     paid: bool  # True: cost meter and daily spend cap apply
 
     def stream_chat(
-        self, messages: list[Message], *, cancel: asyncio.Event
+        self,
+        messages: list[Message],
+        *,
+        cancel: asyncio.Event,
+        tools: list[ToolSpec] | None = None,
     ) -> AsyncIterator[BrainEvent]:
-        """Stream one assistant turn. Must stop promptly once ``cancel`` is set."""
+        """Stream one assistant turn. Must stop promptly once ``cancel`` is set.
+
+        With ``tools``, the model may yield ToolCall events and end with
+        ``Done(stop_reason="tool_use")``."""
         ...
 
     async def health(self) -> ProviderHealth:

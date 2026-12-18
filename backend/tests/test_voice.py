@@ -497,7 +497,7 @@ def test_chunker_strips_markdown_and_skips_code() -> None:
 
 
 def test_to_speakable() -> None:
-    assert to_speakable("**Note:** visit https://example.com now") == "Note: visit a link now"
+    assert to_speakable("**Note:** visit https://example.com now") == "Note: visit now"
     assert to_speakable("| a | b |") == "a, b"
     assert to_speakable("---") == ""
     assert to_speakable("snake_case_name stays") == "snake_case_name stays"
@@ -557,8 +557,11 @@ class _WarmProvider(FakeProvider):
     def __init__(self) -> None:
         super().__init__()
         self.warmed = threading.Event()
+        self.warm_tools: list | None = None
 
-    async def warmup(self) -> None:
+    async def warmup(self, tools: list | None = None) -> None:
+        # Tool definitions are part of the prompt prefix, so warm-up must send them too.
+        self.warm_tools = tools
         self.warmed.set()
 
 
@@ -568,6 +571,7 @@ def test_startup_warms_voice_models_and_the_llm(make_client, settings) -> None:
     settings.voice = settings.voice.model_copy(update={"enabled": True, "warmup": True})
     make_client(p, v)
     assert p.warmed.wait(2)
+    assert {t["function"]["name"] for t in p.warm_tools} >= {"web_search", "get_time"}
     deadline = time.monotonic() + 2
     while not (v.stt.loaded and v.tts.loaded) and time.monotonic() < deadline:
         time.sleep(0.01)
