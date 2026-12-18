@@ -1,21 +1,64 @@
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import type { ToolSource } from "../protocol";
 import type { ChatMessage } from "../reducer";
 
 interface Props {
   messages: ChatMessage[];
+  activity?: string | null; // "Searching the web: …" while a tool runs
+  approvals?: ReactNode; // approval cards for this session
   busy: boolean;
   canSend: boolean;
   onSend: (text: string) => void;
   onStop: () => void;
 }
 
-export function Chat({ messages, busy, canSend, onSend, onStop }: Props) {
+/** Only plain http(s) links are rendered; anything else (javascript:, data:) is text. */
+export function safeHref(url: string): string | null {
+  try {
+    const u = new URL(url);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostOf(url: string): string {
+  try {
+    return new URL(url).hostname.replace(/^www\./, "");
+  } catch {
+    return url;
+  }
+}
+
+function Sources({ sources }: { sources: ToolSource[] }) {
+  return (
+    <ol className="sources" aria-label="Sources">
+      {sources.map((s, i) => {
+        const href = safeHref(s.url);
+        return (
+          <li key={`${s.url}-${i}`}>
+            {href ? (
+              <a href={href} target="_blank" rel="noopener noreferrer" title={s.url}>
+                {s.title || hostOf(s.url)}
+              </a>
+            ) : (
+              <span>{s.title}</span>
+            )}
+            <span className="sources__host">{hostOf(s.url)}</span>
+          </li>
+        );
+      })}
+    </ol>
+  );
+}
+
+export function Chat({ messages, activity, approvals, busy, canSend, onSend, onStop }: Props) {
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     endRef.current?.scrollIntoView({ block: "end" });
-  }, [messages]);
+  }, [messages, activity, approvals]);
 
   const submit = () => {
     if (!text.trim() || busy || !canSend) return;
@@ -32,13 +75,23 @@ export function Chat({ messages, busy, canSend, onSend, onStop }: Props) {
         {messages.map((m) => (
           <article key={m.id} className={`msg msg--${m.role}${m.error ? " msg--error" : ""}`}>
             {/* Plain text only: React escapes it, so no HTML from the model is ever injected. */}
-            <div className="msg__text">
-              {m.text}
-              {m.streaming && <span className="msg__caret" aria-hidden="true" />}
-            </div>
+            {(m.text || m.streaming) && (
+              <div className="msg__text">
+                {m.text}
+                {m.streaming && <span className="msg__caret" aria-hidden="true" />}
+              </div>
+            )}
+            {m.sources && m.sources.length > 0 && <Sources sources={m.sources} />}
             {m.meta && <div className="msg__meta">{m.meta}</div>}
           </article>
         ))}
+        {approvals}
+        {activity && (
+          <div className="activity" role="status">
+            <span className="activity__dot" aria-hidden="true" />
+            {activity}
+          </div>
+        )}
         <div ref={endRef} />
       </div>
       <form

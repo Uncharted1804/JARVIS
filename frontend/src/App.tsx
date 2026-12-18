@@ -1,3 +1,4 @@
+import { ApprovalCard } from "./components/ApprovalCard";
 import { Chat } from "./components/Chat";
 import { Reactor } from "./components/Reactor";
 import { SessionList } from "./components/SessionList";
@@ -25,12 +26,18 @@ export function App() {
     stopSpeaking,
     setMode,
     setListening,
+    answerApproval,
     hasToken,
   } = useBridge();
   const active = state.activeId;
   const messages = active ? (state.transcripts[active] ?? []) : [];
   const busy = active ? Boolean(state.busy[active]) : false;
   const online = state.conn === "open";
+  const cards = state.approvals
+    .filter((a) => a.sessionId === active)
+    .map((a) => <ApprovalCard key={a.id} approval={a} onAnswer={answerApproval} />);
+  // Approvals for another session still need an answer: show them too, labelled.
+  const elsewhere = state.approvals.filter((a) => a.sessionId !== active);
 
   return (
     <div className="app">
@@ -121,6 +128,18 @@ export function App() {
         </div>
         <Chat
           messages={messages}
+          activity={active ? (state.activity[active] ?? null) : null}
+          approvals={
+            <>
+              {cards}
+              {elsewhere.map((a) => (
+                <div key={a.id}>
+                  <div className="approval__elsewhere">From another chat:</div>
+                  <ApprovalCard approval={a} onAnswer={answerApproval} />
+                </div>
+              ))}
+            </>
+          }
           busy={busy}
           canSend={online && active !== null}
           onSend={send}

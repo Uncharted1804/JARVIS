@@ -6,6 +6,7 @@ export type ReactorState =
   | "transcribing"
   | "thinking"
   | "speaking"
+  | "executing" // Phase 3a: a tool is running
   | "error";
 
 export type VoiceMode = "voice" | "text";
@@ -16,6 +17,14 @@ export interface Usage {
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
 }
+
+/** A page or search result the answer drew on (Phase 3a). */
+export interface ToolSource {
+  title: string;
+  url: string;
+}
+
+export type ToolLevel = "L1" | "L2" | "L3";
 
 export interface SessionSummary {
   id: string;
@@ -96,6 +105,42 @@ export type ServerMessage =
       today_cost_usd?: number;
     }
   | { v: 1; type: "chat.error"; session_id: string | null; code: string; message: string }
+  // Tools (Phase 3a, ADR-0008).
+  | {
+      v: 1;
+      type: "tool_started";
+      session_id: string;
+      call_id: string;
+      tool: string;
+      label: string; // "Searching the web: …", "Reading theverge.com…"
+    }
+  | {
+      v: 1;
+      type: "tool_finished";
+      session_id: string;
+      call_id: string;
+      tool: string;
+      // allowed | approved | denied | timeout | refused | invalid | unknown | failed |
+      // tool_timeout | error
+      decision: string;
+      summary: string; // "Searched: dune 3 leaks"
+      error: boolean;
+      duration_ms: number;
+    }
+  // An L2 action waits for Approve/Deny (no answer within timeout_s = deny).
+  | {
+      v: 1;
+      type: "approval_request";
+      id: string;
+      session_id: string;
+      tool: string;
+      level: ToolLevel;
+      args: Record<string, unknown>;
+      after_untrusted: boolean; // requested after web content entered the turn: warn
+      timeout_s: number;
+    }
+  // Sent before chat.done when the answer used web results.
+  | { v: 1; type: "sources"; session_id: string; sources: ToolSource[] }
   // Voice (Phase 2a). An empty transcript means nothing was understood (no chat request).
   | {
       v: 1;
@@ -137,7 +182,9 @@ export type ClientMessage =
   | { type: "voice.mode"; mode: VoiceMode }
   | { type: "voice.set_listening"; always_on: boolean }
   // The session this Face shows: hands-free and hotkey turns go there.
-  | { type: "session.focus"; session_id: string };
+  | { type: "session.focus"; session_id: string }
+  // Answer to an approval_request from this connection (other ids are ignored).
+  | { type: "approval_response"; id: string; approve: boolean };
 
 const SERVER_TYPES = new Set([
   "hello",
@@ -151,6 +198,10 @@ const SERVER_TYPES = new Set([
   "voice.error",
   "voice.wake",
   "voice.listening_mode",
+  "tool_started",
+  "tool_finished",
+  "approval_request",
+  "sources",
 ]);
 
 /** Parse a raw frame; returns null for anything that isn't a known v1 message. */

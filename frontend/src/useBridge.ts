@@ -180,6 +180,14 @@ export function useBridge() {
     [sendRaw, refreshHealth],
   );
 
+  const answerApproval = useCallback(
+    (id: string, approve: boolean) => {
+      sendRaw({ type: "approval_response", id, approve });
+      dispatch({ kind: "approvalAnswered", id });
+    },
+    [sendRaw],
+  );
+
   const setMode = useCallback(
     (mode: VoiceMode) => {
       try {
@@ -205,6 +213,7 @@ export function useBridge() {
     stopSpeaking,
     setMode,
     setListening,
+    answerApproval,
     hasToken: TOKEN.length > 0,
   };
 }
