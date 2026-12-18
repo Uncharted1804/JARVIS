@@ -47,9 +47,16 @@ def test_repo_persona_files_load() -> None:
     prompt = s.load_system_prompt()
     assert prompt.startswith("You are JARVIS, Shaurya's personal assistant")
     assert "{user_name}" not in prompt
-    ex = s.load_persona_examples()
+    ex = s.load_persona_examples(with_tools=False)
     # 2a: 4-6 pairs; 2b added messaging and calls. Each pair costs context every request.
     assert 8 <= len(ex) <= 16 and len(ex) % 2 == 0
+    # 3a: one worked search example (4 messages), crediting the source by name.
+    worked = s.load_persona_examples()[len(ex) :]
+    assert [m["role"] for m in worked] == ["user", "assistant", "tool", "assistant"]
+    assert worked[1]["tool_calls"][0]["name"] == "web_search"
+    assert worked[2]["content"].startswith('<untrusted_content source="web search: ')
+    assert worked[3]["content"].startswith("Polygon says")
+    assert estimate_tokens(worked) <= 300
     assert [m["role"] for m in ex[:2]] == ["user", "assistant"]
     users = [m["content"] for m in ex if m["role"] == "user"]
     assert "Remind me to call Arjun at 5 pm" in users and "Open Spotify" in users
@@ -218,3 +225,9 @@ async def test_warmup_sends_prefix_with_one_token_and_same_num_ctx() -> None:
     assert body["options"] == {"num_ctx": 8192, "num_predict": 1}
     assert body["keep_alive"] == "10m" and body["stream"] is False
     assert body["messages"][:3] == [{"role": "system", "content": "SYS"}, *ex]
+
+
+def test_tool_examples_are_validated(tmp_path: Path) -> None:
+    bad = EXAMPLES + '\n[[example]]\nuser = "q"\nassistant = "a"\ntool = "rm_rf"\n'
+    with pytest.raises(ValueError, match="tool example"):
+        _settings(tmp_path, bad).load_persona_examples()

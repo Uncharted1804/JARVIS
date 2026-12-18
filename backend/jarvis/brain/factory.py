@@ -16,7 +16,8 @@ def make_provider(settings: Settings) -> LLMProvider:
     llm = settings.llm
     system_prompt = settings.load_system_prompt()
     try:
-        examples = settings.load_persona_examples()
+        # Worked tool examples only for a provider that takes tools (the Claude one doesn't yet).
+        examples = settings.load_persona_examples(with_tools=llm.provider == "ollama")
     except ValueError as e:
         raise ProviderConfigError(f"persona examples: {e}") from e
     if llm.provider == "ollama":
