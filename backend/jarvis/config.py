@@ -229,7 +229,7 @@ class ToolsConfig(BaseModel):
     max_rounds: int = Field(default=4, ge=1, le=10)  # tool rounds per user turn
     # Let the model think (qwen3 think=true) on the turn that answers from tool results;
     # tool decisions and no-tool replies stay fast. The thinking text is never shown.
-    think_after_tools: bool = True
+    think_after_tools: bool = False
     web: WebToolsConfig = Field(default_factory=WebToolsConfig)
 
     @field_validator("enabled")
