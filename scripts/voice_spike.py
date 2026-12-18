@@ -5,6 +5,9 @@ Run:  uv run python scripts/voice_spike.py [--mic] [--no-play] [--device cuda|cp
 - Never writes audio to disk. Model files are read from / downloaded to models/.
 - --mic records 5 s from the default microphone (speak when prompted).
 - Without --mic, STT is measured on a sentence synthesized by Kokoro (TTS -> STT).
+- --e2e MODEL measures release-to-first-audio for that Ollama model: Kokoro speaks a
+  prompt, then (clock starts = "release") Whisper transcribes it on --device, the brain
+  streams a reply with the real system prompt, and Kokoro synthesizes the first sentence.
 """
 
 # Dev-only spike: calls nvidia-smi and the local Ollama server on loopback.
@@ -181,12 +184,106 @@ def stt(audio16k, device: str, compute_type: str) -> None:
         print(f"STT FAILED on {device}/{compute_type}: {type(e).__name__}: {e}")
 
 
+E2E_PROMPTS = [
+    "Good evening JARVIS.",
+    "What's the difference between TCP and UDP?",
+    "Tell me a joke.",
+    "Explain recursion simply.",
+    "How are you doing today?",
+]
+
+
+def e2e(model_tag: str, device: str) -> None:
+    """Release-to-first-audio: STT -> brain (first sentence) -> TTS of that sentence."""
+    import asyncio
+    import statistics
+
+    import numpy as np
+    from faster_whisper import WhisperModel
+    from kokoro_onnx import Kokoro
+
+    sys.path.insert(0, str(ROOT / "backend"))
+    from jarvis.brain.factory import make_provider
+    from jarvis.brain.provider import TextDelta
+    from jarvis.config import Settings
+    from jarvis.voice.tts import SentenceChunker
+
+    s = Settings()
+    s.llm.model = model_tag
+    provider = make_provider(s)
+    compute = "float16" if device == "cuda" else "int8"
+    whisper = WhisperModel(
+        str(MODELS / "whisper" / f"faster-whisper-{s.voice.stt.model}"),
+        device=device,
+        compute_type=compute,
+    )
+    kokoro = Kokoro(str(KOKORO_MODEL), str(KOKORO_VOICES))
+    kokoro.create("Warm up.", voice=s.voice.tts.voice, speed=s.voice.tts.speed, lang="en-gb")
+
+    def to16k(samples, sr):
+        n = int(samples.size * 16000 / sr)
+        return np.interp(
+            np.linspace(0, samples.size - 1, n), np.arange(samples.size), samples
+        ).astype("float32")
+
+    async def one(prompt: str) -> tuple[float, float, float, float]:
+        samples, sr = kokoro.create(prompt, voice="am_michael", speed=1.0, lang="en-us")
+        audio = to16k(samples, sr)
+        t0 = time.perf_counter()  # the user lets go of the key
+        segments, _ = whisper.transcribe(
+            audio, language="en", vad_filter=True, beam_size=s.voice.stt.beam_size
+        )
+        text = " ".join(x.text.strip() for x in segments)
+        t_stt = time.perf_counter()
+        chunker = SentenceChunker()
+        first = None
+        async for ev in provider.stream_chat(
+            [{"role": "user", "content": text}], cancel=asyncio.Event()
+        ):
+            if isinstance(ev, TextDelta):
+                ready = chunker.feed(ev.text)
+                if ready:
+                    first = ready[0]
+                    break
+        first = first or (chunker.flush() or [""])[0]
+        t_llm = time.perf_counter()
+        kokoro.create(first, voice=s.voice.tts.voice, speed=s.voice.tts.speed, lang="en-gb")
+        t_tts = time.perf_counter()
+        return t_stt - t0, t_llm - t_stt, t_tts - t_llm, t_tts - t0
+
+    async def run() -> None:
+        await provider.warmup()
+        for p in E2E_PROMPTS:  # first pass warms STT, the brain's cache and TTS
+            await one(p)
+        rows = [await one(p) for p in E2E_PROMPTS]
+        for p, (a, b, c, d) in zip(E2E_PROMPTS, rows, strict=True):
+            print(
+                f"  stt {a * 1000:5.0f} ms  brain {b * 1000:5.0f} ms  tts {c * 1000:5.0f} ms"
+                f"  -> first audio {d * 1000:5.0f} ms   {p}"
+            )
+        med = [statistics.median(r[i] for r in rows) * 1000 for i in range(4)]
+        print(
+            f"median: stt {med[0]:.0f} ms, brain {med[1]:.0f} ms, tts {med[2]:.0f} ms, "
+            f"release-to-first-audio {med[3]:.0f} ms ({model_tag}, STT on {device}/{compute})"
+        )
+
+    print(f"\n=== release-to-first-audio: {model_tag}, STT on {device} ===")
+    asyncio.run(run())
+    print("nvidia-smi:\n" + smi())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--mic", action="store_true")
     ap.add_argument("--no-play", action="store_true")
     ap.add_argument("--device", default="both", choices=["cuda", "cpu", "both"])
+    ap.add_argument("--e2e", metavar="MODEL", help="measure release-to-first-audio for MODEL")
     args = ap.parse_args()
+    if args.e2e:
+        register_cuda_wheels()
+        for device in ("cuda", "cpu") if args.device == "both" else (args.device,):
+            e2e(args.e2e, device)
+        return 0
     print(f"python {sys.version.split()[0]}")
     added = register_cuda_wheels()
     print("CUDA wheel dirs registered:", added or "none (voice-gpu extra not installed)")
