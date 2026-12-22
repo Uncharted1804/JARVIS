@@ -37,6 +37,7 @@ class FakeProvider:
         events: list[BrainEvent] | None = None,
         paid: bool = False,
         rounds: list[list[BrainEvent]] | None = None,
+        structured=None,
     ) -> None:
         self.paid = paid
         self.name = "claude" if paid else "ollama"
@@ -52,6 +53,9 @@ class FakeProvider:
         self.tools_seen: list[list[dict] | None] = []
         self.think_seen: list[bool | None] = []
         self.context_seen: list[str | None] = []
+        # Memory judge calls (ADR-0010): structured(system, user, schema) -> dict | None.
+        self.structured_fn = structured
+        self.structured_calls: list[tuple[str, str]] = []
         # Scripted tool rounds: each stream_chat call plays the next list of events.
         self.rounds = list(rounds) if rounds is not None else None
         self.has_credential = True
@@ -67,6 +71,10 @@ class FakeProvider:
             self.reachable,
             self.model_present if self.reachable else None,
         )
+
+    async def structured(self, system, user, schema, *, num_predict=96):
+        self.structured_calls.append((system, user))
+        return self.structured_fn(system, user, schema) if self.structured_fn else None
 
     async def stream_chat(
         self,

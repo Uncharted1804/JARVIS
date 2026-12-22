@@ -189,6 +189,30 @@ class OllamaProvider:
             options={"num_ctx": self.num_ctx, "num_predict": 1},
         )
 
+    async def structured(
+        self, system: str, user: str, schema: dict[str, Any], *, num_predict: int = 96
+    ) -> dict[str, Any] | None:
+        """One focused JSON answer (ADR-0010): `format` = the JSON schema, think off,
+        temperature 0, a short num_predict. Same model and num_ctx as chat, so Ollama
+        never reloads. None on any failure (callers then do nothing)."""
+        try:
+            r = await self._client.chat(
+                model=self.model,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                format=schema,
+                stream=False,
+                think=False,
+                keep_alive=self.keep_alive,
+                options={"num_ctx": self.num_ctx, "num_predict": num_predict, "temperature": 0},
+            )
+            out = json.loads(r.message.content or "")
+            return out if isinstance(out, dict) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.info("structured call failed: %s", type(e).__name__)
+            return None
+
     async def health(self) -> ProviderHealth:
         """Reachability + whether the model is pulled, via /api/tags (does not load it)."""
         try:

@@ -25,10 +25,11 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.memory.api import memory_router
 from jarvis.memory.db import Database
 from jarvis.memory.episodes import EpisodeWriter
+from jarvis.memory.judge import MemoryJudge
 from jarvis.memory.service import MemoryService
 from jarvis.memory.sessions import SessionRepo
 from jarvis.memory.store import MemoryStore
-from jarvis.memory.tools import MemoryForgetTool, MemorySaveTool, MemorySearchTool
+from jarvis.memory.tools import MemoryForgetTool, MemorySearchTool
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
@@ -164,8 +165,16 @@ def create_app(
         voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
     # Tools (ADR-0008): every call goes through the permission engine in the executor.
     all_tools: list[Tool] = list(tools if tools is not None else build_tools(settings.tools))
+    # Saving is not a chat tool: the extractor decides it from the user's own words
+    # (ADR-0010). The model can still search memory and ask to forget (L2).
     if memory is not None and (memory_tools if memory_tools is not None else tools is None):
-        all_tools += [MemorySaveTool(memory), MemorySearchTool(memory), MemoryForgetTool(memory)]
+        all_tools += [MemorySearchTool(memory), MemoryForgetTool(memory)]
+    judge: MemoryJudge | None = None
+    if memory is not None and callable(getattr(provider, "structured", None)):
+        judge = MemoryJudge(provider, memory, settings.persona.user_name)  # type: ignore[arg-type]
+    elif memory is not None:
+        log.info("memory: this provider has no structured calls; nothing is saved from chat")
+    side_tasks: set[asyncio.Task[Any]] = set()
     names = {t.name for t in all_tools}
     registry = ToolRegistry(all_tools, [n for n in settings.tools.enabled if n in names])
     executor = ToolExecutor(
@@ -239,7 +248,7 @@ def create_app(
             if s.task and not s.task.done():
                 s.cancel.set()
                 s.task.cancel()
-        for t in warming + background:
+        for t in warming + background + list(side_tasks):
             if not t.done():
                 t.cancel()
         if episodes is not None:
@@ -521,6 +530,38 @@ def create_app(
                 context = (await memory.recall(text, session_id=sid)).text
             except Exception:
                 log.exception("memory recall failed")  # answer without it
+        # The personal-question check (only for first-person questions), then the
+        # extractor beside the reply: it sees only the user's message (ADR-0010).
+        if judge is not None:
+            try:
+                checked = await judge.check(text)
+                if checked.ran:
+                    audit.write(
+                        "memory.check",
+                        session_id=sid,
+                        about_user=checked.about_user,
+                        answered_by=len(checked.ids),
+                        ms=round(checked.ms),
+                    )
+                if checked.note:
+                    context = f"{context}\n{checked.note}" if context else checked.note
+            except Exception:
+                log.exception("memory check failed")
+
+            async def _extract() -> None:
+                ex = await judge.extract(text, session_id=sid)
+                if ex.saved is not None:
+                    await notify(
+                        {
+                            "type": "memory.saved",
+                            "memory": ex.saved.memory.as_dict(),
+                            "superseded": ex.saved.superseded,
+                        }
+                    )
+
+            t = asyncio.create_task(_extract())
+            side_tasks.add(t)
+            t.add_done_callback(side_tasks.discard)
         ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
         agent = Agent(
             provider,

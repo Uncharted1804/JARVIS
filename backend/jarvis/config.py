@@ -204,7 +204,6 @@ KNOWN_TOOLS = (
     "web_fetch",
     "get_time",
     "open_url",
-    "memory_save",
     "memory_search",
     "memory_forget",
 )

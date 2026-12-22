@@ -44,15 +44,15 @@ FINAL_ANSWER_NUDGE = (
 )
 MAX_SOURCES = 5
 # A reply that promises or claims an action ("I'll open that", "I've sent it", "let me
-# check again", "I'll remember that") in a round that made no tool call gets one
-# re-prompt per turn.
+# check again", "I'll forget that") in a round that made no tool call gets one re-prompt
+# per turn. "I'll remember that" is fine: saving is not a tool (the extractor does it).
 BROKEN_PROMISE = re.compile(
     r"\b(?:I['\u2019]ll|I will|I['\u2019]m going to|let me)\s+(?:go ahead and |now |just |also )?"
     r"(?:open|send|set|launch|start|play|call|text|book|order|remind|check|try|look|search"
-    r"|remember|forget|note|save|keep (?:that|it|this) in mind)\b"
+    r"|forget|delete)\b"
     r"|\bI(?:['\u2019]ve| have)\s+(?:just |now |also )?"
     r"(?:opened|sent|set|launched|started|played|booked|ordered|texted|called"
-    r"|noted|saved|remembered|forgotten|deleted)\b"
+    r"|forgotten|deleted)\b"
     r"|\bopening (?:it|that|this|the|[\w-]+\.(?:com|org|net|in|io))\b",
     re.IGNORECASE,
 )

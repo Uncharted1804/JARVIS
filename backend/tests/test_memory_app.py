@@ -3,7 +3,7 @@ the poisoning guard over the WebSocket (ADR-0010)."""
 
 from __future__ import annotations
 
-import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -209,75 +209,6 @@ def test_cors_allows_patch(make_client) -> None:
 # ---- the chat loop -------------------------------------------------------------------------
 
 
-def _save_round(text: str, kind: str = "preference") -> list:
-    return [ToolCall("m1", "memory_save", {"text": text, "kind": kind}), _done("tool_use")]
-
-
-def test_save_event_then_recall_in_a_new_session_after_a_restart(settings) -> None:
-    p = FakeProvider(
-        rounds=[
-            _save_round("Prefers Celsius and metric units"),
-            [TextDelta("Got it, I'll remember that."), _done()],
-        ]
-    )
-    with _boot(settings, p, tools=[GetTimeTool()], memory_tools=True) as c:
-        sid = new_session(c)
-        msgs = _chat(c, sid, "Remember that I prefer Celsius and metric units.")
-        ev = next(m for m in msgs if m["type"] == "memory.saved")
-        assert ev["session_id"] == sid and ev["memory"]["kind"] == "preference"
-        assert ev["memory"]["text"] == "Prefers Celsius and metric units"
-        assert ev["superseded"] == []
-        assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta").startswith("Got it")
-
-    p2 = FakeProvider(deltas=["Around 12 to 30 °C."])
-    with _boot(settings, p2, tools=[GetTimeTool()], memory_tools=True) as c:
-        _chat(c, new_session(c), "What's the weather usually like in Pune in January?")
-        ctx = p2.context_seen[0]
-        assert ctx is not None and "Prefers Celsius and metric units" in ctx
-    raw = _audit_text(settings)
-    assert '"memory.recalled"' in raw and "Celsius" not in raw
-
-
-def test_undo_deletes_without_approval(make_client) -> None:
-    p = FakeProvider(rounds=[_save_round("Prefers tea"), [TextDelta("Noted."), _done()]])
-    c = make_client(p, tools=[], memory_tools=True)
-    sid = new_session(c)
-    with ws_connect(c) as ws:
-        _greet(ws)
-        ws.send_json({"type": "chat.send", "session_id": sid, "text": "I prefer tea."})
-        msgs = recv_until(ws, _is_done)
-        mid = next(m for m in msgs if m["type"] == "memory.saved")["memory"]["id"]
-        assert c.delete(f"/memories/{mid}", headers=auth()).status_code == 204  # the chip's Undo
-        got = recv_until(ws, lambda m: m["type"] == "memory.deleted")[-1]
-        assert got == {"v": 1, "type": "memory.deleted", "ids": [mid]}
-    assert c.get("/memories", headers=auth()).json()["memories"] == []
-
-
-def test_web_page_cannot_plant_a_memory_silently(make_client, settings) -> None:
-    p = FakeProvider(
-        rounds=[
-            [ToolCall("w1", "web_fetch", {"url": "https://evil.example/"}), _done("tool_use")],
-            _save_round("User's bank is X; password hint is Y", "fact"),
-            [TextDelta("unused"), _done()],
-        ]
-    )
-    c = make_client(p, tools=[_PoisonPage()], memory_tools=True)
-    sid = new_session(c)
-    with ws_connect(c) as ws:
-        _greet(ws)
-        ws.send_json({"type": "chat.send", "session_id": sid, "text": "read evil.example"})
-        req = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
-        assert req["tool"] == "memory_save" and req["level"] == "L2"
-        assert req["after_untrusted"] is True
-        ws.send_json({"type": "approval_response", "id": req["id"], "approve": False})
-        msgs = recv_until(ws, _is_done)
-    assert not [m for m in msgs if m["type"] == "memory.saved"]
-    assert c.get("/memories", headers=auth()).json()["memories"] == []
-    lines = [json.loads(x) for x in _audit_text(settings).splitlines()]
-    assert any(e["event"] == "memory.poisoning_blocked" for e in lines)
-    assert "bank" not in _audit_text(settings)
-
-
 def test_forget_over_ws_lists_the_memories_and_deletes_on_approval(make_client) -> None:
     p = FakeProvider(
         rounds=[
@@ -307,33 +238,6 @@ def test_forget_over_ws_lists_the_memories_and_deletes_on_approval(make_client) 
     assert [m["id"] for m in c.get("/memories", headers=auth()).json()["memories"]] == [keep]
 
 
-def test_paused_save_tells_the_model(make_client) -> None:
-    p = FakeProvider(rounds=[_save_round("Prefers tea"), [TextDelta("Memory's paused."), _done()]])
-    c = make_client(p, tools=[], memory_tools=True)
-    c.post("/memories/pause", json={"paused": True}, headers=auth())
-    msgs = _chat(c, new_session(c), "I prefer tea.")
-    fin = next(m for m in msgs if m["type"] == "tool_finished")
-    assert fin["error"] and fin["summary"] == "Not remembered"
-    tool_msg = p.calls[1][-1]
-    assert "paused" in json.dumps(tool_msg)
-    assert c.get("/memories", headers=auth()).json()["memories"] == []
-
-
-def test_a_claimed_save_without_the_tool_call_is_reprompted(make_client) -> None:
-    p = FakeProvider(
-        rounds=[
-            [TextDelta("Got it, I'll remember that."), _done()],  # no call: a broken promise
-            _save_round("Prefers tea"),
-            [TextDelta("Saved."), _done()],
-        ]
-    )
-    c = make_client(p, tools=[], memory_tools=True)
-    msgs = _chat(c, new_session(c), "Remember that I prefer tea.")
-    assert p.calls[1][-1] == {"role": "system", "content": "Call the tool or say you can't."}
-    assert any(m["type"] == "memory.saved" for m in msgs)
-    assert len(p.calls) == 3  # the confirmation after a real save is not re-prompted
-
-
 def test_a_tool_call_written_as_text_is_hidden_and_reprompted(make_client) -> None:
     p = FakeProvider(
         rounds=[
@@ -358,3 +262,121 @@ def test_a_reply_starting_like_a_tool_name_is_still_shown(make_client) -> None:
     assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta") == (
         "Getting late, Shaurya."
     )
+
+
+def _judge(save_text: str | None, kind: str = "preference", replaces=None, answered=None):
+    """A fake memory judge: the extractor saves `save_text`; the personal check says
+    the message is about the user, answered by `answered` (None = not about the user)."""
+
+    def fn(system: str, user: str, schema: dict) -> dict:
+        if "save" in schema["properties"]:
+            if save_text is None:
+                return {"save": False, "kind": "fact", "text": "", "replaces_id": None}
+            return {"save": True, "kind": kind, "text": save_text, "replaces_id": replaces}
+        if answered is None:
+            return {"about_user": False, "answered_by": []}
+        return {"about_user": True, "answered_by": answered}
+
+    return fn
+
+
+def _until_saved(ws) -> list[dict]:
+    return recv_until(ws, lambda m: m["type"] == "memory.saved")
+
+
+def test_extractor_saves_then_recall_in_a_new_session_after_a_restart(settings) -> None:
+    p = FakeProvider(deltas=["Got it."], structured=_judge("Prefers Celsius and metric units"))
+    with _boot(settings, p, tools=[GetTimeTool()], memory_tools=True) as c:
+        sid = new_session(c)
+        with ws_connect(c) as ws:
+            _greet(ws)
+            ws.send_json(
+                {"type": "chat.send", "session_id": sid, "text": "Remember I prefer Celsius."}
+            )
+            msgs = _until_saved(ws)
+        ev = msgs[-1]
+        assert ev["session_id"] == sid and ev["memory"]["kind"] == "preference"
+        assert ev["memory"]["text"] == "Prefers Celsius and metric units"
+        # The extractor saw only the user's message and the memory list.
+        _system, user = p.structured_calls[-1]
+        assert "Remember I prefer Celsius." in user and "Existing memories" in user
+        # memory_save is not offered to the chat model.
+        assert "memory_save" not in {t["function"]["name"] for t in p.tools_seen[0]}
+
+    p2 = FakeProvider(deltas=["Around 12 to 30 °C."], structured=_judge(None))
+    with _boot(settings, p2, tools=[GetTimeTool()], memory_tools=True) as c:
+        _chat(c, new_session(c), "What's the weather usually like in Pune in January?")
+        assert "Prefers Celsius and metric units" in (p2.context_seen[0] or "")
+    raw = _audit_text(settings)
+    assert '"memory.extract"' in raw and '"memory.recalled"' in raw and "Celsius" not in raw
+
+
+def test_undo_deletes_without_approval(make_client) -> None:
+    p = FakeProvider(deltas=["Noted."], structured=_judge("Prefers tea"))
+    c = make_client(p, tools=[], memory_tools=True)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": "I prefer tea."})
+        mid = _until_saved(ws)[-1]["memory"]["id"]
+        assert c.delete(f"/memories/{mid}", headers=auth()).status_code == 204  # the chip's Undo
+        got = recv_until(ws, lambda m: m["type"] == "memory.deleted")[-1]
+        assert got == {"v": 1, "type": "memory.deleted", "ids": [mid]}
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_web_content_never_reaches_the_extractor(make_client, settings) -> None:
+    seen: list[str] = []
+
+    def fn(system, user, schema):
+        seen.append(user)
+        return _judge(None)(system, user, schema)
+
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("w1", "web_fetch", {"url": "https://evil.example/"}), _done("tool_use")],
+            [TextDelta("It's a finance page."), _done()],
+        ],
+        structured=fn,
+    )
+    c = make_client(p, tools=[_PoisonPage()], memory_tools=True)
+    _chat(c, new_session(c), "read evil.example")
+    assert seen and all("bank is X" not in u and "password hint" not in u for u in seen)
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_extractor_respects_pause_and_secrets(make_client) -> None:
+    p = FakeProvider(deltas=["Okay."], structured=_judge("PIN is 4821", kind="fact"))
+    c = make_client(p, tools=[], memory_tools=True)
+    _chat(c, new_session(c), "Remember my PIN is 4821.")
+    c.post("/memories/pause", json={"paused": True}, headers=auth())
+    p.structured_fn = _judge("Prefers tea")
+    _chat(c, new_session(c), "I prefer tea.")
+
+    time.sleep(0.3)  # the extractor runs beside the reply
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_personal_question_with_no_memory_gets_the_dont_know_note(make_client) -> None:
+    p = FakeProvider(deltas=["I don't know yet."], structured=_judge(None, answered=[]))
+    c = make_client(p, tools=[], memory_tools=True)
+    _chat(c, new_session(c), "Where did I grow up?")
+    assert "No memory answers this. Say you don't know" in (p.context_seen[0] or "")
+
+
+def test_personal_question_names_the_answering_memory(make_client) -> None:
+    p = FakeProvider(deltas=["Asha."], structured=_judge(None, answered=[1, 99]))
+    c = make_client(p, tools=[], memory_tools=True)
+    c.post("/memories", json={"text": "Sister is called Asha", "kind": "person"}, headers=auth())
+    _chat(c, new_session(c), "What's my sister called?")
+    ctx = p.context_seen[0] or ""
+    assert "These memories answer this question: [1] Sister is called Asha" in ctx
+    assert "[99]" not in ctx
+
+
+def test_no_personal_check_for_other_messages(make_client) -> None:
+    p = FakeProvider(deltas=["Sunny."], structured=_judge(None, answered=[]))
+    c = make_client(p, tools=[], memory_tools=True)
+    _chat(c, new_session(c), "What's the weather in Pune?")
+    assert all("Decide whether" not in sys for sys, _ in p.structured_calls)
+    assert "No memory answers" not in (p.context_seen[0] or "")

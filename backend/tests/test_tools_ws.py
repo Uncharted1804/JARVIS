@@ -12,7 +12,7 @@ from jarvis.tools.web import GetTimeTool, OpenUrlTool, WebSearchTool
 from tests.conftest import FakeProvider, auth, new_session, recv_until, ws_connect
 from tests.test_tools import FakeSearch
 
-MEMORY_TOOLS = ("memory_save", "memory_search", "memory_forget")
+MEMORY_TOOLS = ("memory_search", "memory_forget")
 
 
 def _done(reason: str = "end_turn") -> Done:
