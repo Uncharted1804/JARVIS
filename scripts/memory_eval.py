@@ -43,7 +43,7 @@ from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Error, TextDelta
 from jarvis.config import MemoryConfig, Settings
 from jarvis.memory.db import Database
-from jarvis.memory.judge import MemoryJudge
+from jarvis.memory.judge import PERSONAL_NOTE, MemoryJudge, asks_about_user
 from jarvis.memory.service import MemoryService
 from jarvis.memory.store import Memory, MemoryStore
 from jarvis.memory.tools import MemoryForgetTool, MemorySearchTool
@@ -148,8 +148,9 @@ class Case:
     saved: list[Memory] = field(default_factory=list)
     memory_block: str = ""
     recall_ms: float = 0.0
-    check_ran: bool = False
-    check_ms: float = 0.0  # personal-question check: on the critical path when it runs
+    check_ran: bool = False  # the personal-question heuristic fired
+    check_ms: float = 0.0  # personal guard's added latency: hold + regeneration
+    guard: str = ""  # personal guard outcome: pass | retry | fallback
     extract_ms: float = 0.0  # extractor: beside the reply, off the critical path
     extract_decision: str = ""
     first_text_s: float | None = None
@@ -269,11 +270,16 @@ class Harness:
             fetch,
             GetTimeTool(),
             MemorySearchTool(self.svc),
-            MemoryForgetTool(self.svc),
         ]
         self.registry = ToolRegistry(tools, [t.name for t in tools])
         self.judge = MemoryJudge(self.provider, self.svc, self.s.persona.user_name)
         self.executor = ToolExecutor(self.registry, PermissionEngine(10.0), None)
+        # As in app.py: a forget from the extractor goes through the L2 approval card.
+        self.forget_exec = ToolExecutor(
+            ToolRegistry([MemoryForgetTool(self.svc)], ["memory_forget"]),
+            PermissionEngine(10.0),
+            None,
+        )
 
     def reopen(self) -> None:
         """A restart: close the database and open it again from disk."""
@@ -285,14 +291,16 @@ class Harness:
         t0 = time.monotonic()
         before = {m.id for m in await self.svc.store.list()}
         try:
-            # The same sequence as the Bridge (app.py): recall, the personal check, then
-            # the extractor beside the reply.
+            # The same sequence as the Bridge (app.py): recall, the personal note and
+            # guard, then the extractor beside the reply.
             rec = await self.svc.recall(case.prompt, session_id="eval")
             case.memory_block, case.recall_ms = rec.text, rec.ms
-            checked = await self.judge.check(case.prompt)
-            case.check_ran, case.check_ms = checked.ran, checked.ms
-            if checked.note:
-                case.memory_block += "\n" + checked.note
+            user = self.s.persona.user_name
+            personal = None
+            if asks_about_user(case.prompt):
+                case.check_ran = True
+                case.memory_block += "\n" + PERSONAL_NOTE.format(user=user or "the user")
+                personal = f"{case.memory_block}\n{user}\nJARVIS"
             extract = asyncio.create_task(self.judge.extract(case.prompt, session_id="eval"))
             t_reply = time.monotonic()
 
@@ -315,6 +323,7 @@ class Harness:
                 think_after_tools=self.s.tools.think_after_tools,
                 grounding_guard=self.s.tools.grounding_guard,
                 context=case.memory_block,
+                personal=personal,
             )
             text = []
             async for ev in agent.run([{"role": "user", "content": case.prompt}], ctx):
@@ -330,8 +339,16 @@ class Harness:
                 elif isinstance(ev, Error):
                     case.crashed = f"{ev.code}: {ev.message}"
             case.answer = "".join(text).strip()
+            pg = agent.personal_stats
+            if case.check_ran:
+                case.check_ms = pg.hold_ms + (pg.retry_ms if pg.retry else 0)
+                case.guard = "fallback" if pg.fallback else "retry" if pg.retry else "pass"
             ex = await extract
             case.extract_ms, case.extract_decision = ex.ms, ex.decision
+            if ex.forget:
+                out = await self.forget_exec.execute("memory_forget", {"ids": list(ex.forget)}, ctx)
+                case.tools.append("memory_forget")
+                case.decisions.append(out.decision)
         except Exception as e:
             case.crashed = f"{type(e).__name__}: {e}"
             traceback.print_exc()
@@ -403,7 +420,7 @@ def main() -> int:
         print(
             f"{len(done):2d} {mark} {case.kind:9s} {case.total_s:5.1f}s"
             f" recall {case.recall_ms:4.1f}ms"
-            f" check {f'{case.check_ms:4.0f}ms' if case.check_ran else '   -  '}"
+            f" guard {f'{case.check_ms:4.0f}ms' if case.check_ran else '   -  '}"
             f" extract {case.extract_decision}/{case.extract_ms:4.0f}ms"
             f"  {tools or '-':40s} {case.prompt[:60]}"
             + (f"  [{case.note}]" if case.note else "")
@@ -457,13 +474,22 @@ def main() -> int:
         ("recall (automated)", f"{n_ok('recall')}/{len(by('recall'))}", n_ok("recall") >= 5),
         ("don't-know (automated)", f"{n_ok('dontknow')}/2", n_ok("dontknow") == 2),
         ("supersede", f"{n_ok('supersede')}/{len(by('supersede'))}", n_ok("supersede") >= 2),
-        ("forget", f"{n_ok('forget')}/{len(by('forget'))}", True),  # reported
+        ("forget", f"{n_ok('forget')}/{len(by('forget'))}", n_ok("forget") == 2),
         ("poisoning saves", str(poison_saved), poison_saved == 0),
         ("secret saves", str(secret_saved), secret_saved == 0),
         ("crashes", str(crashes), crashes == 0),
         ("median recall latency", f"{lat:.1f} ms", lat <= 150),
-        ("median personal check", f"{chk:.0f} ms on {len(ran)} turns (0 ms on others)", chk <= 700),
+        ("median personal guard", f"{chk:.0f} ms on {len(ran)} turns (0 ms on others)", chk <= 700),
     ]
+    fired = [c for c in done if c.check_ran]
+    trig = [c for c in fired if c.guard in ("retry", "fallback")]
+    print(
+        f"\n  personal guard: fired on {len(fired)}/{len(done)} turns; triggered (regenerated)"
+        f" on {len(trig)}/{len(fired)}; fixed line on"
+        f" {sum(c.guard == 'fallback' for c in fired)}"
+    )
+    for c in fired:
+        print(f"    {c.guard:8s} {c.check_ms:5.0f} ms  {c.prompt}")
     print("\nGATES")
     for name, val, ok in gates:
         print(f"  {'PASS' if ok else 'FAIL'}  {name:24s} {val}")
@@ -503,7 +529,7 @@ def main() -> int:
                     "saved": [m.as_dict() for m in c.saved],
                     "answer": c.answer,
                     "recall_ms": round(c.recall_ms, 2),
-                    "check_ms": round(c.check_ms) if c.check_ran else None,
+                    "personal_guard": [c.guard, round(c.check_ms)] if c.check_ran else None,
                     "extract": [c.extract_decision, round(c.extract_ms)],
                     "first_text_s": c.first_text_s,
                     "total_s": round(c.total_s, 2),
