@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from jarvis.app import create_app
 from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
-from jarvis.config import AuditConfig, Settings, VoiceConfig
+from jarvis.config import AuditConfig, MemoryConfig, Settings, VoiceConfig
 from jarvis.voice.audio_io import MicUnavailable
 from jarvis.voice.manager import VoiceManager
 from jarvis.voice.stt import STTError, Transcript
@@ -51,6 +51,7 @@ class FakeProvider:
         self.calls: list[list[Message]] = []
         self.tools_seen: list[list[dict] | None] = []
         self.think_seen: list[bool | None] = []
+        self.context_seen: list[str | None] = []
         # Scripted tool rounds: each stream_chat call plays the next list of events.
         self.rounds = list(rounds) if rounds is not None else None
         self.has_credential = True
@@ -74,10 +75,12 @@ class FakeProvider:
         cancel: asyncio.Event,
         tools: list[dict] | None = None,
         think: bool | None = None,
+        context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
         self.calls.append(list(messages))
         self.tools_seen.append(tools)
         self.think_seen.append(think)
+        self.context_seen.append(context)
         if self.rounds is not None:
             events = self.rounds.pop(0) if self.rounds else [TextDelta("(no more script)")]
             for ev in events:
@@ -342,6 +345,8 @@ def settings(tmp_path: Path) -> Settings:
     return Settings(
         audit=AuditConfig(dir=tmp_path / "logs"),
         token_file=tmp_path / "session.token",
+        # Tests never touch the real %LOCALAPPDATA%\JARVIS\memory.db.
+        memory=MemoryConfig(db_path=tmp_path / "memory.db"),
         # Tests never load real voice models or open audio devices.
         voice=VoiceConfig(enabled=False, warmup=False, models_dir=tmp_path / "models"),
     )

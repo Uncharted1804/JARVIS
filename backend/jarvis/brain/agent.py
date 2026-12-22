@@ -148,6 +148,7 @@ class Agent:
         max_chars: int = 6000,
         think_after_tools: bool = False,
         grounding_guard: bool = False,
+        context: str | None = None,
     ) -> None:
         self.provider = provider
         self.executor = executor
@@ -155,6 +156,7 @@ class Agent:
         self.max_chars = max_chars
         self.think_after_tools = think_after_tools
         self.grounding_guard = grounding_guard
+        self.context = context  # per-turn system text: the <memory> block (ADR-0010)
         self.grounding = GroundingStats()
         self.found: list[tuple[str, Source]] = []
         self._evidence: list[str] = []  # web tool results this turn
@@ -225,7 +227,10 @@ class Agent:
         first = True
         done: Done | None = None
         stream = self._gated(
-            self.provider.stream_chat(msgs, cancel=ctx.cancel, tools=None, think=None), again
+            self.provider.stream_chat(
+                msgs, cancel=ctx.cancel, tools=None, think=None, context=self.context
+            ),
+            again,
         )
         async for ev in stream:
             if isinstance(ev, TextDelta):
@@ -288,7 +293,11 @@ class Agent:
             # decision and plain replies keep the provider's default (fast).
             think = True if self.think_after_tools and rounds else None
             stream = self.provider.stream_chat(
-                msgs, cancel=ctx.cancel, tools=None if last else schemas, think=think
+                msgs,
+                cancel=ctx.cancel,
+                tools=None if last else schemas,
+                think=think,
+                context=self.context,
             )
             gate = self._gate(msgs)
             if gate is not None:

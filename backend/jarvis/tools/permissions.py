@@ -5,7 +5,8 @@ tools. L1 runs; L2 asks the user (timeout or disconnect = deny); L3 is refused.
 
 Taint: once untrusted content (web text) has entered a turn, every later L2/L3 request in
 that turn carries `after_untrusted=True`, the approval card warns about it, and no
-auto-approval rule may ever apply to it.
+auto-approval rule may ever apply to it. A tool may also declare `level_when_tainted`:
+memory_save is L1, but L2 in a tainted turn (ADR-0010, the poisoning guard).
 """
 
 from __future__ import annotations
@@ -36,6 +37,17 @@ L3_MESSAGE = (
 )
 
 
+def level_of(tool: Tool, ctx: TurnContext) -> Level:
+    """The level this call runs at: escalated in a tainted turn if the tool says so."""
+    raised = getattr(tool, "level_when_tainted", None)
+    if ctx.tainted and raised is not None and _RANK[raised] > _RANK[tool.level]:
+        return raised
+    return tool.level
+
+
+_RANK = {Level.L1: 1, Level.L2: 2, Level.L3: 3}
+
+
 class PermissionEngine:
     def __init__(self, approval_timeout_s: float = 60.0) -> None:
         self.approval_timeout_s = approval_timeout_s
@@ -48,9 +60,10 @@ class PermissionEngine:
 
     async def check(self, tool: Tool, args: dict[str, Any], ctx: TurnContext) -> Decision:
         tainted = ctx.tainted
-        if tool.level == Level.L1:
+        level = level_of(tool, ctx)
+        if level == Level.L1:
             return Decision(True, "allowed")
-        if tool.level == Level.L3:
+        if level == Level.L3:
             return Decision(False, "refused", after_untrusted=tainted, message=L3_MESSAGE)
         if self.auto_approves(tool, args, ctx):
             return Decision(True, "approved")
@@ -58,7 +71,7 @@ class PermissionEngine:
             id=secrets.token_urlsafe(9),
             session_id=ctx.session_id,
             tool=tool.name,
-            level=tool.level,
+            level=level,
             args=args,
             after_untrusted=tainted,
             timeout_s=self.approval_timeout_s,

@@ -166,7 +166,9 @@ class ClaudeProvider:
             credential_present=self.credential_present(),
         )
 
-    def _request(self, messages: list[Message]) -> dict[str, Any]:
+    def _request(self, messages: list[Message], context: str | None = None) -> dict[str, Any]:
+        # The per-turn memory block follows the cached prefix (it changes every turn).
+        extra = [{"type": "text", "text": context}] if context else []
         return {
             "model": self.model,
             "max_tokens": self.max_tokens,
@@ -177,7 +179,8 @@ class ClaudeProvider:
                     "type": "text",
                     "text": self.system_prompt,
                     "cache_control": {"type": "ephemeral"},
-                }
+                },
+                *extra,
             ],
             "messages": [*self.examples, *messages],
             "output_config": {"effort": self.effort},
@@ -198,6 +201,7 @@ class ClaudeProvider:
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
         think: bool | None = None,  # ignored: the dormant provider uses its own effort setting
+        context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
         if tools and not ClaudeProvider._warned_tools:
             # Dormant provider (ADR-0005): tool mapping is not built; it answers without.
@@ -205,7 +209,7 @@ class ClaudeProvider:
             log.warning("claude provider: tools are not supported yet; answering without")
         try:
             client = self._get_client()
-            async with client.beta.messages.stream(**self._request(messages)) as stream:
+            async with client.beta.messages.stream(**self._request(messages, context)) as stream:
                 async for event in stream:
                     if cancel.is_set():
                         return  # leaving the context manager closes the HTTP stream

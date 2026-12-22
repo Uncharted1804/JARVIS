@@ -106,8 +106,12 @@ class LLMProvider(Protocol):
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
         think: bool | None = None,
+        context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
         """Stream one assistant turn. Must stop promptly once ``cancel`` is set.
+
+        ``context`` is per-turn system text (the <memory> block, ADR-0010), sent after the
+        fixed prefix and the date line so the cached prefix stays the same.
 
         ``think`` overrides the provider's thinking setting for this turn (None = its
         default); thinking text is never yielded as TextDelta.

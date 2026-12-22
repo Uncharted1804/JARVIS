@@ -19,7 +19,7 @@ from pydantic import BaseModel, ValidationError
 
 from jarvis.audit import AuditLog
 from jarvis.tools.base import Level, Tool, ToolResult, TurnContext
-from jarvis.tools.permissions import PermissionEngine
+from jarvis.tools.permissions import Decision, PermissionEngine, level_of
 from jarvis.tools.registry import ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -87,17 +87,38 @@ class ToolExecutor:
             self._audit(name, out, ctx, None)
             return out
         label = self.describe(name, arguments)
-        decision = await self.permissions.check(tool, parsed.model_dump(), ctx)
+        # A tool with plan() shows exactly what it will do on the approval card, and run()
+        # does exactly that (ctx.plan). No plan (None) = nothing to do, nothing to approve.
+        plan_fn = getattr(tool, "plan", None)
+        ctx.plan = None
+        args_shown = parsed.model_dump()
+        skip_check = False
+        if plan_fn is not None:
+            ctx.plan = await plan_fn(parsed)
+            if ctx.plan is None:
+                skip_check = True
+            else:
+                args_shown |= ctx.plan
+        level = level_of(tool, ctx)  # the level this call runs at (escalated if tainted)
+        decision = (
+            Decision(True, "allowed")
+            if skip_check
+            else await self.permissions.check(tool, args_shown, ctx)
+        )
         if not decision.allowed:
             out = Outcome(
                 ToolResult.fail(decision.message, summary=f"{tool.name}: {decision.outcome}"),
                 decision.outcome,
-                tool.level,
+                level,
                 int((time.monotonic() - t0) * 1000),
                 parsed,
                 label,
             )
             self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+            blocked = getattr(tool, "blocked_event", None)
+            if blocked and self.audit is not None and level != tool.level:
+                # An escalated call (memory_save after web content) that didn't go ahead.
+                self.audit.write(blocked, session_id=ctx.session_id, decision=decision.outcome)
             return out
         try:
             result = await asyncio.wait_for(tool.run(parsed, ctx), timeout=tool.timeout_s)
@@ -106,7 +127,7 @@ class ToolExecutor:
             out = Outcome(
                 ToolResult.fail("cancelled"),
                 "cancelled",
-                tool.level,
+                level,
                 int((time.monotonic() - t0) * 1000),
                 parsed,
                 label,
@@ -128,7 +149,7 @@ class ToolExecutor:
         out = Outcome(
             result,
             outcome,
-            tool.level,
+            level,
             int((time.monotonic() - t0) * 1000),
             parsed,
             label,
