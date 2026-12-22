@@ -1071,3 +1071,32 @@ def test_tts_strips_markdown_lists_and_bold() -> None:
     out = c.feed(text) + c.flush()
     assert all("*" not in o and not o.startswith(("1.", "-")) for o in out)
     assert "Anthropic grants, per BBC." in out and "Canada warns on attacks." in out
+
+
+NAMES = ["web_search", "web_fetch", "get_time", "open_url", "memory_save"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        'Web_search "weather in Pune January".',
+        'memory_save "Prefers Celsius and metric units" "preference"',
+        '`web_fetch(url="https://x.com")`',
+        "OPEN_URL: youtube.com",
+    ],
+)
+def test_tool_call_written_as_text_is_detected(text: str) -> None:
+    from jarvis.brain.agent import could_be_tool_text, is_tool_text
+
+    assert is_tool_text(text, NAMES)
+    assert could_be_tool_text(text[:6], NAMES)
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Web search says it's sunny.", "Getting there. It's 31 °C.", "web_search", "Openly, no."],
+)
+def test_normal_replies_are_not_tool_text(text: str) -> None:
+    from jarvis.brain.agent import is_tool_text
+
+    assert not is_tool_text(text, NAMES)

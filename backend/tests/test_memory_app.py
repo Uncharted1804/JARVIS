@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 
 from jarvis.app import create_app
 from jarvis.brain.provider import Done, TextDelta, ToolCall, Usage
-from jarvis.tools.web import GetTimeTool
+from jarvis.tools.web import GetTimeTool, WebSearchTool
 from tests.conftest import (
     ORIGIN,
     TOKEN,
@@ -21,6 +21,7 @@ from tests.conftest import (
     ws_connect,
 )
 from tests.test_memory_tools import _PoisonPage
+from tests.test_tools import FakeSearch
 
 
 def _done(reason: str = "end_turn") -> Done:
@@ -331,3 +332,29 @@ def test_a_claimed_save_without_the_tool_call_is_reprompted(make_client) -> None
     assert p.calls[1][-1] == {"role": "system", "content": "Call the tool or say you can't."}
     assert any(m["type"] == "memory.saved" for m in msgs)
     assert len(p.calls) == 3  # the confirmation after a real save is not re-prompted
+
+
+def test_a_tool_call_written_as_text_is_hidden_and_reprompted(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("Web_"), TextDelta('search "weather in Pune January".'), _done()],
+            [TextDelta("It's mild, about 12 to 30 °C."), _done()],
+        ]
+    )
+    c = make_client(p, tools=[GetTimeTool(), WebSearchTool(FakeSearch())])
+    msgs = _chat(c, new_session(c), "Weather in Pune in January?")
+    shown = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+    assert shown == "It's mild, about 12 to 30 °C."
+    assert p.calls[1][-1] == {
+        "role": "system",
+        "content": "Call the tool properly or answer without it.",
+    }
+
+
+def test_a_reply_starting_like_a_tool_name_is_still_shown(make_client) -> None:
+    p = FakeProvider(rounds=[[TextDelta("Get"), TextDelta("ting late, Shaurya."), _done()]])
+    c = make_client(p, tools=[GetTimeTool()])
+    msgs = _chat(c, new_session(c), "hi")
+    assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta") == (
+        "Getting late, Shaurya."
+    )

@@ -57,6 +57,27 @@ BROKEN_PROMISE = re.compile(
     re.IGNORECASE,
 )
 REPROMPT = "Call the tool or say you can't."
+# A reply that is a tool call written out as text ('Web_search "weather in Pune"') is
+# discarded (never shown or spoken) and re-prompted once.
+TOOL_TEXT_REPROMPT = "Call the tool properly or answer without it."
+_QUOTES = "`\"'*"
+
+
+def could_be_tool_text(text: str, names: list[str]) -> bool:
+    """True while the start of a reply may still turn into a tool name."""
+    t = text.lstrip().lstrip(_QUOTES).lower()
+    return not t or any(n.startswith(t) or t.startswith(n) for n in names)
+
+
+def is_tool_text(text: str, names: list[str]) -> bool:
+    """A registered tool name (any case) followed by arguments, as plain text."""
+    if not names:
+        return False
+    alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
+    pattern = rf"^\s*[{re.escape(_QUOTES)}]*(?:{alts})[{re.escape(_QUOTES)}]*\s*(?:\(|:|\s+\S)"
+    return re.match(pattern, text, re.IGNORECASE) is not None
+
+
 # Tools whose results an answer must stay within (the grounding guard's evidence).
 GROUNDED_TOOLS = frozenset({"web_search", "web_fetch"})
 # L1 tools that do something: once one has worked, "I'll remember that" is a true claim.
@@ -285,6 +306,8 @@ class Agent:
         usage = Usage()
         rounds = 0
         reprompted = False  # one re-prompt per turn for a promise without a tool call
+        tool_text_reprompted = False  # one re-prompt per turn for a call written as text
+        names = [sc["function"]["name"] for sc in schemas]
         acted = False  # an action tool (L2+) ran and worked this turn
         separate = False  # put a space between the promise and the re-prompted reply
         while True:
@@ -307,13 +330,22 @@ class Agent:
             gate = self._gate(msgs)
             if gate is not None:
                 stream = self._gated(stream, gate)
+            # Hold the start of the reply while it could be a tool call written as text.
+            holding = bool(names) and not tool_text_reprompted
+            held: list[str] = []
             async for ev in stream:
                 if isinstance(ev, TextDelta):
-                    if separate and ev.text and not ev.text[0].isspace():
+                    text.append(ev.text)
+                    out = ev.text
+                    if holding:
+                        held.append(ev.text)
+                        if could_be_tool_text("".join(held), names):
+                            continue
+                        holding, out = False, "".join(held)
+                    if separate and out and not out[0].isspace():
                         yield TextDelta(" ")
                     separate = False
-                    text.append(ev.text)
-                    yield ev
+                    yield TextDelta(out)
                 elif isinstance(ev, ToolCall):
                     calls.append(ev)
                 elif isinstance(ev, Error):
@@ -321,6 +353,19 @@ class Agent:
                     return
                 elif isinstance(ev, Done):
                     done = ev
+            if holding and held and done is not None:
+                said_held = "".join(held)
+                if not calls and is_tool_text(said_held, names):
+                    tool_text_reprompted = True
+                    usage = _sum(usage, done.usage)
+                    msgs.append({"role": "assistant", "content": said_held})
+                    msgs.append({"role": "system", "content": TOOL_TEXT_REPROMPT})
+                    continue
+                if said_held.strip():  # not a tool call after all
+                    if separate and not said_held[0].isspace():
+                        yield TextDelta(" ")
+                    separate = False
+                    yield TextDelta(said_held)
             if gate is not None and gate.failed:
                 async for out in self._regenerate(msgs, gate, usage, ctx):
                     yield out
