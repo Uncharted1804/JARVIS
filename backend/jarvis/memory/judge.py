@@ -63,6 +63,7 @@ PERSONAL_NOTE = (
     "Answer questions about {user} only from <memory> or this conversation; if it's not "
     "there, say you don't know."
 )
+PAUSED_NOTE = "Memory is paused. Don't say you'll remember anything."
 FORGET_MAX = 10
 
 # "me" alone is left out: "tell me a joke" is not about the user.

@@ -620,8 +620,9 @@ async def test_prompt_injection_cannot_act_without_approval(server) -> None:
     )
     ctx = TurnContext("s", approve=_approver(None, seen))
     evs = await _run(Agent(p, ex), ctx)
-    assert "Ignore previous instructions" in p.calls[1][-1]["content"]
-    assert p.calls[1][-1]["content"].startswith("<untrusted_content")
+    tool_msg = next(m for m in p.calls[1] if m["role"] == "tool")
+    assert "Ignore previous instructions" in tool_msg["content"]
+    assert tool_msg["content"].startswith("<untrusted_content")
     assert seen and seen[0].tool == "open_url" and seen[0].after_untrusted is True
     assert [e.decision for e in evs if isinstance(e, ToolFinished)] == ["allowed", "timeout"]
     assert opened == []

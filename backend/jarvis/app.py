@@ -25,7 +25,7 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.memory.api import memory_router
 from jarvis.memory.db import Database
 from jarvis.memory.episodes import EpisodeWriter
-from jarvis.memory.judge import PERSONAL_NOTE, MemoryJudge, asks_about_user
+from jarvis.memory.judge import PAUSED_NOTE, PERSONAL_NOTE, MemoryJudge, asks_about_user
 from jarvis.memory.service import MemoryService
 from jarvis.memory.sessions import SessionRepo
 from jarvis.memory.store import MemoryStore
@@ -182,6 +182,8 @@ def create_app(
     elif memory is not None:
         log.info("memory: this provider has no structured calls; nothing is saved from chat")
     side_tasks: set[asyncio.Task[Any]] = set()
+    # Extractor calls still running; the next turn waits for them so recall is never stale.
+    extracting: set[asyncio.Task[Any]] = set()
     names = {t.name for t in all_tools}
     registry = ToolRegistry(all_tools, [n for n in settings.tools.enabled if n in names])
     executor = ToolExecutor(
@@ -531,12 +533,19 @@ def create_app(
             await conn.send({**msg, "session_id": sid})
 
         # Automatic recall (ADR-0010): what the user has told JARVIS before, for this turn.
+        # A previous turn's extractor may still be saving: wait for it first.
+        if extracting:
+            await asyncio.gather(*list(extracting), return_exceptions=True)
         context = None
+        paused = False
         if memory is not None:
             try:
                 context = (await memory.recall(text, session_id=sid)).text
+                paused = await memory.store.paused()
             except Exception:
                 log.exception("memory recall failed")  # answer without it
+        if paused:
+            context = f"{context}\n{PAUSED_NOTE}" if context else PAUSED_NOTE
         ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
@@ -545,13 +554,23 @@ def create_app(
             note = PERSONAL_NOTE.format(user=settings.persona.user_name or "the user")
             context = f"{context}\n{note}" if context else note
             personal = f"{context}\n{settings.persona.user_name}\nJARVIS"
-        # The extractor runs beside the reply and sees only the user's message.
-        if judge is not None:
+
+        def _start_extractor() -> None:
+            """After the reply's last token (Ollama runs one request at a time, so beside
+            the reply it would delay the first token). Sees only the user's message."""
+            if judge is None:
+                return
+
+            async def _forget(ids: tuple[int, ...]) -> None:
+                if forget_exec is not None:  # the L2 card; the next turn doesn't wait on it
+                    await forget_exec.execute("memory_forget", {"ids": list(ids)}, ctx)
 
             async def _extract() -> None:
                 ex = await judge.extract(text, session_id=sid)
-                if ex.forget and forget_exec is not None:
-                    await forget_exec.execute("memory_forget", {"ids": list(ex.forget)}, ctx)
+                if ex.forget:
+                    f = asyncio.create_task(_forget(ex.forget))
+                    side_tasks.add(f)
+                    f.add_done_callback(side_tasks.discard)
                 if ex.saved is not None:
                     await notify(
                         {
@@ -562,8 +581,10 @@ def create_app(
                     )
 
             t = asyncio.create_task(_extract())
-            side_tasks.add(t)
-            t.add_done_callback(side_tasks.discard)
+            for group in (side_tasks, extracting):
+                group.add(t)
+                t.add_done_callback(group.discard)
+
         agent = Agent(
             provider,
             executor if registry.enabled else None,
@@ -624,6 +645,7 @@ def create_app(
                     return
                 elif isinstance(ev, Done):
                     finished = True
+                    _start_extractor()
                     if speaking and voice.speaker.owner is conn:
                         if ev.stop_reason == "refusal":
                             await voice.stop_speaking(reason="refusal")
@@ -669,6 +691,7 @@ def create_app(
             with contextlib.suppress(Exception):
                 await gen.aclose()  # type: ignore[attr-defined]
             if not finished:
+                _start_extractor()  # cancelled or failed: the user's words still count
                 if speaking and voice.speaker.owner is conn:
                     await voice.stop_speaking(reason="cancel")
                 await _cancelled(conn, s, "".join(parts))
