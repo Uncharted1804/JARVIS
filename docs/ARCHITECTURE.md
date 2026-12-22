@@ -193,6 +193,24 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
 - Text deltas of an answer built from web results arrive a sentence at a time, after
   the grounding guard has checked each one (ADR-0009).
 
+### Phase 4 additions (memory, ADR-0010)
+- HTTP (token required):
+  - `PATCH /api/sessions/{sid}` `{title}` (rename);
+  - `GET /api/sessions/{sid}/messages` → `{session, messages: [{role, text}]}`, the stored
+    transcript, so the Face can show a chat after a restart;
+  - `GET /memories?q=&kind=` → `{memories, paused}`, superseded memories included;
+  - `POST /memories` `{text, kind}`, `PATCH /memories/{id}` `{text?, pinned?}`,
+    `DELETE /memories/{id}`, `GET /memories/export` (JSON attachment),
+    `POST /memories/pause` `{paused}`. A secret or a save while paused → 409 with the
+    reason.
+- `hello` gains `memory: {enabled, paused}`.
+- server → client: `memory.saved {session_id, memory, superseded}` (the Face shows
+  "Remembered: … [Undo]"), `memory.not_saved {session_id, reason}` ("Not saved: …"),
+  `memory.deleted {ids}` (from any client, Undo included) and `memory.paused {paused}`
+  (broadcast). A forget arrives as an ordinary `approval_request` for `memory_forget`.
+- `DELETE /api/sessions/{sid}` deletes the messages but keeps the session's episode
+  summary.
+
 ### Claude request settings (`brain/claude.py`)
 Optional, dormant (ADR-0005): implemented, not verified live, not used by default.
 - `anthropic.AsyncAnthropic()` with no key argument; SDK 2.x (extra `claude`).
@@ -225,9 +243,9 @@ Config note: the Phase 1 spec names `chat.max_input_chars` /
 |---|---|---|
 | Config (non-secret) | `config/jarvis.toml` (+ `jarvis.local.toml` git-ignored) | 1 |
 | Secrets | Environment / `ant auth login` profile / Windows Credential Manager via `keyring` (later) | 1 |
-| Session transcripts | In memory only in Phase 1 | 1 |
+| Sessions and messages | SQLite `%LOCALAPPDATA%\JARVIS\memory.db` (`sessions`, `messages`); kept in memory for the live chat and written through | 4 |
 | Audit log | `logs/audit-YYYYMMDD.jsonl`, git-ignored, secrets redacted | 1 (basic), 3 (full) |
-| Memory | SQLite (`data/jarvis.db`, git-ignored), FTS5 first, vectors only if needed | 4 |
+| Memory | Same file: `memories` + FTS5 index `memories_fts` (triggers keep it in sync); no vectors (ADR-0010) | 4 |
 | Task state | Same SQLite DB | 6 |
 
 ## 6. Voice (Phase 2a + 2b as built)
@@ -337,6 +355,55 @@ one InputStream ──► wake thread: 80 ms int16 frames ──► openWakeWord
 - Stop cancels the turn's task, whatever is running: the model stream, a search or
   a pending approval.
 - A denied or unanswered approval ends the turn with a fixed line.
+
+## 7a. Memory (Phase 4 as built, ADR-0010)
+
+```
+ memory.db (%LOCALAPPDATA%\JARVIS, WAL)      one worker thread owns the connection;
+   sessions ─┬─ messages                      the event loop never runs a query
+             └─ (deleted: messages go, the episode stays)
+   memories (fact | preference | person | episode) ── FTS5 memories_fts (BM25)
+
+ user turn
+    │  recall (memory/service.py), ~1 ms
+    ▼
+     │  (waits first for the previous turn's extractor, if it's still running)
+    ▼
+ <memory> block: user name, then every live fact / preference / person note,
+   pinned first, then newest; an episode only if the message points to the past
+   (best FTS match, wrapped untrusted); cut to memory.recall_tokens (600), FTS
+   ranking deciding only what to drop
+    + fixed notes: first-person question → "answer only from <memory>…";
+      paused → "Memory is paused…"
+    │  sent as per-turn system text after the cached prefix and the date line
+    ▼
+ Agent (chat model; tools: web, time, open_url, memory_search)
+    reply guards, in order: tool call written as text (anywhere; held, re-prompted
+    once, else "Sorry, I tripped…") → grounding guard (web results, or for personal
+    questions <memory> + the session) → save-claim filter (paused, web content, or a
+    secret "remember" request)
+    │  reply streams to the Face / TTS
+    ▼  after the last token
+ Extractor (memory/judge.py): one Ollama call, format = JSON schema, think off,
+   temperature 0; sees ONLY the user's message + the live memory list
+    → {save, kind, text, replaces_id, forget_ids}
+    save: secrets refused · paused refused · duplicates skipped · replaces_id (live,
+          same kind) or word overlap ≥ 0.5 → old row superseded_by new
+          → memory.saved → Face chip "Remembered: … [Undo]"
+    forget_ids (live only) → L2 approval card listing the exact rows → deleted
+    a "remember …" request not kept → memory.not_saved → "Not saved: <reason>"
+
+ background (low priority): episode writer, every minute
+    idle ≥ 15 min (or deleted) and ≥ 4 new user turns, nothing streaming, voice idle,
+    not paused → local model, think off → 2–4 dated sentences → kind=episode
+    (a chat turn starting cancels it; retried later)
+```
+
+- Sessions persist: the list, titles, rename and history survive a restart; a refused
+  or empty cancelled turn is never written.
+- `memory.history_days` (0 = forever) prunes untouched chats hourly.
+- The Memory panel (Face) is the user's view of all of it: search, kind filter, add,
+  edit, pin, delete, export, pause.
 
 ## 7b. Computer control (Phase 3, preview)
 
