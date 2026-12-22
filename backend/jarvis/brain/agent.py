@@ -57,25 +57,81 @@ BROKEN_PROMISE = re.compile(
     re.IGNORECASE,
 )
 REPROMPT = "Call the tool or say you can't."
-# A reply that is a tool call written out as text ('Web_search "weather in Pune"') is
-# discarded (never shown or spoken) and re-prompted once.
+# A reply with a tool call written out as text, anywhere in it ('Web_search "weather in
+# Pune"', '<memory_search query="...">', '{"name": "web_search", ...}', 'get_time()') is
+# held back (never shown or spoken) and re-prompted once; if the retry does it again, the
+# reply is a fixed line.
 TOOL_TEXT_REPROMPT = "Call the tool properly or answer without it."
+TOOL_TEXT_FAILED = "Sorry, I tripped over that. Could you ask again?"
 _QUOTES = "`\"'*"
 
 
-def could_be_tool_text(text: str, names: list[str]) -> bool:
-    """True while the start of a reply may still turn into a tool name."""
-    t = text.lstrip().lstrip(_QUOTES).lower()
-    return not t or any(n.startswith(t) or t.startswith(n) for n in names)
+def _alts(names: list[str]) -> str:
+    return "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
 
 
 def is_tool_text(text: str, names: list[str]) -> bool:
-    """A registered tool name (any case) followed by arguments, as plain text."""
+    """A registered tool name (any case) written as a call anywhere in the text."""
     if not names:
         return False
-    alts = "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True))
-    pattern = rf"^\s*[{re.escape(_QUOTES)}]*(?:{alts})[{re.escape(_QUOTES)}]*\s*(?:\(|:|\s+\S)"
-    return re.match(pattern, text, re.IGNORECASE) is not None
+    a, q = _alts(names), re.escape(_QUOTES)
+    shapes = (
+        rf"<\s*/?\s*(?:{a})(?![\w])",  # <tool ...>...</tool>, <tool .../>
+        rf"\{{\s*\"(?:{a})\"\s*:",  # {"tool": ...}
+        rf"\{{\s*\"(?:name|tool|tool_name|function)\"\s*:\s*\"(?:{a})\"",  # {"name": "tool"}
+        rf"(?<![\w])(?:{a})\s*\(",  # tool(...)
+        rf"(?<![\w])(?:{a})[{q}]*\s*:?\s*(?:[\"'{{\[]|\w+\s*=)",  # tool "x", tool: {...}, tool q=
+        rf"^\s*[{q}]*(?:{a})[{q}]*\s*(?:\(|:|\s+\S)",  # a reply that starts with the name
+    )
+    return any(re.search(p, text, re.IGNORECASE) for p in shapes)
+
+
+class ToolTextScanner:
+    """Releases streamed text up to the first place a tool call could start ('<', '{' or
+    a registered tool name); from there it holds everything until the reply is complete.
+    A trailing word that could still become a tool name waits for the next chunk."""
+
+    def __init__(self, names: list[str]) -> None:
+        self.names = [n.lower() for n in names]
+        self._name = (
+            re.compile(rf"(?<![\w])(?:{_alts(names)})(?![\w])", re.IGNORECASE) if names else None
+        )
+        self.text = ""
+        self.released = 0
+        self.locked = False
+
+    def feed(self, chunk: str) -> str:
+        self.text += chunk
+        if self.locked:
+            return ""
+        rest = self.text[self.released :]
+        if self._name is None:
+            self.released = len(self.text)
+            return rest
+        found = [i for i in (rest.find("<"), rest.find("{")) if i >= 0]
+        if m := self._name.search(rest):
+            found.append(m.start())
+        if found:
+            cut = min(found)
+            self.locked = True
+        else:
+            w = re.search(r"\w+$", rest)
+            partial = w is not None and any(n.startswith(w.group().lower()) for n in self.names)
+            cut = w.start() if partial and w else len(rest)
+        self.released += cut
+        return rest[:cut]
+
+    @property
+    def pending(self) -> str:
+        return self.text[self.released :]
+
+    @property
+    def shown(self) -> str:
+        return self.text[: self.released]
+
+
+def _strip_markup(text: str) -> str:
+    return re.sub(r"<[^>]*>|[*_`#]", "", text).strip()
 
 
 # Tools whose results an answer must stay within (the grounding guard's evidence).
@@ -196,6 +252,8 @@ class Agent:
         # and names) plus the conversation, when no web results are in play.
         self.personal = personal
         self.personal_stats = GroundingStats()
+        self.tool_text_reprompted = False  # a tool call written as text was re-prompted
+        self.tool_text_failed = False  # ...and the retry did it again (fixed line said)
         self.found: list[tuple[str, Source]] = []
         self._evidence: list[str] = []  # web tool results this turn
 
@@ -326,7 +384,7 @@ class Agent:
         if done is None:  # cancelled
             return
         body = "".join(parts).strip()
-        if not body or unsupported(body, gate.evidence):
+        if not _strip_markup(body) or unsupported(body, gate.evidence):
             gate.stats.fallback = True
             body = PERSONAL_FALLBACK
         if gate.said:  # a continuation: its own sentence, capitalised
@@ -371,6 +429,7 @@ class Agent:
         tool_text_reprompted = False  # one re-prompt per turn for a call written as text
         names = [sc["function"]["name"] for sc in schemas]
         untrusted_noted = False
+        shown: list[str] = []  # text released to the user this turn
         acted = False  # an action tool (L2+) ran and worked this turn
         separate = False  # put a space between the promise and the re-prompted reply
         while True:
@@ -393,22 +452,18 @@ class Agent:
             gate = self._gate(msgs)
             if gate is not None:
                 stream = self._gated(stream, gate)
-            # Hold the start of the reply while it could be a tool call written as text.
-            holding = bool(names) and not tool_text_reprompted
-            held: list[str] = []
+            # Hold back anything that could be a tool call written as text.
+            scan = ToolTextScanner(names)
             async for ev in stream:
                 if isinstance(ev, TextDelta):
                     text.append(ev.text)
-                    out = ev.text
-                    if holding:
-                        held.append(ev.text)
-                        if could_be_tool_text("".join(held), names):
-                            continue
-                        holding, out = False, "".join(held)
-                    if separate and out and not out[0].isspace():
-                        yield TextDelta(" ")
-                    separate = False
-                    yield TextDelta(out)
+                    out = scan.feed(ev.text)
+                    if out:
+                        if separate and not out[0].isspace():
+                            yield TextDelta(" ")
+                        separate = False
+                        shown.append(out)
+                        yield TextDelta(out)
                 elif isinstance(ev, ToolCall):
                     calls.append(ev)
                 elif isinstance(ev, Error):
@@ -416,19 +471,36 @@ class Agent:
                     return
                 elif isinstance(ev, Done):
                     done = ev
-            if holding and held and done is not None:
-                said_held = "".join(held)
-                if not calls and is_tool_text(said_held, names):
-                    tool_text_reprompted = True
+            # A tool call written as text comes before the grounding guards: the guard may
+            # have stopped the stream on it (gate.raw has everything the model wrote).
+            stopped = gate is not None and gate.failed is not None
+            wrote = "".join(gate.raw) if stopped and gate is not None else scan.text
+            if (
+                not calls
+                and (stopped or (scan.pending and done is not None))
+                and is_tool_text(wrote, names)
+            ):
+                if done is not None:
                     usage = _sum(usage, done.usage)
-                    msgs.append({"role": "assistant", "content": said_held})
+                if not tool_text_reprompted:
+                    tool_text_reprompted = self.tool_text_reprompted = True
+                    msgs.append({"role": "assistant", "content": wrote})
                     msgs.append({"role": "system", "content": TOOL_TEXT_REPROMPT})
+                    separate = bool(scan.shown.strip())
                     continue
-                if said_held.strip():  # not a tool call after all
-                    if separate and not said_held[0].isspace():
+                self.tool_text_failed = True
+                yield TextDelta((" " if "".join(shown).strip() else "") + TOOL_TEXT_FAILED)
+                model = done.model if done is not None else self.provider.model
+                yield Done(usage=usage, stop_reason="end_turn", model=model, content=[])
+                return
+            if scan.pending and done is not None:
+                held = scan.pending
+                if held.strip():  # not a tool call after all
+                    if separate and not held[0].isspace():
                         yield TextDelta(" ")
                     separate = False
-                    yield TextDelta(said_held)
+                    shown.append(held)
+                    yield TextDelta(held)
             if gate is not None and gate.failed:
                 regen = self._regenerate_personal if gate.personal else self._regenerate
                 async for out in regen(msgs, gate, usage, ctx):
@@ -445,6 +517,10 @@ class Agent:
                 continue
             if not calls or last or self.executor is None:
                 stop = done.stop_reason if done.stop_reason != "tool_use" else "end_turn"
+                # Personal question, nothing left after markup: the fixed line (ADR-0010).
+                if self.personal_stats.active and not _strip_markup("".join(shown)):
+                    self.personal_stats.fallback = True
+                    yield TextDelta(PERSONAL_FALLBACK)
                 yield Done(
                     usage=usage,
                     stop_reason=stop,

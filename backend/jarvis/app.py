@@ -662,6 +662,13 @@ def create_app(
                             hold_ms=g.hold_ms,
                             retry_ms=g.retry_ms if g.retry else None,
                         )
+                    if agent.tool_text_reprompted:  # counts only, never the text
+                        audit.write(
+                            "chat.tool_text",
+                            session_id=sid,
+                            reprompted=True,
+                            failed=agent.tool_text_failed,
+                        )
                     pg = agent.personal_stats
                     if personal is not None:  # counts only
                         audit.write(

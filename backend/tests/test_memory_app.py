@@ -487,3 +487,51 @@ def test_untrusted_web_content_adds_the_fixed_note(make_client) -> None:
     }
     assert note in p.calls[1]
     assert note not in p.calls[0]
+
+
+XML_CALL = '<memory_search query="Where did I grow up?" limit=1></memory_search>'
+
+
+def test_xml_tool_call_is_hidden_reprompted_then_replaced(make_client, settings) -> None:
+    p = FakeProvider(
+        rounds=[[TextDelta(XML_CALL), _done()], [TextDelta(XML_CALL), _done()]],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "Where did I grow up?")
+    assert _shown(msgs) == "Sorry, I tripped over that. Could you ask again?"
+    assert p.calls[1][-1] == {
+        "role": "system",
+        "content": "Call the tool properly or answer without it.",
+    }
+    raw = _audit_text(settings)
+    assert '"chat.tool_text"' in raw and '"failed": true' in raw
+    assert "memory_search query" not in raw  # counts only
+
+
+def test_xml_tool_call_then_a_real_answer(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("<memory_"), TextDelta('search query="x"></memory_search>'), _done()],
+            [TextDelta("I don't know where you grew up. Want me to remember it?"), _done()],
+        ],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "Where did I grow up?")
+    assert _shown(msgs) == "I don't know where you grew up. Want me to remember it?"
+
+
+def test_personal_reply_empty_after_markup_gets_the_fixed_line(make_client) -> None:
+    p = FakeProvider(deltas=["**", "  "], structured=_judge())
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "Where did I grow up?")
+    assert _shown(msgs).endswith("You haven't told me that yet. Want me to remember it?")
+
+
+def test_a_sentence_mentioning_web_search_is_shown(make_client) -> None:
+    p = FakeProvider(deltas=["I can do a web search for that if you like."])
+    c = make_client(p, tools=[GetTimeTool(), WebSearchTool(FakeSearch())])
+    msgs = _chat(c, new_session(c), "hi")
+    assert _shown(msgs) == "I can do a web search for that if you like."
+    assert len(p.calls) == 1

@@ -1072,30 +1072,62 @@ def test_tts_strips_markdown_lists_and_bold() -> None:
     assert "Anthropic grants, per BBC." in out and "Canada warns on attacks." in out
 
 
-NAMES = ["web_search", "web_fetch", "get_time", "open_url", "memory_save"]
+NAMES = ["web_search", "web_fetch", "get_time", "open_url", "memory_search"]
 
 
 @pytest.mark.parametrize(
     "text",
     [
+        # a bare name with arguments (the Pune case)
         'Web_search "weather in Pune January".',
-        'memory_save "Prefers Celsius and metric units" "preference"',
-        '`web_fetch(url="https://x.com")`',
         "OPEN_URL: youtube.com",
+        'Sure, one moment. web_search "pune weather"',
+        "memory_search query=dog",
+        # <tool ...>...</tool> and <tool .../>
+        '<memory_search query="Where did I grow up?" limit=1></memory_search>',
+        'Let me look. <web_search query="pune"/>',
+        "<GET_TIME></GET_TIME>",
+        # JSON
+        '{"name": "web_search", "arguments": {"query": "pune"}}',
+        'Here: {"tool": "memory_search", "query": "dog"}',
+        '{"web_fetch": {"url": "https://x.com"}}',
+        # tool(...)
+        '`web_fetch(url="https://x.com")`',
+        "I'll check: get_time()",
     ],
 )
 def test_tool_call_written_as_text_is_detected(text: str) -> None:
-    from jarvis.brain.agent import could_be_tool_text, is_tool_text
+    from jarvis.brain.agent import is_tool_text
 
     assert is_tool_text(text, NAMES)
-    assert could_be_tool_text(text[:6], NAMES)
 
 
 @pytest.mark.parametrize(
     "text",
-    ["Web search says it's sunny.", "Getting there. It's 31 °C.", "web_search", "Openly, no."],
+    [
+        "I can do a web search for that if you like.",
+        "Web search says it's sunny.",
+        "Getting there. It's 31 °C.",
+        "web_search",
+        "Openly, no.",
+        "Bruno.",
+        "I <3 Pune {roughly}.",
+    ],
 )
 def test_normal_replies_are_not_tool_text(text: str) -> None:
     from jarvis.brain.agent import is_tool_text
 
     assert not is_tool_text(text, NAMES)
+
+
+def test_scanner_releases_until_a_call_could_start() -> None:
+    from jarvis.brain.agent import ToolTextScanner
+
+    sc = ToolTextScanner(NAMES)
+    out = sc.feed("I can do a web search for that. ")
+    assert out == "I can do a web search for that. "  # "web" + space isn't a tool name
+    assert sc.feed("Let me <memory_se") == "Let me "
+    assert sc.feed('arch query="x">') == "" and sc.pending.startswith("<memory_search")
+    sc2 = ToolTextScanner(NAMES)
+    assert sc2.feed("Hello we") == "Hello "  # "we" could still become web_search
+    assert sc2.feed("ll done.") == "well done."
