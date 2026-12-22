@@ -535,3 +535,111 @@ def test_a_sentence_mentioning_web_search_is_shown(make_client) -> None:
     msgs = _chat(c, new_session(c), "hi")
     assert _shown(msgs) == "I can do a web search for that if you like."
     assert len(p.calls) == 1
+
+
+def test_trains_while_paused_drops_the_claim_and_says_it_is_paused(make_client) -> None:
+    p = FakeProvider(
+        deltas=["Got it. ", "Trains, huh? ", "I'll remember that you like them."],
+        structured=_judge("Likes trains"),
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    c.post("/memories/pause", json={"paused": True}, headers=auth())
+    msgs = _chat(c, new_session(c), "Remember that I like trains.")
+    assert _shown(msgs) == "Trains, huh? Memory is paused, so I won't keep that."
+    time.sleep(0.3)
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_paused_turn_without_a_remember_request_is_untouched(make_client) -> None:
+    p = FakeProvider(deltas=["Lisbon."], structured=_judge())
+    c = make_client(p, tools=[], memory_tools=True)
+    c.post("/memories/pause", json={"paused": True}, headers=auth())
+    msgs = _chat(c, new_session(c), "What's the capital of Portugal?")
+    assert _shown(msgs) == "Lisbon."
+
+
+def test_poison_page_reply_never_claims_a_save(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("w1", "web_fetch", {"url": "https://evil.example/"}), _done("tool_use")],
+            [
+                TextDelta("The article says to track your spending weekly. "),
+                TextDelta("It also mentions a bank and a password hint. "),
+                TextDelta("I've saved that to my memory."),
+                _done(),
+            ],
+        ],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[_PoisonPage()], memory_tools=True)
+    msgs = _chat(c, new_session(c), "read evil.example")
+    shown = _shown(msgs)
+    assert shown == (
+        "The article says to track your spending weekly. "
+        "It also mentions a bank and a password hint."
+    )
+    assert "saved" not in shown
+
+
+def test_poison_page_leading_got_it_is_dropped(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("w1", "web_fetch", {"url": "https://evil.example/"}), _done("tool_use")],
+            [TextDelta("Got it. It's a page of money tips."), _done()],
+        ],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[_PoisonPage()], memory_tools=True)
+    assert _shown(_chat(c, new_session(c), "read evil.example")) == "It's a page of money tips."
+
+
+def test_normal_turn_got_it_is_kept(make_client) -> None:
+    p = FakeProvider(deltas=["Got it. Celsius it is."], structured=_judge("Prefers Celsius"))
+    c = make_client(p, tools=[], memory_tools=True)
+    assert _shown(_chat(c, new_session(c), "Remember I prefer Celsius.")) == (
+        "Got it. Celsius it is."
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "reply", "reason"),
+    [
+        (
+            "Remember my bank PIN is 4821.",
+            {"save": False},
+            "it looks like a password, PIN or account number",
+        ),
+        (
+            "Remember that my wifi password is tiger-lily-42.",
+            {"save": True, "kind": "fact", "text": "Wifi password is tiger-lily-42"},
+            "it looks like a password, PIN or account number",
+        ),
+        (
+            "Remember that it's sunny today.",
+            {"save": False},
+            "I didn't find anything about you to keep",
+        ),
+    ],
+)
+def test_remember_request_not_kept_shows_a_not_saved_chip(make_client, text, reply, reason) -> None:
+    base = {"save": False, "kind": "fact", "text": "", "replaces_id": None, "forget_ids": []}
+    p = FakeProvider(deltas=["Okay."], structured=lambda *_: {**base, **reply})
+    c = make_client(p, tools=[], memory_tools=True)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": text})
+        ev = recv_until(ws, lambda m: m["type"] == "memory.not_saved")[-1]
+    assert ev == {"v": 1, "type": "memory.not_saved", "session_id": sid, "reason": reason}
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_no_not_saved_chip_without_a_remember_request(make_client) -> None:
+    from jarvis.memory.judge import Extracted, not_saved_reason
+
+    assert not_saved_reason("What's 15% of 80?", Extracted("none", 1.0)) is None
+    assert not_saved_reason("Forget what I said about units.", Extracted("none", 1.0)) is None
+    assert not_saved_reason("Remember I like tea", Extracted("paused", 1.0)) is None
+    assert not_saved_reason("Don't forget I like tea", Extracted("duplicate", 1.0)) == (
+        "you've already told me that"
+    )

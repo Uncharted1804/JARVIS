@@ -25,7 +25,13 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.memory.api import memory_router
 from jarvis.memory.db import Database
 from jarvis.memory.episodes import EpisodeWriter
-from jarvis.memory.judge import PAUSED_NOTE, PERSONAL_NOTE, MemoryJudge, asks_about_user
+from jarvis.memory.judge import (
+    PAUSED_NOTE,
+    PERSONAL_NOTE,
+    MemoryJudge,
+    asks_about_user,
+    not_saved_reason,
+)
 from jarvis.memory.service import MemoryService
 from jarvis.memory.sessions import SessionRepo
 from jarvis.memory.store import MemoryStore
@@ -571,6 +577,9 @@ def create_app(
                     f = asyncio.create_task(_forget(ex.forget))
                     side_tasks.add(f)
                     f.add_done_callback(side_tasks.discard)
+                reason = not_saved_reason(text, ex)
+                if reason:  # "remember ..." that wasn't kept: say so in the Face
+                    await notify({"type": "memory.not_saved", "reason": reason})
                 if ex.saved is not None:
                     await notify(
                         {
@@ -594,6 +603,7 @@ def create_app(
             grounding_guard=settings.tools.grounding_guard,
             context=context,
             personal=personal,
+            paused=paused,
         )
         gen = agent.run(list(s.messages), ctx)
         try:

@@ -19,6 +19,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Protocol
 
+from jarvis.memory.secrets import secret_reason
 from jarvis.memory.service import MemoryService, Refused
 from jarvis.memory.store import SAVE_KINDS, Memory, Saved, overlap
 
@@ -64,6 +65,12 @@ PERSONAL_NOTE = (
     "there, say you don't know."
 )
 PAUSED_NOTE = "Memory is paused. Don't say you'll remember anything."
+# "Remember...", "keep in mind...", "note that...", "don't forget...": an explicit request.
+REMEMBER_RE = re.compile(
+    r"\b(?:remember|keep (?:it |that |this )?in mind|make a note|note (?:that|down)"
+    r"|don['\u2019]t forget)\b",
+    re.IGNORECASE,
+)
 FORGET_MAX = 10
 
 # "me" alone is left out: "tell me a joke" is not about the user.
@@ -92,6 +99,24 @@ class Extracted:
     ms: float
     saved: Saved | None = None
     forget: tuple[int, ...] = ()  # live ids to forget, after the user approves them
+
+
+def not_saved_reason(message: str, ex: Extracted) -> str | None:
+    """For a "remember ..." request the extractor didn't save: why, for the Face's
+    "Not saved: ..." chip. None when nothing needs saying (saved, forget, paused, or no
+    request)."""
+    if ex.saved is not None or ex.decision in ("forget", "paused"):
+        return None
+    forget = re.match(r"\s*(?:please\s+)?forget\b", message, re.IGNORECASE)
+    if not REMEMBER_RE.search(message) or forget:
+        return None
+    if ex.decision == "refused" or secret_reason(message):
+        return "it looks like a password, PIN or account number"
+    if ex.decision == "duplicate":
+        return "you've already told me that"
+    if ex.decision == "failed":
+        return "the memory check didn't work"
+    return "I didn't find anything about you to keep"
 
 
 class MemoryJudge:

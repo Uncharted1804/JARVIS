@@ -171,6 +171,8 @@ export type ServerMessage =
       memory: MemoryItem;
       superseded: number[];
     }
+  // A "remember ..." request the extractor didn't keep: "Not saved: <reason>".
+  | { v: 1; type: "memory.not_saved"; session_id: string; reason: string }
   | { v: 1; type: "memory.deleted"; ids: number[]; session_id?: string }
   | { v: 1; type: "memory.paused"; paused: boolean }
   // Sent before chat.done when the answer used web results.
@@ -237,6 +239,7 @@ const SERVER_TYPES = new Set([
   "approval_request",
   "sources",
   "memory.saved",
+  "memory.not_saved",
   "memory.deleted",
   "memory.paused",
 ]);

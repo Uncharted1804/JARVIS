@@ -85,8 +85,14 @@ export function Chat({
         )}
         {messages.map((m) =>
           m.role === "memory" ? (
-            <div key={m.id} className={`memchip${m.undone ? " memchip--undone" : ""}`} role="status">
-              <span className="memchip__label">{m.undone ? "Forgotten:" : "Remembered:"}</span>
+            <div
+              key={m.id}
+              className={`memchip${m.undone || m.notSaved ? " memchip--undone" : ""}`}
+              role="status"
+            >
+              <span className="memchip__label">
+                {m.notSaved ? "Not saved:" : m.undone ? "Forgotten:" : "Remembered:"}
+              </span>
               <span className="memchip__text">{m.text}</span>
               {!m.undone && m.memoryId !== undefined && onUndoMemory && (
                 <button

@@ -28,7 +28,7 @@ const mem = (id: number, text: string): MemoryItem => ({
 
 describe("memory (Phase 4)", () => {
   it("parses the memory messages", () => {
-    for (const type of ["memory.saved", "memory.deleted", "memory.paused"]) {
+    for (const type of ["memory.saved", "memory.not_saved", "memory.deleted", "memory.paused"]) {
       expect(parseServerMessage(JSON.stringify({ v: 1, type }))).not.toBeNull();
     }
   });
@@ -57,6 +57,21 @@ describe("memory (Phase 4)", () => {
     s = server(s, { v: 1, type: "memory.deleted", ids: [7] });
     expect(s.transcripts.s1![1]!.undone).toBe(true);
     expect(s.memoryRev).toBe(rev + 1);
+  });
+
+  it("a remember request that wasn't kept shows a Not saved chip without Undo", () => {
+    let s = reducer(base(), { kind: "sent", sessionId: "s1", text: "Remember my PIN is 4821" });
+    s = server(s, { v: 1, type: "chat.delta", session_id: "s1", text: "I can't keep that." });
+    s = server(s, {
+      v: 1, type: "memory.not_saved", session_id: "s1",
+      reason: "it looks like a password, PIN or account number",
+    });
+    const t = s.transcripts.s1!;
+    expect(t.map((m) => m.role)).toEqual(["user", "assistant", "memory"]);
+    expect(t[2]).toMatchObject({
+      text: "it looks like a password, PIN or account number", notSaved: true,
+    });
+    expect(t[2]!.memoryId).toBeUndefined();
   });
 
   it("pause from any client updates the header state", () => {

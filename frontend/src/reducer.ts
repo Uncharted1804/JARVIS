@@ -18,6 +18,7 @@ export interface ChatMessage {
   role: "user" | "assistant" | "notice" | "tool" | "memory";
   text: string;
   memoryId?: number; // role "memory": the "Remembered: …" chip
+  notSaved?: boolean; // role "memory": the "Not saved: <reason>" chip (no Undo)
   undone?: boolean; // that memory has since been deleted (Undo or the Memory panel)
   streaming?: boolean;
   meta?: string;
@@ -275,6 +276,11 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         ]),
         memoryRev: state.memoryRev + 1,
       };
+    case "memory.not_saved":
+      return updateTranscript(state, msg.session_id, (msgs) => [
+        ...closeStreaming(msgs),
+        { id: nextId(), role: "memory", text: msg.reason, notSaved: true },
+      ]);
     case "memory.deleted": {
       const gone = new Set(msg.ids);
       const transcripts: Record<string, ChatMessage[]> = {};
