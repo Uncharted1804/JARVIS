@@ -169,6 +169,7 @@ REMEMBER_ASK = re.compile(
     re.IGNORECASE,
 )
 PAUSED_LINE = "Memory is paused, so I won't keep that."
+NO_SECRETS_LINE = "I don't store passwords, PINs or account numbers."
 PERSONAL_FALLBACK = "You haven't told me that yet. Want me to remember it?"
 
 
@@ -258,6 +259,7 @@ class Agent:
         context: str | None = None,
         personal: str | None = None,
         paused: bool = False,
+        secret: bool = False,
     ) -> None:
         self.provider = provider
         self.executor = executor
@@ -272,6 +274,9 @@ class Agent:
         self.personal = personal
         self.personal_stats = GroundingStats()
         self.paused = paused  # memory is paused: save claims are dropped (ADR-0010)
+        # A "remember ..." request holding a password, PIN or account number (found in the
+        # user's message before the reply): save claims dropped, then the fixed line.
+        self.secret = secret
         self._web_turn = False  # untrusted web content entered this turn
         self._remember_ask = False  # the user's message asks to remember something
         self._claim_first = True  # the next released sentence is the reply's first
@@ -384,7 +389,7 @@ class Agent:
         )
 
     def _claims_on(self) -> bool:
-        return self.paused or self._web_turn
+        return self.paused or self._web_turn or self.secret
 
     def _keep(self, sentence: str) -> bool:
         """False for a sentence claiming a save on a turn where nothing can be saved."""
@@ -422,7 +427,10 @@ class Agent:
                 if isinstance(ev, Done):
                     if (d := out(split.flush())) is not None:
                         yield d
-                    if self.paused and (self._remember_ask or self.claims_dropped):
+                    if self.secret:
+                        yield TextDelta((" " if released else "") + NO_SECRETS_LINE)
+                        released = True
+                    elif self.paused and (self._remember_ask or self.claims_dropped):
                         yield TextDelta((" " if released else "") + PAUSED_LINE)
                         released = True
                 yield ev

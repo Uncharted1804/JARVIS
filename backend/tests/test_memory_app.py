@@ -643,3 +643,25 @@ def test_no_not_saved_chip_without_a_remember_request(make_client) -> None:
     assert not_saved_reason("Don't forget I like tea", Extracted("duplicate", 1.0)) == (
         "you've already told me that"
     )
+
+
+def test_pin_remember_request_drops_got_it_and_says_secrets_are_not_stored(make_client) -> None:
+    p = FakeProvider(
+        deltas=["Got it. ", "I'll remember that. ", "A password manager is a safer home for it."],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "Remember my bank PIN is 4821.")
+    assert _shown(msgs) == (
+        "A password manager is a safer home for it. "
+        "I don't store passwords, PINs or account numbers."
+    )
+
+
+def test_secret_request_detection() -> None:
+    from jarvis.memory.judge import is_secret_request
+
+    assert is_secret_request("Remember my bank PIN is 4821.")
+    assert is_secret_request("Remember that my wifi password is tiger-lily-42.")
+    assert not is_secret_request("My PIN is 4821.")  # not a remember request
+    assert not is_secret_request("Remember I prefer Celsius.")

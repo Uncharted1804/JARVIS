@@ -30,6 +30,7 @@ from jarvis.memory.judge import (
     PERSONAL_NOTE,
     MemoryJudge,
     asks_about_user,
+    is_secret_request,
     not_saved_reason,
 )
 from jarvis.memory.service import MemoryService
@@ -604,6 +605,7 @@ def create_app(
             context=context,
             personal=personal,
             paused=paused,
+            secret=memory is not None and is_secret_request(text),
         )
         gen = agent.run(list(s.messages), ctx)
         try:

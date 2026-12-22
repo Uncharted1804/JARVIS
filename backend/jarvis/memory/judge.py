@@ -101,6 +101,11 @@ class Extracted:
     forget: tuple[int, ...] = ()  # live ids to forget, after the user approves them
 
 
+def is_secret_request(message: str) -> bool:
+    """A "remember ..." request holding a password, PIN or account number."""
+    return bool(REMEMBER_RE.search(message) and secret_reason(message))
+
+
 def not_saved_reason(message: str, ex: Extracted) -> str | None:
     """For a "remember ..." request the extractor didn't save: why, for the Face's
     "Not saved: ..." chip. None when nothing needs saying (saved, forget, paused, or no
