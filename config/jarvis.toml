@@ -29,7 +29,7 @@ max_tokens = 16000
 [tools]
 # Tools the model may call (ADR-0008). Every call goes through the permission engine:
 # L1 runs, L2 asks you in the Face first, L3 is refused.
-enabled = ["web_search", "web_fetch", "get_time", "open_url"]
+enabled = ["web_search", "web_fetch", "get_time", "open_url", "memory_save", "memory_search", "memory_forget"]
 max_rounds = 4              # tool rounds per question, then it must answer
 think_after_tools = false   # think before answering from tool results (slower, no better grounding: ADR-0009)
 grounding_guard = true      # hold back numbers, dates and names that aren't in the web results
@@ -47,6 +47,19 @@ read_pages = 2              # web_search reads the top results itself; falls thr
 read_chars = 2500           # text kept per page read that way
 read_budget_s = 4           # time for those reads; they start as soon as results arrive
 read_skip_domains = ["msn.com"]  # sites a plain fetch can't read: listed, never read
+
+[memory]
+# Sessions and long-term memory in %LOCALAPPDATA%\JARVIS\memory.db (ADR-0010).
+# Not encrypted: it relies on your Windows account (docs/SECURITY.md).
+enabled = true
+history_days = 0            # delete chats not touched for this many days (0 = keep forever)
+recall_k = 5                # memories matching your message added to each turn
+recall_min_score = 0.0      # minimum relevance (-bm25) for a match; 0 = any match
+recall_tokens = 400         # size of the <memory> block
+supersede_overlap = 0.5     # word overlap at which a new memory replaces an old one
+episodes = true             # summarise finished conversations (local model, in the background)
+episode_idle_min = 15       # a chat idle this long is summarised
+episode_min_user_turns = 4  # ...if it had at least this many of your messages
 
 [permissions]
 approval_timeout_s = 60     # an unanswered approval request counts as "deny"

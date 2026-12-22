@@ -199,7 +199,15 @@ class LLMConfig(BaseModel):
         return self.provider == "claude"
 
 
-KNOWN_TOOLS = ("web_search", "web_fetch", "get_time", "open_url")
+KNOWN_TOOLS = (
+    "web_search",
+    "web_fetch",
+    "get_time",
+    "open_url",
+    "memory_save",
+    "memory_search",
+    "memory_forget",
+)
 
 
 class WebToolsConfig(BaseModel):

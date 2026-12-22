@@ -22,6 +22,13 @@ from jarvis.brain.factory import make_provider
 from jarvis.brain.provider import Done, Error, LLMProvider, TextDelta
 from jarvis.config import Settings
 from jarvis.cost import CostTracker, response_cost
+from jarvis.memory.api import memory_router
+from jarvis.memory.db import Database
+from jarvis.memory.episodes import EpisodeWriter
+from jarvis.memory.service import MemoryService
+from jarvis.memory.sessions import SessionRepo
+from jarvis.memory.store import MemoryStore
+from jarvis.memory.tools import MemoryForgetTool, MemorySaveTool, MemorySearchTool
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
@@ -111,6 +118,10 @@ class CreateSession(BaseModel):
     title: str | None = Field(default=None, max_length=100)
 
 
+class RenameSession(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
+
+
 # ---- app factory ---------------------------------------------------------------------
 
 
@@ -123,22 +134,40 @@ def create_app(
     restrict_token_file: bool = True,
     voice: VoiceManager | None = None,
     tools: list[Tool] | None = None,
+    memory_tools: bool | None = None,
 ) -> FastAPI:
+    """`memory_tools`: register memory_save/search/forget (default: yes, unless `tools`
+    is given, as tests do)."""
     token = token or new_token()
     if provider is None:
         provider = make_provider(settings)
     paid = provider.paid  # cost meter + daily cap only for a paid provider (ADR-0005)
-    store = SessionStore(settings.max_history_messages)
     audit = AuditLog(settings.audit.dir, log_content=settings.audit.log_content)
+    # Sessions and memories on disk (ADR-0010); off: in-memory sessions, no memory.
+    mcfg = settings.memory
+    db = Database(mcfg.resolved_db_path()) if mcfg.enabled else None
+    repo = SessionRepo(db) if db is not None else None
+    store = SessionStore(settings.max_history_messages, repo)
+    loaded = store.load()
+    memory: MemoryService | None = None
+    if db is not None:
+        memory = MemoryService(
+            MemoryStore(db, supersede_overlap=mcfg.supersede_overlap),
+            mcfg,
+            audit=audit,
+            user_name=settings.persona.user_name,
+        )
+        log.info("memory: %s (%d sessions, fts5=%s)", mcfg.resolved_db_path(), loaded, db.fts)
     costs = CostTracker(settings.daily_spend_cap_usd)
     started = time.monotonic()
     if voice is None:
         voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
     # Tools (ADR-0008): every call goes through the permission engine in the executor.
-    registry = ToolRegistry(
-        tools if tools is not None else build_tools(settings.tools),
-        [n for n in settings.tools.enabled if tools is None or n in {t.name for t in tools}],
-    )
+    all_tools: list[Tool] = list(tools if tools is not None else build_tools(settings.tools))
+    if memory is not None and (memory_tools if memory_tools is not None else tools is None):
+        all_tools += [MemorySaveTool(memory), MemorySearchTool(memory), MemoryForgetTool(memory)]
+    names = {t.name for t in all_tools}
+    registry = ToolRegistry(all_tools, [n for n in settings.tools.enabled if n in names])
     executor = ToolExecutor(
         registry, PermissionEngine(settings.permissions.approval_timeout_s), audit
     )
@@ -150,6 +179,42 @@ def create_app(
             log.info("ollama warm-up: %s ready in %.1f s", provider.model, time.monotonic() - t0)
         except Exception as e:  # Ollama down: chat reports it when used
             log.warning("ollama warm-up failed: %s", type(e).__name__)
+
+    conns: set[_Connection] = set()
+
+    async def broadcast(msg: dict[str, Any]) -> None:
+        for c in list(conns):
+            await c.send(msg)
+
+    def _busy() -> bool:
+        """A reply streaming or the voice in use: background model work waits."""
+        return any(s.busy for s in store.list()) or voice.listening or voice.speaker.speaking
+
+    episodes: EpisodeWriter | None = None
+    if memory is not None and repo is not None:
+        episodes = EpisodeWriter(
+            mcfg,
+            memory,
+            store,
+            repo,
+            provider,
+            busy=_busy,
+            user_name=settings.persona.user_name,
+        )
+
+    async def _prune_forever() -> None:
+        """Retention (memory.history_days): drop chats not touched for that long."""
+        while True:
+            if repo is not None and mcfg.history_days > 0:
+                try:
+                    ids = await repo.prune(time.time() - mcfg.history_days * 86400)
+                    for sid in ids:
+                        store.forget_loaded(sid)
+                    if ids:
+                        audit.write("session.pruned", count=len(ids))
+                except Exception:
+                    log.exception("session prune failed")
+            await asyncio.sleep(3600)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -164,15 +229,25 @@ def create_app(
             if callable(getattr(provider, "warmup", None)):
                 warming.append(asyncio.create_task(_warm_brain()))
         voice.start_hotkeys()  # system-wide keys (voice.hotkeys); no admin rights needed
+        background: list[asyncio.Task[None]] = []
+        if episodes is not None:
+            background.append(asyncio.create_task(episodes.run_forever()))
+        if repo is not None:
+            background.append(asyncio.create_task(_prune_forever()))
         yield
         for s in store.list():
             if s.task and not s.task.done():
                 s.cancel.set()
                 s.task.cancel()
-        for t in warming:
+        for t in warming + background:
             if not t.done():
                 t.cancel()
+        if episodes is not None:
+            episodes.preempt()
+            await episodes.close()
         await voice.close()
+        if db is not None:
+            db.close()  # pending writes are flushed first (FIFO on the db thread)
 
     app = FastAPI(title="JARVIS Bridge", version=__version__, lifespan=lifespan)
     app.state.settings = settings
@@ -182,11 +257,14 @@ def create_app(
     app.state.provider = provider
     app.state.voice = voice
     app.state.tools = registry
+    app.state.memory = memory
+    app.state.episodes = episodes
+    app.state.db = db
 
     app.add_middleware(
         CORSMiddleware,
         allow_origins=settings.allowed_origins,
-        allow_methods=["GET", "POST", "DELETE"],
+        allow_methods=["GET", "POST", "PATCH", "DELETE"],
         allow_headers=["Authorization", "Content-Type"],
     )
 
@@ -195,6 +273,8 @@ def create_app(
             raise HTTPException(status_code=401, detail="missing or invalid token")
 
     auth = [Depends(require_token)]
+    if memory is not None:
+        app.include_router(memory_router(memory, auth, broadcast))
 
     # ---- HTTP ------------------------------------------------------------------------
 
@@ -233,10 +313,34 @@ def create_app(
         s = store.create(body.title if body else None)
         return s.summary()
 
+    @app.patch("/api/sessions/{sid}", dependencies=auth)
+    async def rename_session(sid: str, body: RenameSession) -> dict[str, Any]:
+        s = store.rename(sid, " ".join(body.title.split()))
+        if s is None:
+            raise HTTPException(status_code=404, detail="no such session")
+        return s.summary()
+
+    @app.get("/api/sessions/{sid}/messages", dependencies=auth)
+    async def session_messages(sid: str) -> dict[str, Any]:
+        """The stored transcript, so the Face can show a chat after a restart."""
+        s = store.get(sid)
+        if s is None:
+            raise HTTPException(status_code=404, detail="no such session")
+        msgs = await repo.messages(sid) if repo is not None else list(s.messages)
+        return {"session": s.summary(), "messages": [_shown(m) for m in msgs]}
+
     @app.delete("/api/sessions/{sid}", dependencies=auth, status_code=204)
     async def delete_session(sid: str) -> None:
-        if not store.delete(sid):
+        s = store.get(sid)
+        if s is None:
             raise HTTPException(status_code=404, detail="no such session")
+        # Its messages go; a summary of it (episode memory) is kept, and written now if
+        # it had enough turns that no summary covers yet.
+        if episodes is not None and repo is not None:
+            msgs = await repo.messages(sid)
+            await episodes.on_delete(sid, msgs, s.user_turns, s.summarized_turns)
+        store.delete(sid)
+        audit.write("session.deleted", session_id=sid)
 
     # ---- WebSocket -------------------------------------------------------------------
 
@@ -254,12 +358,17 @@ def create_app(
             return
 
         conn = _Connection(ws)
+        conns.add(conn)
         await conn.send(
             {
                 "type": "hello",
                 "model": provider.model,
                 "provider": provider.name,
                 "paid": paid,
+                "memory": {
+                    "enabled": memory is not None,
+                    "paused": await memory.store.paused() if memory is not None else False,
+                },
                 **_cost_fields(),
             }
         )
@@ -273,6 +382,7 @@ def create_app(
             pass
         finally:
             conn.closed = True
+            conns.discard(conn)
             conn.deny_pending()  # an open approval request on a closed socket = deny
             await voice.disconnect(conn)  # closes the mic if it was listening for us
             for t in conn.tasks:
@@ -355,6 +465,8 @@ def create_app(
             return "daily_cap"
 
         s.busy = True
+        if episodes is not None:
+            episodes.preempt()  # a summary in progress gives way to the user
         s.cancel = asyncio.Event()
         s.task = asyncio.create_task(_run_chat(conn, s, text, mark, hands_free))
         conn.tasks.add(s.task)
@@ -399,7 +511,17 @@ def create_app(
         async def approve(req: ApprovalRequest) -> bool:
             return await conn.ask(req)
 
-        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve)
+        async def notify(msg: dict[str, Any]) -> None:
+            await conn.send({**msg, "session_id": sid})
+
+        # Automatic recall (ADR-0010): what the user has told JARVIS before, for this turn.
+        context = None
+        if memory is not None:
+            try:
+                context = (await memory.recall(text, session_id=sid)).text
+            except Exception:
+                log.exception("memory recall failed")  # answer without it
+        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
         agent = Agent(
             provider,
             executor if registry.enabled else None,
@@ -407,6 +529,7 @@ def create_app(
             max_chars=settings.tools.web.max_chars,
             think_after_tools=settings.tools.think_after_tools,
             grounding_guard=settings.tools.grounding_guard,
+            context=context,
         )
         gen = agent.run(list(s.messages), ctx)
         try:
@@ -574,6 +697,14 @@ def create_app(
         await conn.send({"type": "state", "state": "idle", "session_id": s.id})
 
     return app
+
+
+def _shown(m: dict[str, Any]) -> dict[str, Any]:
+    """A stored message as the Face shows it: role and plain text."""
+    c = m["content"]
+    if not isinstance(c, str):
+        c = "".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+    return {"role": m["role"], "text": c}
 
 
 def _stop_detail(stop_reason: str | None) -> str | None:

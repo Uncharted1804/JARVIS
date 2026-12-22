@@ -360,6 +360,7 @@ def make_client(settings: Settings):
         provider: FakeProvider | None = None,
         voice: VoiceManager | None = None,
         tools: list | None = None,
+        memory_tools: bool | None = None,
         **overrides,
     ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
@@ -370,6 +371,7 @@ def make_client(settings: Settings):
             restrict_token_file=False,
             voice=voice,
             tools=tools,
+            memory_tools=memory_tools,
         )
         c = TestClient(app)
         c.__enter__()
