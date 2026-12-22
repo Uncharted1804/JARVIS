@@ -1,5 +1,7 @@
+import { useState } from "react";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { Chat } from "./components/Chat";
+import { MemoryPanel } from "./components/MemoryPanel";
 import { Reactor } from "./components/Reactor";
 import { SessionList } from "./components/SessionList";
 import { VoiceControls } from "./components/VoiceControls";
@@ -20,7 +22,9 @@ export function App() {
     stop,
     newSession,
     deleteSession,
+    renameSession,
     select,
+    memory,
     pttStart,
     pttStop,
     stopSpeaking,
@@ -29,6 +33,7 @@ export function App() {
     answerApproval,
     hasToken,
   } = useBridge();
+  const [memoryOpen, setMemoryOpen] = useState(false);
   const active = state.activeId;
   const messages = active ? (state.transcripts[active] ?? []) : [];
   const busy = active ? Boolean(state.busy[active]) : false;
@@ -58,7 +63,28 @@ export function App() {
             Mic on · Listening for “Hey JARVIS”
           </button>
         )}
+        {state.memoryEnabled && state.memoryPaused && (
+          <button
+            type="button"
+            className="memory-paused"
+            title="Memory is paused: nothing new is saved. Click to manage."
+            onClick={() => setMemoryOpen(true)}
+          >
+            Memory paused
+          </button>
+        )}
         <div className="header__right">
+          {state.memoryEnabled && (
+            <button
+              type="button"
+              className="pill pill--button"
+              aria-pressed={memoryOpen}
+              title="What JARVIS remembers about you"
+              onClick={() => setMemoryOpen((o) => !o)}
+            >
+              Memory
+            </button>
+          )}
           <div className="mode" role="group" aria-label="Reply mode">
             {(["voice", "text"] as const).map((m) => (
               <button
@@ -106,6 +132,8 @@ export function App() {
           onSelect={select}
           onNew={() => void newSession()}
           onDelete={(id) => void deleteSession(id)}
+          onRename={(id, title) => void renameSession(id, title).catch(() => undefined)}
+          memoryEnabled={state.memoryEnabled}
         />
         <div className="stage">
           <Reactor
@@ -144,7 +172,16 @@ export function App() {
           canSend={online && active !== null}
           onSend={send}
           onStop={stop}
+          onUndoMemory={(id) => void memory.remove(id).catch(() => undefined)}
         />
+        {memoryOpen && state.memoryEnabled && (
+          <MemoryPanel
+            api={memory}
+            paused={state.memoryPaused}
+            rev={state.memoryRev}
+            onClose={() => setMemoryOpen(false)}
+          />
+        )}
       </main>
     </div>
   );
