@@ -182,6 +182,9 @@ def test_forget_needs_an_id_or_a_query() -> None:
         ForgetArgs()
     with pytest.raises(ValueError):
         ForgetArgs(id=1, query="x")
+    with pytest.raises(ValueError):
+        ForgetArgs(id=1, ids=[2])
+    assert ForgetArgs(ids=[1, 2]).ids == [1, 2]
 
 
 async def test_search_tool_marks_episodes_untrusted(db) -> None:

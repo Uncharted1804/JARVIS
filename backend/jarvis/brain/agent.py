@@ -49,10 +49,10 @@ MAX_SOURCES = 5
 BROKEN_PROMISE = re.compile(
     r"\b(?:I['\u2019]ll|I will|I['\u2019]m going to|let me)\s+(?:go ahead and |now |just |also )?"
     r"(?:open|send|set|launch|start|play|call|text|book|order|remind|check|try|look|search"
-    r"|forget|delete)\b"
+    r")\b"
     r"|\bI(?:['\u2019]ve| have)\s+(?:just |now |also )?"
     r"(?:opened|sent|set|launched|started|played|booked|ordered|texted|called"
-    r"|forgotten|deleted)\b"
+    r")\b"
     r"|\bopening (?:it|that|this|the|[\w-]+\.(?:com|org|net|in|io))\b",
     re.IGNORECASE,
 )
@@ -91,6 +91,9 @@ GUARD_CONTINUE = (
 NOT_DONE = {"denied": "Okay, I've left it.", "timeout": "No answer, so I've left it."}
 COULDNT_CONFIRM_REST = "I couldn't confirm the rest."
 COULDNT_CONFIRM = "I couldn't confirm that from what I found."
+# Personal questions (ADR-0010): the answer may only use <memory> and the conversation.
+PERSONAL_NOTE = "Not in memory: {claims}. Say you don't know and offer to remember it."
+PERSONAL_FALLBACK = "You haven't told me that yet. Want me to remember it?"
 
 
 @dataclass
@@ -103,6 +106,7 @@ class GroundingStats:
     dropped: int = 0  # sentences of the second attempt left out
     hold_ms: int = 0  # first model token -> first sentence released
     retry_ms: int = 0  # failed sentence found -> end of the regenerated answer
+    fallback: bool = False  # personal: the retry failed too, so the fixed line was said
 
 
 @dataclass
@@ -114,6 +118,7 @@ class _Gate:
     raw: list[str] = field(default_factory=list)  # everything the model wrote
     failed: list[str] | None = None  # unsupported claims of the sentence that failed
     started: float | None = None
+    personal: bool = False  # evidence is <memory> and the conversation, not web results
 
 
 @dataclass(frozen=True)
@@ -175,6 +180,7 @@ class Agent:
         think_after_tools: bool = False,
         grounding_guard: bool = False,
         context: str | None = None,
+        personal: str | None = None,
     ) -> None:
         self.provider = provider
         self.executor = executor
@@ -184,6 +190,10 @@ class Agent:
         self.grounding_guard = grounding_guard
         self.context = context  # per-turn system text: the <memory> block (ADR-0010)
         self.grounding = GroundingStats()
+        # A question about the user: answers are checked against this (the <memory> block
+        # and names) plus the conversation, when no web results are in play.
+        self.personal = personal
+        self.personal_stats = GroundingStats()
         self.found: list[tuple[str, Source]] = []
         self._evidence: list[str] = []  # web tool results this turn
 
@@ -287,7 +297,57 @@ class Agent:
             done_reason=done.done_reason,
         )
 
+    async def _regenerate_personal(
+        self, msgs: list[Message], gate: _Gate, usage: Usage, ctx: TurnContext
+    ) -> AsyncIterator[AgentEvent]:
+        """One more attempt with the unsupported claims named, checked whole; if it still
+        has one, the fixed line instead."""
+        t0 = time.monotonic()
+        gate.stats.retry = True
+        msgs.append({"role": "assistant", "content": "".join(gate.raw)})
+        note = PERSONAL_NOTE.format(claims=", ".join(gate.failed or []))
+        if gate.said:
+            note += " " + GUARD_CONTINUE.format(said="".join(gate.said).strip())
+        msgs.append({"role": "system", "content": note})
+        parts: list[str] = []
+        done: Done | None = None
+        async for ev in self.provider.stream_chat(
+            msgs, cancel=ctx.cancel, tools=None, think=None, context=self.context
+        ):
+            if isinstance(ev, TextDelta):
+                parts.append(ev.text)
+            elif isinstance(ev, Error):
+                yield ev
+                return
+            elif isinstance(ev, Done):
+                done = ev
+        if done is None:  # cancelled
+            return
+        body = "".join(parts).strip()
+        if not body or unsupported(body, gate.evidence):
+            gate.stats.fallback = True
+            body = PERSONAL_FALLBACK
+        if gate.said:  # a continuation: its own sentence, capitalised
+            body = " " + body[:1].upper() + body[1:]
+        yield TextDelta(body)
+        gate.stats.retry_ms = round((time.monotonic() - t0) * 1000)
+        stop = done.stop_reason if done.stop_reason != "tool_use" else "end_turn"
+        yield Done(
+            usage=_sum(usage, done.usage),
+            stop_reason=stop,
+            model=done.model,
+            content=[],
+            detail=done.detail,
+            tokens_per_s=done.tokens_per_s,
+            done_reason=done.done_reason,
+        )
+
     def _gate(self, msgs: list[Message]) -> _Gate | None:
+        if self.grounding_guard and not self._evidence and self.personal is not None:
+            self.personal_stats.active = True
+            said = [m["content"] for m in msgs if isinstance(m.get("content"), str)]
+            ev = Evidence(self.personal, *said, format_now(local_now()))
+            return _Gate(ev, self.personal_stats, said=[], personal=True)
         if not (self.grounding_guard and self._evidence):
             return None
         self.grounding.active = True
@@ -367,7 +427,8 @@ class Agent:
                     separate = False
                     yield TextDelta(said_held)
             if gate is not None and gate.failed:
-                async for out in self._regenerate(msgs, gate, usage, ctx):
+                regen = self._regenerate_personal if gate.personal else self._regenerate
+                async for out in regen(msgs, gate, usage, ctx):
                     yield out
                 return
             if done is None:  # cancelled

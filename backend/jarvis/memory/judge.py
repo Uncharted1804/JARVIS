@@ -1,15 +1,15 @@
 """Memory decisions as focused structured calls, not chat tool calls (ADR-0010).
 
-- The extractor decides, after each user message, whether it holds something to remember.
-  It sees only the user's own message and the list of live memories: never tool results
-  or web content, so a page can't plant a memory (the poisoning guard by construction).
-  It runs beside the reply, off the critical path.
-- The personal-question check runs before the reply, only when a cheap heuristic says
-  the message asks about the user, and tells the model which memories answer it, or
-  that none does.
-
-Both are one Ollama call with `format` = a JSON schema, think off, temperature 0 and a
-short num_predict. Any failure means "do nothing".
+- The extractor decides, after each user message, whether it holds something to remember
+  or asks to forget something. It sees only the user's own message and the list of live
+  memories: never tool results or web content, so a page can't plant or remove a memory
+  (the poisoning guard by construction). It runs beside the reply, off the critical path.
+  It is one Ollama call with `format` = a JSON schema, think off, temperature 0 and a
+  short num_predict. Any failure means "do nothing". A forget still goes through the L2
+  approval card (app.py).
+- Personal questions ("where did I grow up?", found by a cheap heuristic) get a fixed
+  note for the turn, and the answer is checked by the grounding guard against <memory>
+  and the conversation (brain/agent.py).
 """
 
 from __future__ import annotations
@@ -36,16 +36,9 @@ EXTRACT_SCHEMA: dict[str, Any] = {
         "kind": {"type": "string", "enum": list(SAVE_KINDS)},
         "text": {"type": "string"},
         "replaces_id": {"type": ["integer", "null"]},
+        "forget_ids": {"type": "array", "items": {"type": "integer"}},
     },
-    "required": ["save", "kind", "text", "replaces_id"],
-}
-CHECK_SCHEMA: dict[str, Any] = {
-    "type": "object",
-    "properties": {
-        "about_user": {"type": "boolean"},
-        "answered_by": {"type": "array", "items": {"type": "integer"}},
-    },
-    "required": ["about_user", "answered_by"],
+    "required": ["save", "kind", "text", "replaces_id", "forget_ids"],
 }
 
 EXTRACT_PROMPT = """You keep a personal assistant's long-term memory about {user}.
@@ -61,15 +54,16 @@ If saving:
   "Sister is called Asha", "Works as a data engineer", "Wants to be called Shaurya".
 - replaces_id: the id of an existing memory this updates or contradicts, else null.
 If it only repeats an existing memory, don't save.
-If not saving: save false, kind fact, text "", replaces_id null."""
+If not saving: save false, kind fact, text "", replaces_id null.
+forget_ids: only if {user} asks you to forget something, the ids of the existing memories
+they mean (then save false); otherwise []."""
 
-CHECK_PROMPT = """Decide whether {user}'s message asks about {user} themselves: their
-life, job, family, pets, likes, past or plans. Questions about the world, the weather,
-news or general advice are not about {user}, even if they say "I" or "my".
-answered_by: the ids of the listed memories that answer the question (empty if none)."""
-
-NOTE_NONE = "No memory answers this. Say you don't know and offer to remember it."
-NOTE_SOME = "These memories answer this question: {items}. Answer from them."
+# Added to the turn when the message asks about the user (ADR-0010).
+PERSONAL_NOTE = (
+    "Answer questions about {user} only from <memory> or this conversation; if it's not "
+    "there, say you don't know."
+)
+FORGET_MAX = 10
 
 # "me" alone is left out: "tell me a joke" is not about the user.
 _FIRST_PERSON = re.compile(r"\b(?:i|i['\u2019](?:m|ve|d)|my|mine|myself)\b", re.I)
@@ -93,18 +87,10 @@ def _listing(memories: list[Memory]) -> str:
 
 @dataclass
 class Extracted:
-    decision: str  # saved | skip | none | duplicate | refused | paused | failed
+    decision: str  # saved | forget | none | duplicate | refused | paused | failed
     ms: float
     saved: Saved | None = None
-
-
-@dataclass
-class Checked:
-    ran: bool
-    ms: float = 0.0
-    about_user: bool = False
-    ids: tuple[int, ...] = ()
-    note: str | None = None
+    forget: tuple[int, ...] = ()  # live ids to forget, after the user approves them
 
 
 class MemoryJudge:
@@ -119,13 +105,16 @@ class MemoryJudge:
     async def extract(self, message: str, *, session_id: str | None = None) -> Extracted:
         t0 = time.perf_counter()
 
-        def done(decision: str, saved: Saved | None = None) -> Extracted:
-            out = Extracted(decision, (time.perf_counter() - t0) * 1000, saved)
+        def done(
+            decision: str, saved: Saved | None = None, forget: tuple[int, ...] = ()
+        ) -> Extracted:
+            out = Extracted(decision, (time.perf_counter() - t0) * 1000, saved, forget)
             self.memory._audit(
                 "memory.extract",
                 session_id=session_id,
                 decision=decision,
                 memory_id=saved.memory.id if saved else None,
+                forget_count=len(forget) or None,
                 ms=round(out.ms),
             )
             return out
@@ -142,11 +131,19 @@ class MemoryJudge:
         )
         if r is None:
             return done("failed")
+        live = {m.id: m for m in notes}
+        # forget_ids count only for existing, live memories.
+        forget = tuple(
+            i
+            for i in dict.fromkeys(r.get("forget_ids") or [])
+            if isinstance(i, int) and not isinstance(i, bool) and i in live
+        )[:FORGET_MAX]
+        if forget:
+            return done("forget", forget=forget)
         text = " ".join(str(r.get("text") or "").split())
         kind = r.get("kind")
         if not r.get("save") or len(text) < 2 or kind not in SAVE_KINDS:
             return done("none")
-        live = {m.id: m for m in notes}
         rid = r.get("replaces_id")
         # replaces_id counts only for an existing, live memory of the same kind.
         replaces = (rid,) if isinstance(rid, int) and rid in live and live[rid].kind == kind else ()
@@ -157,29 +154,3 @@ class MemoryJudge:
         except Refused:
             return done("refused")
         return done("saved", saved)
-
-    async def check(self, message: str) -> Checked:
-        """The personal-question check; ran=False (0 ms) when the heuristic says no."""
-        if not asks_about_user(message):
-            return Checked(ran=False)
-        t0 = time.perf_counter()
-        notes = await self._notes()
-        user = f"Memories:\n{_listing(notes)}\n\n{self.user}'s message:\n{message[:1000]}"
-        r = await self.llm.structured(
-            CHECK_PROMPT.format(user=self.user), user, CHECK_SCHEMA, num_predict=40
-        )
-        ms = (time.perf_counter() - t0) * 1000
-        if r is None or not r.get("about_user"):
-            return Checked(ran=True, ms=ms)
-        by_id = {m.id: m for m in notes}
-        ids = tuple(
-            i
-            for i in dict.fromkeys(r.get("answered_by") or [])
-            if isinstance(i, int) and i in by_id
-        )
-        if ids:
-            items = "; ".join(f"[{i}] {by_id[i].text}" for i in ids)
-            note = NOTE_SOME.format(items=items)
-        else:
-            note = NOTE_NONE
-        return Checked(ran=True, ms=ms, about_user=True, ids=ids, note=note)

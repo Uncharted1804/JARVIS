@@ -120,10 +120,14 @@ class ForgetArgs(BaseModel):
         default=None, max_length=200, description="Or: words matching what to forget."
     )
 
+    ids: list[int] | None = Field(
+        default=None, max_length=10, description="Or: several memory ids (the extractor)."
+    )
+
     @model_validator(mode="after")
     def _one(self) -> ForgetArgs:
-        if (self.id is None) == (not self.query):
-            raise ValueError("give either id or query")
+        if sum((self.id is not None, bool(self.query), bool(self.ids))) != 1:
+            raise ValueError("give one of id, query or ids")
         return self
 
 
@@ -149,9 +153,10 @@ class MemoryForgetTool:
     async def plan(self, args: ForgetArgs) -> dict[str, Any] | None:
         """What the approval card shows, and exactly what run() deletes. None: nothing
         matches, so there's nothing to approve."""
-        if args.id is not None:
-            m = await self.memory.store.get(args.id)
-            found = [m] if m is not None else []
+        if args.id is not None or args.ids:
+            wanted = [args.id] if args.id is not None else list(args.ids or [])
+            got = [await self.memory.store.get(i) for i in wanted]
+            found = [m for m in got if m is not None]
         else:
             found = [m for m, _ in await self.memory.store.search(args.query or "", self.MAX)]
         if not found:

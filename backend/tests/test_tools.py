@@ -857,8 +857,6 @@ def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
         "Opening youtube.com now.",
         "I couldn't find it. Let me check that again.",
         "I'll send it to Rahul.",
-        "Got it. I'll forget your dog's name.",
-        "I've deleted that.",
     ],
 )
 def test_broken_promise_pattern_matches(text: str) -> None:
@@ -878,6 +876,7 @@ def test_broken_promise_pattern_matches(text: str) -> None:
         "Do you remember the name of the place?",
         "I don't remember anything about that.",
         "Got it, I'll remember that.",
+        "I'll forget it once you confirm.",
     ],
 )
 def test_broken_promise_pattern_ignores_normal_replies(text: str) -> None:

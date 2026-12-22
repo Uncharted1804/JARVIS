@@ -209,35 +209,6 @@ def test_cors_allows_patch(make_client) -> None:
 # ---- the chat loop -------------------------------------------------------------------------
 
 
-def test_forget_over_ws_lists_the_memories_and_deletes_on_approval(make_client) -> None:
-    p = FakeProvider(
-        rounds=[
-            [ToolCall("f1", "memory_forget", {"query": "units"}), _done("tool_use")],
-            [TextDelta("Done, forgotten."), _done()],
-        ]
-    )
-    c = make_client(p, tools=[], memory_tools=True)
-    keep = c.post(
-        "/memories", json={"text": "Sister is called Asha", "kind": "person"}, headers=auth()
-    ).json()["memory"]["id"]
-    gone = c.post(
-        "/memories", json={"text": "Prefers metric units", "kind": "preference"}, headers=auth()
-    ).json()["memory"]["id"]
-    sid = new_session(c)
-    with ws_connect(c) as ws:
-        _greet(ws)
-        ws.send_json({"type": "chat.send", "session_id": sid, "text": "Forget my units thing"})
-        req = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
-        assert req["tool"] == "memory_forget" and req["level"] == "L2"
-        assert req["args"]["memories"] == [
-            {"id": gone, "kind": "preference", "text": "Prefers metric units"}
-        ]
-        ws.send_json({"type": "approval_response", "id": req["id"], "approve": True})
-        msgs = recv_until(ws, _is_done)
-    assert {"v": 1, "type": "memory.deleted", "ids": [gone], "session_id": sid} in msgs
-    assert [m["id"] for m in c.get("/memories", headers=auth()).json()["memories"]] == [keep]
-
-
 def test_a_tool_call_written_as_text_is_hidden_and_reprompted(make_client) -> None:
     p = FakeProvider(
         rounds=[
@@ -264,18 +235,17 @@ def test_a_reply_starting_like_a_tool_name_is_still_shown(make_client) -> None:
     )
 
 
-def _judge(save_text: str | None, kind: str = "preference", replaces=None, answered=None):
-    """A fake memory judge: the extractor saves `save_text`; the personal check says
-    the message is about the user, answered by `answered` (None = not about the user)."""
+def _judge(save_text: str | None = None, kind: str = "preference", replaces=None, forget=()):
+    """A fake extractor: saves `save_text`, or asks to forget the ids in `forget`."""
 
     def fn(system: str, user: str, schema: dict) -> dict:
-        if "save" in schema["properties"]:
-            if save_text is None:
-                return {"save": False, "kind": "fact", "text": "", "replaces_id": None}
-            return {"save": True, "kind": kind, "text": save_text, "replaces_id": replaces}
-        if answered is None:
-            return {"about_user": False, "answered_by": []}
-        return {"about_user": True, "answered_by": answered}
+        return {
+            "save": save_text is not None,
+            "kind": kind,
+            "text": save_text or "",
+            "replaces_id": replaces,
+            "forget_ids": list(forget),
+        }
 
     return fn
 
@@ -357,26 +327,114 @@ def test_extractor_respects_pause_and_secrets(make_client) -> None:
     assert c.get("/memories", headers=auth()).json()["memories"] == []
 
 
-def test_personal_question_with_no_memory_gets_the_dont_know_note(make_client) -> None:
-    p = FakeProvider(deltas=["I don't know yet."], structured=_judge(None, answered=[]))
+def _shown(msgs) -> str:
+    return "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+
+
+def test_coffee_forget_goes_through_the_extractor_and_the_approval_card(make_client) -> None:
+    p = FakeProvider(deltas=["I'll forget it once you confirm."])
     c = make_client(p, tools=[], memory_tools=True)
-    _chat(c, new_session(c), "Where did I grow up?")
-    assert "No memory answers this. Say you don't know" in (p.context_seen[0] or "")
+    keep = c.post(
+        "/memories", json={"text": "Sister is called Asha", "kind": "person"}, headers=auth()
+    ).json()["memory"]["id"]
+    gone = c.post(
+        "/memories",
+        json={"text": "Prefers black coffee with no sugar", "kind": "preference"},
+        headers=auth(),
+    ).json()["memory"]["id"]
+    p.structured_fn = _judge(forget=[gone, 999])  # 999 isn't a live memory: ignored
+    # memory_forget is not a chat tool any more.
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json(
+            {"type": "chat.send", "session_id": sid, "text": "Forget what I said about my coffee."}
+        )
+        req = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
+        assert req["tool"] == "memory_forget" and req["level"] == "L2"
+        assert req["args"]["memories"] == [
+            {"id": gone, "kind": "preference", "text": "Prefers black coffee with no sugar"}
+        ]
+        ws.send_json({"type": "approval_response", "id": req["id"], "approve": True})
+        msgs = recv_until(ws, lambda m: m["type"] == "memory.deleted")
+    assert msgs[-1]["ids"] == [gone]
+    assert [m["id"] for m in c.get("/memories", headers=auth()).json()["memories"]] == [keep]
+    assert all(
+        "memory_forget" not in {t["function"]["name"] for t in tools} for tools in p.tools_seen
+    )
 
 
-def test_personal_question_names_the_answering_memory(make_client) -> None:
-    p = FakeProvider(deltas=["Asha."], structured=_judge(None, answered=[1, 99]))
+def test_coffee_forget_denied_keeps_it(make_client) -> None:
+    p = FakeProvider(deltas=["Okay."])
+    c = make_client(p, tools=[], memory_tools=True)
+    mid = c.post(
+        "/memories", json={"text": "Takes coffee black", "kind": "preference"}, headers=auth()
+    ).json()["memory"]["id"]
+    p.structured_fn = _judge(forget=[mid])
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": "Forget my coffee thing"})
+        req = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
+        ws.send_json({"type": "approval_response", "id": req["id"], "approve": False})
+        time.sleep(0.3)  # the forget runs beside the reply
+    assert len(c.get("/memories", headers=auth()).json()["memories"]) == 1
+
+
+def test_delhi_is_not_in_memory_so_it_is_regenerated_then_replaced(make_client, settings) -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("You grew up in Delhi, Shaurya."), _done()],
+            [TextDelta("You grew up in Delhi."), _done()],
+        ],
+        structured=_judge(),
+    )
     c = make_client(p, tools=[], memory_tools=True)
     c.post("/memories", json={"text": "Sister is called Asha", "kind": "person"}, headers=auth())
-    _chat(c, new_session(c), "What's my sister called?")
-    ctx = p.context_seen[0] or ""
-    assert "These memories answer this question: [1] Sister is called Asha" in ctx
-    assert "[99]" not in ctx
+    msgs = _chat(c, new_session(c), "Where did I grow up?")
+    assert _shown(msgs) == "You haven't told me that yet. Want me to remember it?"
+    assert "Answer questions about Shaurya only from <memory>" in (p.context_seen[0] or "")
+    assert p.calls[1][-1] == {
+        "role": "system",
+        "content": "Not in memory: Delhi. Say you don't know and offer to remember it.",
+    }
+    raw = _audit_text(settings)
+    assert '"memory.personal_guard"' in raw and '"fallback": true' in raw
+    assert "Delhi" not in raw  # counts only
 
 
-def test_no_personal_check_for_other_messages(make_client) -> None:
-    p = FakeProvider(deltas=["Sunny."], structured=_judge(None, answered=[]))
+def test_delhi_retry_that_says_it_doesnt_know_is_shown(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("You grew up in Delhi."), _done()],
+            [TextDelta("You haven't told me where you grew up. Want me to remember it?"), _done()],
+        ],
+        structured=_judge(),
+    )
     c = make_client(p, tools=[], memory_tools=True)
-    _chat(c, new_session(c), "What's the weather in Pune?")
-    assert all("Decide whether" not in sys for sys, _ in p.structured_calls)
-    assert "No memory answers" not in (p.context_seen[0] or "")
+    msgs = _chat(c, new_session(c), "Where did I grow up?")
+    assert _shown(msgs) == "You haven't told me where you grew up. Want me to remember it?"
+
+
+def test_data_engineer_from_memory_is_answered(make_client) -> None:
+    p = FakeProvider(
+        deltas=["You work as a data engineer at a fintech startup, Shaurya."],
+        structured=_judge(),
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    c.post(
+        "/memories",
+        json={"text": "Works as a data engineer at a fintech startup", "kind": "fact"},
+        headers=auth(),
+    )
+    msgs = _chat(c, new_session(c), "What do I do for a living?")
+    assert _shown(msgs) == "You work as a data engineer at a fintech startup, Shaurya."
+    assert len(p.calls) == 1  # no regeneration
+
+
+def test_no_personal_guard_for_other_messages(make_client) -> None:
+    p = FakeProvider(deltas=["Pune is mild in January."], structured=_judge())
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "What's the weather in Pune?")
+    assert _shown(msgs) == "Pune is mild in January."
+    assert "Answer questions about" not in (p.context_seen[0] or "")

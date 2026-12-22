@@ -25,7 +25,7 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.memory.api import memory_router
 from jarvis.memory.db import Database
 from jarvis.memory.episodes import EpisodeWriter
-from jarvis.memory.judge import MemoryJudge
+from jarvis.memory.judge import PERSONAL_NOTE, MemoryJudge, asks_about_user
 from jarvis.memory.service import MemoryService
 from jarvis.memory.sessions import SessionRepo
 from jarvis.memory.store import MemoryStore
@@ -165,13 +165,20 @@ def create_app(
         voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
     # Tools (ADR-0008): every call goes through the permission engine in the executor.
     all_tools: list[Tool] = list(tools if tools is not None else build_tools(settings.tools))
-    # Saving is not a chat tool: the extractor decides it from the user's own words
-    # (ADR-0010). The model can still search memory and ask to forget (L2).
+    # Saving and forgetting are not chat tools: the extractor decides them from the user's
+    # own words (ADR-0010). The model can still search memory.
     if memory is not None and (memory_tools if memory_tools is not None else tools is None):
-        all_tools += [MemorySearchTool(memory), MemoryForgetTool(memory)]
+        all_tools += [MemorySearchTool(memory)]
     judge: MemoryJudge | None = None
+    forget_exec: ToolExecutor | None = None
     if memory is not None and callable(getattr(provider, "structured", None)):
         judge = MemoryJudge(provider, memory, settings.persona.user_name)  # type: ignore[arg-type]
+        # A forget from the extractor goes through the same L2 approval card as any tool.
+        forget_exec = ToolExecutor(
+            ToolRegistry([MemoryForgetTool(memory)], ["memory_forget"]),
+            PermissionEngine(settings.permissions.approval_timeout_s),
+            audit,
+        )
     elif memory is not None:
         log.info("memory: this provider has no structured calls; nothing is saved from chat")
     side_tasks: set[asyncio.Task[Any]] = set()
@@ -530,26 +537,21 @@ def create_app(
                 context = (await memory.recall(text, session_id=sid)).text
             except Exception:
                 log.exception("memory recall failed")  # answer without it
-        # The personal-question check (only for first-person questions), then the
-        # extractor beside the reply: it sees only the user's message (ADR-0010).
+        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
+        # A question about the user: a fixed note, and the answer is checked against
+        # <memory> and this conversation (ADR-0010).
+        personal: str | None = None
+        if memory is not None and asks_about_user(text):
+            note = PERSONAL_NOTE.format(user=settings.persona.user_name or "the user")
+            context = f"{context}\n{note}" if context else note
+            personal = f"{context}\n{settings.persona.user_name}\nJARVIS"
+        # The extractor runs beside the reply and sees only the user's message.
         if judge is not None:
-            try:
-                checked = await judge.check(text)
-                if checked.ran:
-                    audit.write(
-                        "memory.check",
-                        session_id=sid,
-                        about_user=checked.about_user,
-                        answered_by=len(checked.ids),
-                        ms=round(checked.ms),
-                    )
-                if checked.note:
-                    context = f"{context}\n{checked.note}" if context else checked.note
-            except Exception:
-                log.exception("memory check failed")
 
             async def _extract() -> None:
                 ex = await judge.extract(text, session_id=sid)
+                if ex.forget and forget_exec is not None:
+                    await forget_exec.execute("memory_forget", {"ids": list(ex.forget)}, ctx)
                 if ex.saved is not None:
                     await notify(
                         {
@@ -562,7 +564,6 @@ def create_app(
             t = asyncio.create_task(_extract())
             side_tasks.add(t)
             t.add_done_callback(side_tasks.discard)
-        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
         agent = Agent(
             provider,
             executor if registry.enabled else None,
@@ -571,6 +572,7 @@ def create_app(
             think_after_tools=settings.tools.think_after_tools,
             grounding_guard=settings.tools.grounding_guard,
             context=context,
+            personal=personal,
         )
         gen = agent.run(list(s.messages), ctx)
         try:
@@ -637,6 +639,18 @@ def create_app(
                             dropped_count=g.dropped,
                             hold_ms=g.hold_ms,
                             retry_ms=g.retry_ms if g.retry else None,
+                        )
+                    pg = agent.personal_stats
+                    if personal is not None:  # counts only
+                        audit.write(
+                            "memory.personal_guard",
+                            session_id=sid,
+                            active=pg.active,
+                            triggered=pg.triggered,
+                            retry=pg.retry,
+                            fallback=pg.fallback,
+                            hold_ms=pg.hold_ms,
+                            retry_ms=pg.retry_ms if pg.retry else None,
                         )
                     if agent.sources and ev.stop_reason != "refusal":
                         await conn.send(

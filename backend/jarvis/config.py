@@ -205,7 +205,6 @@ KNOWN_TOOLS = (
     "get_time",
     "open_url",
     "memory_search",
-    "memory_forget",
 )
 
 
