@@ -316,3 +316,18 @@ def test_paused_save_tells_the_model(make_client) -> None:
     tool_msg = p.calls[1][-1]
     assert "paused" in json.dumps(tool_msg)
     assert c.get("/memories", headers=auth()).json()["memories"] == []
+
+
+def test_a_claimed_save_without_the_tool_call_is_reprompted(make_client) -> None:
+    p = FakeProvider(
+        rounds=[
+            [TextDelta("Got it, I'll remember that."), _done()],  # no call: a broken promise
+            _save_round("Prefers tea"),
+            [TextDelta("Saved."), _done()],
+        ]
+    )
+    c = make_client(p, tools=[], memory_tools=True)
+    msgs = _chat(c, new_session(c), "Remember that I prefer tea.")
+    assert p.calls[1][-1] == {"role": "system", "content": "Call the tool or say you can't."}
+    assert any(m["type"] == "memory.saved" for m in msgs)
+    assert len(p.calls) == 3  # the confirmation after a real save is not re-prompted

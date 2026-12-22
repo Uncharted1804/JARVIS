@@ -44,18 +44,23 @@ FINAL_ANSWER_NUDGE = (
 )
 MAX_SOURCES = 5
 # A reply that promises or claims an action ("I'll open that", "I've sent it", "let me
-# check again") in a round that made no tool call gets one re-prompt per turn.
+# check again", "I'll remember that") in a round that made no tool call gets one
+# re-prompt per turn.
 BROKEN_PROMISE = re.compile(
-    r"\b(?:I['\u2019]ll|I will|I['\u2019]m going to|let me)\s+(?:go ahead and |now |just )?"
-    r"(?:open|send|set|launch|start|play|call|text|book|order|remind|check|try|look|search)\b"
-    r"|\bI(?:['\u2019]ve| have)\s+(?:just |now )?"
-    r"(?:opened|sent|set|launched|started|played|booked|ordered|texted|called)\b"
+    r"\b(?:I['\u2019]ll|I will|I['\u2019]m going to|let me)\s+(?:go ahead and |now |just |also )?"
+    r"(?:open|send|set|launch|start|play|call|text|book|order|remind|check|try|look|search"
+    r"|remember|forget|note|save|keep (?:that|it|this) in mind)\b"
+    r"|\bI(?:['\u2019]ve| have)\s+(?:just |now |also )?"
+    r"(?:opened|sent|set|launched|started|played|booked|ordered|texted|called"
+    r"|noted|saved|remembered|forgotten|deleted)\b"
     r"|\bopening (?:it|that|this|the|[\w-]+\.(?:com|org|net|in|io))\b",
     re.IGNORECASE,
 )
 REPROMPT = "Call the tool or say you can't."
 # Tools whose results an answer must stay within (the grounding guard's evidence).
 GROUNDED_TOOLS = frozenset({"web_search", "web_fetch"})
+# L1 tools that do something: once one has worked, "I'll remember that" is a true claim.
+ACTION_TOOLS = frozenset({"memory_save", "memory_forget"})
 GUARD_NOTE = "These are not in the results: {claims}. Remove them or say you couldn't confirm them."
 GUARD_CONTINUE = (
     "You've already said: \"{said}\". Write only the rest of the answer; don't repeat that."
@@ -368,7 +373,8 @@ class Agent:
                     self._evidence.append(r.content)
                 if not r.error:
                     self.found += [(call.name, s) for s in r.sources]
-                    acted = acted or out.decision == "approved"  # an L2 action ran
+                    # an L2 action ran, or a memory was saved or forgotten
+                    acted = acted or out.decision == "approved" or call.name in ACTION_TOOLS
                 yield ToolFinished(
                     call.id, call.name, out.decision, r.summary, r.error, out.duration_ms
                 )
