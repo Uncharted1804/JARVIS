@@ -28,6 +28,7 @@ __pycache__/
 # node
 node_modules/
 frontend/dist/
+*.tsbuildinfo
 
 # os / editors
 .DS_Store
