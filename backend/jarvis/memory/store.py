@@ -165,7 +165,9 @@ class MemoryStore:
         now = time.time()
         with tx(con):
             # Supersede: the same thing said again or updated. Near matches of the same kind
-            # (content-word overlap), plus whatever the caller names in `replaces`.
+            # (content-word overlap), plus what the caller names in `replaces`, but only a
+            # live memory of the same kind that shares a content word with the new one: the
+            # model sometimes names an unrelated id (measured in the eval, ADR-0010).
             old = {
                 m.id
                 for m, _ in self._search(con, text, 20, (kind,))
@@ -173,7 +175,12 @@ class MemoryStore:
             }
             for rid in replaces:
                 m = self._get(con, rid)
-                if m is not None and m.kind != "episode" and m.superseded_by is None:
+                if (
+                    m is not None
+                    and m.kind == kind
+                    and m.superseded_by is None
+                    and overlap(m.text, text) > 0
+                ):
                     old.add(m.id)
             cur = con.execute(
                 "INSERT INTO memories (kind, text, source, session_id, created_at, updated_at)"

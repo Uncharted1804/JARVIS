@@ -136,9 +136,24 @@ async def test_saving_a_near_duplicate_supersedes_the_old_one(db) -> None:
 async def test_replaces_supersedes_a_differently_worded_memory(db) -> None:
     ms = MemoryStore(db)
     old = await ms.save("Likes being called sir", "preference")
-    new = await ms.save("Wants to be called Shaurya", "preference", replaces=(old.memory.id, 9999))
+    new = await ms.save(
+        "Wants to be called Shaurya, not sir", "preference", replaces=(old.memory.id, 9999)
+    )
     assert new.superseded == [old.memory.id]
     assert [m.id for m in await ms.live(("preference",))] == [new.memory.id]
+
+
+async def test_replaces_ignores_unrelated_or_other_kind_ids(db) -> None:
+    ms = MemoryStore(db)
+    celsius = (await ms.save("Prefers Celsius and metric units", "preference")).memory
+    sir = (await ms.save("Likes to be called sir", "preference")).memory
+    # Another kind: never superseded through replaces.
+    veg = await ms.save("Vegetarian", "fact", replaces=(celsius.id,))
+    assert veg.superseded == []
+    # Same kind, no word in common: not a replacement either.
+    f = await ms.save("Prefers Fahrenheit", "preference", replaces=(sir.id, celsius.id))
+    assert f.superseded == [celsius.id]  # shares "prefer"; "sir" shares nothing
+    assert {m.id for m in await ms.live(("preference",))} == {sir.id, f.memory.id}
 
 
 async def test_deleting_the_newer_memory_restores_the_one_it_replaced(db) -> None:
