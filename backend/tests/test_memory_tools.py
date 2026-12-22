@@ -210,7 +210,8 @@ async def test_recall_has_name_pinned_preferences_and_matches(db) -> None:
     assert t.startswith("<memory>") and t.endswith("</memory>")
     assert "The user's name: Shaurya." in t
     assert "Prefers Celsius" in t and "Works night shifts" in t and "Asha" in t
-    assert "Miso" not in t  # not relevant, not pinned, not a preference
+    assert "Miso" in t  # every live memory goes in while it fits
+    assert t.index("Works night shifts") < t.index("Miso")  # pinned first
     assert "untrusted" not in t  # the user's own words are not marked untrusted
 
 
@@ -283,3 +284,23 @@ async def test_audit_never_contains_memory_text(db, audit, tmp_path) -> None:
     assert "memory.saved" in raw and "memory.edited" in raw and "memory.deleted" in raw
     assert "memory.recalled" in raw
     assert "Zanzibarina" not in raw and "Quixotella" not in raw
+
+
+async def test_on_overflow_unmatched_old_memories_go_first_and_matches_stay(db) -> None:
+    svc = _service(db, recall_tokens=150)
+    await svc.save("Sister is called Asha", "person")  # oldest, and it matches
+    for i, w in enumerate(["tea", "jazz", "trains", "aisle", "chess", "rain", "kites"]):
+        await svc.save(f"Enjoys {w} number {i}", "fact")
+    rec = await svc.recall("Is Asha coming over?")
+    assert rec.dropped > 0 and len(rec.text) // 3 + 1 <= 150
+    assert "Asha" in rec.text  # the match is kept although it is the oldest
+    assert "kites" in rec.text and "Enjoys tea" not in rec.text  # oldest unmatched go first
+
+
+async def test_past_reference_picks_the_matching_episode(db) -> None:
+    svc = _service(db)
+    await svc.store.save_episode("s1", "On Monday, Shaurya planned a Goa trip.")
+    await svc.store.save_episode("s2", "On Tuesday, Shaurya talked about cricket.")
+    assert "Goa" in (await svc.recall("what did we say about Goa last time?")).text
+    t = (await svc.recall("what did we talk about yesterday?")).text
+    assert "cricket" in t and "Goa" not in t  # no match: the most recent

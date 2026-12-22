@@ -53,9 +53,9 @@ read_skip_domains = ["msn.com"]  # sites a plain fetch can't read: listed, never
 # Not encrypted: it relies on your Windows account (docs/SECURITY.md).
 enabled = true
 history_days = 0            # delete chats not touched for this many days (0 = keep forever)
-recall_k = 5                # memories matching your message added to each turn
+recall_k = 5                # every live memory goes in; matches are kept longest when it overflows
 recall_min_score = 0.0      # minimum relevance (-bm25) for a match; 0 = any match
-recall_tokens = 400         # size of the <memory> block
+recall_tokens = 600         # size of the <memory> block
 supersede_overlap = 0.5     # word overlap at which a new memory replaces an old one
 episodes = true             # summarise finished conversations (local model, in the background)
 episode_idle_min = 15       # a chat idle this long is summarised

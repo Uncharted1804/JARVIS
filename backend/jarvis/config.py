@@ -270,10 +270,11 @@ class MemoryConfig(BaseModel):
     db_path: Path | None = None  # default: %LOCALAPPDATA%\JARVIS\memory.db
     # Sessions not touched for this many days are deleted (0 = keep forever).
     history_days: int = Field(default=0, ge=0, le=36500)
-    recall_k: int = Field(default=5, ge=0, le=20)  # FTS matches for the user's message
+    # Memories that match the message (FTS) are the last to be left out on overflow.
+    recall_k: int = Field(default=5, ge=0, le=20)
     # Minimum relevance (-bm25) for an FTS match to be recalled; 0 = any match.
     recall_min_score: float = Field(default=0.0, ge=0)
-    recall_tokens: int = Field(default=400, ge=50, le=2000)  # size of the <memory> block
+    recall_tokens: int = Field(default=600, ge=50, le=2000)  # size of the <memory> block
     # A new memory supersedes an old one of the same kind when their content words
     # overlap at least this much (Jaccard), or when the model names it in `replaces`.
     supersede_overlap: float = Field(default=0.5, gt=0, le=1)

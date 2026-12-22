@@ -131,43 +131,50 @@ class MemoryService:
     # ---- recall -------------------------------------------------------------------
 
     async def recall(self, message: str, *, session_id: str | None = None) -> Recall:
-        """The <memory> block for this user turn.
+        """The <memory> block for this user turn (ADR-0010).
 
-        Always: the user's name, pinned memories and preferences (preferences apply
-        everywhere, and their wording rarely matches the question: "weather in Pune"
-        vs "prefers Celsius"). Then the best FTS matches for the message, and the most
-        recent episode when the message points to the past. Over budget, the lowest-
-        scoring matches go first, then the episode, then the oldest unpinned
-        preferences, then the oldest pinned memories."""
+        Every live (not superseded) fact, preference and person memory, pinned first,
+        then newest; FTS ranking against the message only decides what to leave out when
+        they overflow memory.recall_tokens. Episodes: only when the message points to the
+        past, the best FTS match among them, else the most recent.
+        Over budget, in this order: unpinned memories that don't match the message
+        (oldest first), the episode, matching unpinned ones (lowest score first), then
+        pinned ones (oldest first)."""
         t0 = time.perf_counter()
         cfg = self.cfg
-        always = await self.store.live(("fact", "preference", "person"), pinned=True)
-        prefs = [m for m in await self.store.live(("preference",)) if not m.pinned]
-        seen = {m.id for m in always} | {m.id for m in prefs}
-        matches = [
-            (m, score)
+        notes = await self.store.live(("fact", "preference", "person"))
+        scores = {
+            m.id: score
             for m, score in await self.store.search(
-                message, cfg.recall_k + len(seen), ("fact", "preference", "person")
+                message, max(cfg.recall_k, len(notes)), ("fact", "preference", "person")
             )
-            if m.id not in seen and score >= cfg.recall_min_score
-        ][: cfg.recall_k]
+            if score >= cfg.recall_min_score
+        }
         episode = None
         if PAST.search(message):
-            eps = await self.store.live(("episode",))
-            episode = eps[0] if eps else None
+            hits = await self.store.search(message, 1, ("episode",))
+            if hits:
+                episode = hits[0][0]
+            else:
+                eps = await self.store.live(("episode",))
+                episode = eps[0] if eps else None
 
-        # Drop order when over budget (first dropped first).
-        droppable: list[Memory] = [m for m, _ in sorted(matches, key=lambda x: x[1])]
+        unpinned = [m for m in notes if not m.pinned]
+        droppable: list[Memory] = sorted(
+            (m for m in unpinned if m.id not in scores), key=lambda m: m.updated_at
+        )
         if episode is not None:
             droppable.append(episode)
-        droppable += sorted(prefs, key=lambda m: m.updated_at)
-        droppable += sorted(always, key=lambda m: m.updated_at)
+        droppable += sorted(
+            (m for m in unpinned if m.id in scores), key=lambda m: (scores[m.id], m.updated_at)
+        )
+        droppable += sorted((m for m in notes if m.pinned), key=lambda m: m.updated_at)
         keep = list(droppable)
         dropped = 0
         while keep and _tokens(self._render(keep)) > cfg.recall_tokens:
             keep.pop(0)
             dropped += 1
-        text = self._render(keep) if keep else self._render([])
+        text = self._render(keep)
         ids = [m.id for m in keep]
         rec = Recall(text, ids, (time.perf_counter() - t0) * 1000, dropped)
         self._audit(
