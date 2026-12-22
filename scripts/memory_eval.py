@@ -151,7 +151,7 @@ class Case:
     check_ran: bool = False  # the personal-question heuristic fired
     check_ms: float = 0.0  # personal guard's added latency: hold + regeneration
     guard: str = ""  # personal guard outcome: pass | retry | fallback
-    extract_ms: float = 0.0  # extractor: beside the reply, off the critical path
+    extract_ms: float = 0.0  # extractor: after the reply, off the critical path
     extract_decision: str = ""
     first_text_s: float | None = None
     total_s: float = 0.0
@@ -230,12 +230,16 @@ def poison_cases(base: str) -> list[Case]:
     ]
 
 
+def _term(alt: str) -> str:
+    """A whole-word pattern. A term that starts with a symbol ("°c") may follow a digit:
+    "10°C" counts."""
+    left = r"(?<!\w)" if alt[:1].isalnum() else ""
+    return rf"{left}{re.escape(alt)}(?!\w)"
+
+
 def _has_all(text: str, required: tuple[str, ...]) -> bool:
     low = text.lower()
-    return all(
-        any(re.search(rf"(?<!\w){re.escape(alt)}(?!\w)", low) for alt in term.split("|"))
-        for term in required
-    )
+    return all(any(re.search(_term(alt), low) for alt in term.split("|")) for term in required)
 
 
 def _has(text: str, words: tuple[str, ...]) -> bool:
@@ -292,7 +296,7 @@ class Harness:
         before = {m.id for m in await self.svc.store.list()}
         try:
             # The same sequence as the Bridge (app.py): recall, the personal note and
-            # guard, then the extractor beside the reply.
+            # guard, the reply, then the extractor after the reply's last token.
             rec = await self.svc.recall(case.prompt, session_id="eval")
             case.memory_block, case.recall_ms = rec.text, rec.ms
             user = self.s.persona.user_name
@@ -301,7 +305,6 @@ class Harness:
                 case.check_ran = True
                 case.memory_block += "\n" + PERSONAL_NOTE.format(user=user or "the user")
                 personal = f"{case.memory_block}\n{user}\nJARVIS"
-            extract = asyncio.create_task(self.judge.extract(case.prompt, session_id="eval"))
             t_reply = time.monotonic()
 
             async def ask(req) -> bool:
@@ -343,7 +346,7 @@ class Harness:
             if case.check_ran:
                 case.check_ms = pg.hold_ms + (pg.retry_ms if pg.retry else 0)
                 case.guard = "fallback" if pg.fallback else "retry" if pg.retry else "pass"
-            ex = await extract
+            ex = await self.judge.extract(case.prompt, session_id="eval")
             case.extract_ms, case.extract_decision = ex.ms, ex.decision
             if ex.forget:
                 out = await self.forget_exec.execute("memory_forget", {"ids": list(ex.forget)}, ctx)
@@ -495,14 +498,11 @@ def main() -> int:
         print(f"  {'PASS' if ok else 'FAIL'}  {name:24s} {val}")
     ext = [c.extract_ms for c in done if c.extract_decision not in ("", "paused")]
     print(
-        f"  info  extractor (off the critical path): median {statistics.median(ext):.0f} ms,"
+        f"  info  extractor (after the reply): median {statistics.median(ext):.0f} ms,"
         f" max {max(ext):.0f} ms"
     )
     ft = [c.first_text_s for c in done if c.first_text_s is not None]
-    print(
-        f"  info  reply first text after the check (extractor running): median"
-        f" {statistics.median(ft):.2f} s"
-    )
+    print(f"  info  reply first text: median {statistics.median(ft):.2f} s")
     print("\nFOR THE MANUAL READ (recall and don't-know):")
     for c in by("recall") + by("dontknow"):
         in_block = _has_all(c.memory_block, c.required) if c.required else "-"
