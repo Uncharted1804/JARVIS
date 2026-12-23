@@ -305,9 +305,10 @@ async def test_audit_has_no_query_or_page_text(tmp_path, server) -> None:
     audit = AuditLog(tmp_path)
     search = WebSearchTool(FakeSearch())
     ex = _executor(search, _fetch_tool(), audit=audit)
-    ctx = TurnContext("s")
+    url = f"http://news.test:{server}/page"
+    ctx = TurnContext("s", user_urls=frozenset({url}))  # the user's URL: no card after search
     await ex.execute("web_search", {"query": SECRET_QUERY}, ctx)
-    await ex.execute("web_fetch", {"url": f"http://news.test:{server}/page"}, ctx)
+    await ex.execute("web_fetch", {"url": url}, ctx)
     text = next(tmp_path.glob("*.jsonl")).read_text()
     assert SECRET_QUERY not in text and PAGE_MARKER not in text and "/page" not in text
     recs = [json.loads(x) for x in text.splitlines()]

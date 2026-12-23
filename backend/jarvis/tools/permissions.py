@@ -13,6 +13,11 @@ Private data: once a sandboxed MCP tool has returned file contents in a session
 (web_search, web_fetch: anything that sends text off the laptop) runs at that level, so
 an injected file can't send itself out without an approval card. A tool may exempt a
 call with `private_exempt(args, ctx)` (web_fetch of a URL the user typed this message).
+
+Outbound checks (Phase 5a.1): a tool may declare `outbound_check(args, ctx)`, which
+names a reason the call could carry data out (recalled memory text in a query or URL,
+or a fetch after web content to a URL neither the user nor this turn's search gave).
+Such a call runs at L2 and its card says why.
 """
 
 from __future__ import annotations
@@ -54,7 +59,18 @@ def level_of(tool: Tool, ctx: TurnContext, args: dict[str, Any] | None = None) -
         private: Level = tool.level_when_private  # type: ignore[attr-defined]
         if _RANK[private] > _RANK[level]:
             level = private
+    if _RANK[level] < _RANK[Level.L2] and outbound_reason(tool, ctx, args):
+        level = Level.L2
     return level
+
+
+def outbound_reason(tool: Tool, ctx: TurnContext, args: dict[str, Any] | None) -> str | None:
+    """Why this call needs approval to go out ("memory_text", "new_url_after_web"), or
+    None. Cheap: word sets and a URL comparison, no I/O."""
+    check = getattr(tool, "outbound_check", None)
+    if check is None or args is None:
+        return None
+    return check(args, ctx)
 
 
 def private_applies(tool: Tool, ctx: TurnContext, args: dict[str, Any] | None) -> bool:
@@ -97,6 +113,7 @@ class PermissionEngine:
             after_untrusted=tainted,
             timeout_s=self.approval_timeout_s,
             private_data=private_applies(tool, ctx, args),
+            reason=outbound_reason(tool, ctx, args),
         )
         try:
             ok = await asyncio.wait_for(ctx.approve(req), timeout=self.approval_timeout_s)

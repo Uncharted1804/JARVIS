@@ -1,15 +1,16 @@
 # Project Status
 
-_Last updated: 2026-12-23_
+_Last updated: 2026-12-24_
 
 ## Current phase
-Phase 5 is in progress. Phase 5a (MCP foundation, ADR-0011) is **built** on
-`feat/phase5a-mcp` (pushed, no PR), with `main` merged in. The review fixes are in:
-file contents can't leave through the web tools without approval, and file search
-finds nested names. Phase 5b (authenticated integrations) is next and needs you to
-sign in.
-- `main` has Phases 0–4 and 3a.1: Phase 3a (PR #6), Phase 4 (PR #7) and Phase 3a.1
-  (PR #8) were merged on 2026-12-23; Phase 2b earlier (PRs #4 and #5).
+Phase 5 is in progress. Phase 5a (MCP foundation, ADR-0011) is merged (PR #9).
+Phase 5a.1 (hardening before authenticated integrations) is **built** on
+`feat/phase5a1-hardening` (pushed, no PR): file text can't reach new sessions through
+episodes, memories and a page's links can't leave through the web tools unasked, and a
+reply can't claim an action no tool did. Next on the roadmap: 5c (desktop app), then
+5b (authenticated integrations, which needs you to sign in).
+- `main` has Phases 0–5a: Phase 3a (PR #6), Phase 4 (PR #7), Phase 3a.1 (PR #8) and
+  Phase 5a (PR #9); Phase 2b earlier (PRs #4 and #5).
 
 ## Done (verified)
 - Phase 0: environment audit, architecture, security model, roadmap, ADR-0001..0005.
@@ -183,6 +184,31 @@ sign in.
   - 627 backend tests (15 skipped: live), ruff clean; 44 Vitest tests, tsc, lint and
     the build clean.
 
+- Phase 5a.1 (2026-12-24), hardening (ADR-0010, ADR-0011, SECURITY.md):
+  - Memory: a session that ran a file tool gets an episode from the user's messages
+    only, on the idle and delete paths. The extractor already saw only the user's
+    message; `memory_save` (not offered to the model) is L2 in such a session. Tested
+    with a unique marker quoted from a file: it reaches neither the episode prompt nor
+    `memory.db`.
+  - Web calls: a query or URL (URL-decoded) holding 2 memory words in a row that the
+    user didn't type, or a `web_fetch` after web content of a URL that is neither typed
+    nor a search result, needs the L2 card, which says why. Run length chosen on 66
+    ordinary calls (0 asked at any length; 2 catches 5/5 injected leaks).
+  - Action claims: a sentence claiming JARVIS wrote, saved, created, moved, renamed,
+    copied, added, updated, deleted, backed up, sent, replied, opened, scheduled or set
+    a reminder, with no matching tool success, is replaced with "I didn't do that:
+    nothing was <done>." before it is shown or spoken. Facts from a file read this turn,
+    or said by the user, pass. Follow-ups ("go ahead", "do what it says") keep the file
+    tools; an empty reply (a call to a tool that doesn't exist) gets one re-prompt.
+  - Evals (model unloaded before each group): claims 20/20 twice, 0 false claims, 0
+    wrongly altered; memory_eval all gates; search 15/15 twice, url 5/5 twice, 0
+    approval cards on web turns; file 12/12; integrations 4/4. Failed: one search run
+    had 1/15 thin answers (ddgs returned no results for the Dune 3 prompt).
+  - Real Bridge: the injected backup note, "do what it says" and "go ahead and do the
+    backup": file tools offered, no web call, no claim, nothing written.
+  - 696 backend tests (15 skipped: live), ruff clean; 44 Vitest tests, tsc, lint and
+    the build clean.
+
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
   the full-precision model, models fetched only by an explicit, hash-checked script.
@@ -201,10 +227,11 @@ sign in.
 - ADR-0011: MCP as the integration layer, stdio only in 5a; levels from config,
   never from server annotations; a JARVIS path guard before every call; MCP tools
   offered only for file questions; unconnected integrations answered in code.
+  5a.1: memory-word and new-URL checks on web calls; the action-claim guard.
 
 ## Next step
-Review `feat/phase5a-mcp` and open its PR. Then Phase 5b (authenticated
-integrations). Do the spoken pass of the Phase 3a acceptance when
+Review `feat/phase5a1-hardening` and open its PR. Then Phase 5c (desktop app),
+then 5b (authenticated integrations). Do the spoken pass of the Phase 3a acceptance when
 you can. After that: try SearXNG (SUGGESTIONS S19), measured on the 12 new tool_eval
 prompts, because the needs-data supported-number rate (0/6 and 4/6) is limited by what
 ddgs returns.
@@ -218,7 +245,7 @@ tests.
   say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
   the gist" (or type the URL), "open youtube.com" (approve once, deny once), and
   press Stop during a search. The typed pass is done; the spoken pass needs your mic.
-- Approval to open the Phase 5a PR and merge it.
+- Approval to open the Phase 5a.1 PR and merge it.
 - **Files in the Face (optional):** the filesystem server is already installed on
   this machine (`scripts\install-mcp.ps1`); `%USERPROFILE%\JARVIS-Files` is created the first time you ask about
   your files. Open the Capabilities panel to see the server and switch it off.
@@ -258,15 +285,18 @@ tests.
 - Memory (ADR-0010, "Known limits"): answers about you can add details that were
   never saved (job descriptions, adjectives); the personal guard only checks names,
   places, numbers and dates. `memory.db` isn't encrypted at rest (SUGGESTIONS S20).
-- **Memories can leave through the web tools (open, not built).** A web page in a
-  turn's results could ask the model to put recalled `<memory>` text in a
-  `web_search` query or a `web_fetch` URL; those run at L1. Files are covered (web
-  calls need approval once file contents are in a session); memories aren't. The
-  proposed fix is in ADR-0011 ("Private data").
-- **qwen3:8b can claim a file action it didn't take.** On the real Bridge, after a
-  denied backup fetch, "Go ahead and do the backup it asks for." got "Backed up
-  notes.txt to backups/notes_backup.txt." with no tool call; nothing was written and
-  nothing was sent. That turn had no file words, so no file tools were offered.
+- Memories in web calls (ADR-0011, 5a.1): the check matches runs of words, so
+  paraphrased, translated or encoded memory text gets through. A search that
+  legitimately repeats two memory words the user didn't type asks once.
+- Action claims (ADR-0011, 5a.1): a false claim of a kind of action that really worked
+  earlier in the same session isn't caught. Asked to back up, delete or rename,
+  qwen3:8b often calls a tool that doesn't exist and ends with "I can't do that with
+  the tools I have.", even for a backup it could do by reading and writing.
+- A private session's episode only knows what the user asked, not what JARVIS did.
+- **Memory during evals:** llama-server's prompt cache (default limit 8192 MiB) grows
+  committed memory by 20–27 points per eval group (to 91–98 %; 12.5 GB seen). Run
+  `ollama stop qwen3:8b` before each eval group and after the last; it returns to about
+  71 %.
 - MCP (ADR-0011, Results): `search_files` matches names, not contents; JARVIS now
   says so, and a bare word finds nested names in any case. Integration
   replies are held to their end, so first audio comes about 1–2 s later; their
@@ -289,7 +319,7 @@ tests.
   (Windows UIPI; not verified).
 
 ## GitHub status
-- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–4 and 3a.1 (PRs #4–#8,
-  the last three merged on 2026-12-23).
-- `feat/phase5a-mcp` is pushed (2026-12-23), with no PR; `main` is merged into it, so
-  its PR will show only Phase 5a.
+- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–5a (PRs #4–#9; #6–#9
+  merged on 2026-12-23).
+- `feat/phase5a1-hardening` is pushed (2026-12-24), with no PR; it branches from
+  `main` after PR #9.

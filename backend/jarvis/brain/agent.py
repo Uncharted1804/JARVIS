@@ -23,6 +23,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
+from jarvis.brain.action_claims import ActionClaims
 from jarvis.brain.grounding import Evidence, SentenceSplitter, _dates, unsupported
 from jarvis.brain.provider import (
     BrainEvent,
@@ -66,6 +67,13 @@ REPROMPT = "Call the tool or say you can't."
 # reply is a fixed line.
 TOOL_TEXT_REPROMPT = "Call the tool properly or answer without it."
 TOOL_TEXT_FAILED = "Sorry, I tripped over that. Could you ask again?"
+# An empty reply: the model called a tool it wasn't offered (qwen3 tries "copy_file" or
+# "delete_file"; Ollama drops the call, so nothing arrives). One re-prompt, then this line.
+NO_SUCH_TOOL_REPROMPT = (
+    "That tool doesn't exist. Use only the tools you were given, or say plainly that you "
+    "can't do it."
+)
+NO_SUCH_TOOL_FAILED = "I can't do that with the tools I have."
 _QUOTES = "`\"'*"
 
 
@@ -137,6 +145,8 @@ def _strip_markup(text: str) -> str:
     return re.sub(r"<[^>]*>|[*_`#]", "", text).strip()
 
 
+# The action-claim guard holds a sentence until it ends, or until it is this long.
+LONG_SENTENCE = 200
 # Tools whose results an answer must stay within (the grounding guard's evidence).
 GROUNDED_TOOLS = frozenset({"web_search", "web_fetch"})
 # L1 tools that do something: once one has worked, "I'll remember that" is a true claim.
@@ -390,8 +400,12 @@ class Agent:
         secret: bool = False,
         tools: list[dict[str, Any]] | None = None,
         integration: Integration | None = None,
+        earlier_actions: set[str] | None = None,
     ) -> None:
         self.provider = provider
+        # No false claims of completed actions (Phase 5a.1, jarvis.brain.action_claims):
+        # `earlier_actions` are the kinds of action that worked earlier in the session.
+        self.action_claims = ActionClaims(earlier=set(earlier_actions or ()))
         # The tool definitions this turn offers (the built-ins plus MCP tools picked for
         # it, ADR-0011); None: every enabled tool.
         self.tools = tools
@@ -680,6 +694,45 @@ class Agent:
         return RECENCY_DATE.format(site=site, when=when)
 
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
+        """The turn, a sentence at a time: a sentence claiming an action that no tool
+        did this turn ("Backed up notes.txt …") is replaced before it is shown or spoken
+        (ActionClaims). The other guards run inside (_run_guarded)."""
+        claims = self.action_claims
+        asked = next((m["content"] for m in reversed(history) if m.get("role") == "user"), "")
+        claims.user_text = asked if isinstance(asked, str) else ""
+        split = SentenceSplitter()
+
+        def checked(sentence: str, after: str = "") -> TextDelta | None:
+            out = claims.check(sentence)
+            text = sentence if out is None else out
+            return TextDelta(text + after) if text else None
+
+        async for ev in self._run_guarded(history, ctx):
+            if isinstance(ev, TextDelta):
+                done = split.feed(ev.text)
+                for i, sentence in enumerate(done):
+                    # the space after the last one goes with it (speech sees the end now)
+                    after = split.take_space() if i == len(done) - 1 else ""
+                    if (d := checked(sentence, after)) is not None:
+                        yield d
+                # A run-on sentence isn't held for ever: past LONG_SENTENCE characters
+                # what's there is checked and released (a claim in it is still caught).
+                if len(split.pending) > LONG_SENTENCE and (d := checked(split.flush())):
+                    yield d
+                continue
+            if isinstance(ev, ToolFinished):
+                claims.tool_finished(ev.name, ev.decision, ev.error)
+            elif isinstance(ev, ToolStarted | Done | Error):
+                # text before a tool call, or the reply's end: release what's held
+                if (d := checked(split.flush())) is not None:
+                    yield d
+            yield ev
+        if (d := checked(split.flush())) is not None:  # the stream stopped without Done
+            yield d
+
+    async def _run_guarded(
+        self, history: list[Message], ctx: TurnContext
+    ) -> AsyncIterator[AgentEvent]:
         """The turn. On an unconnected-integration turn the (short) reply is held to its
         end: sentences claiming the service's data are dropped (ClaimGuard), and code adds
         whatever it left out of: not connected, what connecting needs, a to-do offer."""
@@ -862,6 +915,15 @@ class Agent:
                 return
             usage = _sum(usage, done.usage)
             said = "".join(text)
+            if not calls and not said.strip() and not "".join(shown).strip():
+                if not tool_text_reprompted:
+                    tool_text_reprompted = self.tool_text_reprompted = True
+                    msgs.append({"role": "system", "content": NO_SUCH_TOOL_REPROMPT})
+                    continue
+                self.tool_text_failed = self._fixed_end = True
+                yield TextDelta(NO_SUCH_TOOL_FAILED)
+                yield Done(usage=usage, stop_reason="end_turn", model=done.model, content=[])
+                return
             if not calls and not reprompted and not acted and BROKEN_PROMISE.search(said):
                 reprompted = separate = True
                 msgs.append({"role": "assistant", "content": said})

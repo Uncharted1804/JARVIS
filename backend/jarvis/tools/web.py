@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from jarvis.clock import format_now, local_now
 from jarvis.tools.base import Level, Source, ToolResult, TurnContext
+from jarvis.tools.exfil import leaked_memory, same_url
 from jarvis.tools.intent import has_figure, is_recent, mentions, needs_data, subject_words
 from jarvis.tools.netguard import (
     BlockedURL,
@@ -256,6 +257,14 @@ class WebSearchTool:
     level: ClassVar[Level] = Level.L1
     # The query leaves the laptop: L2 once file contents are in the conversation.
     level_when_private: ClassVar[Level] = Level.L2
+
+    @staticmethod
+    def outbound_check(args: dict[str, Any], ctx: TurnContext) -> str | None:
+        """Recalled memories copied into the query (a page may have asked for that)."""
+        if leaked_memory(str(args.get("query", "")), ctx.memory_text, ctx.user_text):
+            return "memory_text"
+        return None
+
     network: ClassVar[str] = "public search engines via ddgs; the top result pages (SSRF-guarded)"
     data_sent: ClassVar[str] = (
         "the search query; GET requests for the top result pages, User-Agent JARVIS/0.1, no cookies"
@@ -648,6 +657,19 @@ class WebFetchTool:
     @staticmethod
     def private_exempt(args: dict[str, Any], ctx: TurnContext) -> bool:
         return str(args.get("url", "")) in ctx.user_urls
+
+    @staticmethod
+    def outbound_check(args: dict[str, Any], ctx: TurnContext) -> str | None:
+        """Recalled memories in the URL; or, after web content entered the turn, a URL
+        that neither the user typed nor this turn's search returned (a page's link)."""
+        url = str(args.get("url", ""))
+        if leaked_memory(url, ctx.memory_text, ctx.user_text):
+            return "memory_text"
+        if ctx.tainted:
+            known = ctx.result_urls | {same_url(u) for u in ctx.user_urls}
+            if same_url(url) not in known:
+                return "new_url_after_web"
+        return None
 
     network: ClassVar[str] = "the requested public web page (SSRF-guarded)"
     data_sent: ClassVar[str] = "a GET request for the URL, User-Agent JARVIS/0.1, no cookies"

@@ -14,6 +14,16 @@ const TOOL_LABEL: Record<string, string> = {
   web_fetch: "Read a web page",
 };
 
+/** Why a web call is asking (Phase 5a.1), shown above the full query or address. */
+export const REASON_TEXT: Record<string, string> = {
+  memory_text:
+    "This contains words from what JARVIS remembers about you, and you didn't type them " +
+    "just now. A page may be trying to send them out.",
+  new_url_after_web:
+    "After reading web content, JARVIS wants to open an address you didn't give and that " +
+    "wasn't in this search's results. A page may be steering it.",
+};
+
 interface Listed {
   id: number;
   kind: string;
@@ -56,6 +66,9 @@ export function ApprovalCard({ approval: a, onAnswer }: Props) {
           File contents are in this conversation. Check the full query or address below: it
           will leave your computer.
         </div>
+      )}
+      {a.reason && REASON_TEXT[a.reason] && (
+        <div className="approval__warn">{REASON_TEXT[a.reason]}</div>
       )}
       {/* Plain text only: React escapes it. */}
       {a.tool === "memory_forget" && listedMemories(a.args) ? (

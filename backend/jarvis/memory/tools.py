@@ -45,6 +45,9 @@ class MemorySaveTool:
     level: ClassVar[Level] = Level.L1
     # The poisoning guard: after untrusted content in the turn, saving needs approval.
     level_when_tainted: ClassVar[Level] = Level.L2
+    # Not offered to the chat model; if it ever is, a session holding file contents can't
+    # save from them without the card (ADR-0011, private data).
+    level_when_private: ClassVar[Level] = Level.L2
     blocked_event: ClassVar[str] = "memory.poisoning_blocked"
     network: ClassVar[str] = "none"
     data_sent: ClassVar[str] = "nothing (stored in memory.db on this laptop)"

@@ -165,7 +165,7 @@ _FILE = re.compile(
 )
 _FILE_WRITE = re.compile(
     r"\b(?:write|create|make|save|append|add|edit|change|update|rename|move|put|"
-    r"replace|insert|new folder|new file)\b",
+    r"replace|insert|copy|duplicate|back\s+up|backup|new folder|new file)\b",
     re.I,
 )
 
@@ -178,6 +178,20 @@ def typed_urls(text: str) -> frozenset[str]:
     """The http(s) URLs in a message, as typed (trailing punctuation dropped): web_fetch
     of exactly one of these stays L1 with private data in the session."""
     return frozenset(u.rstrip(".,;:!?)]}>'\"") for u in _TYPED_URL.findall(text))
+
+
+# "Go ahead and do it" after a turn that used or was offered file tools (Phase 5a.1): the file tools
+# again, write first, so the model can do what it offered instead of claiming it did.
+FOLLOW_UP = re.compile(
+    r"\b(?:go\s+ahead|do\s+(?:it|that|so|this)|do\s+(?:the|that|this)\s+\w+|proceed|"
+    r"carry\s+on|go\s+for\s+it|please\s+do|yes,?\s+please|make\s+it\s+so|sounds\s+good|"
+    r"(?:do|follow)\s+(?:what|as)\s+it\s+(?:says|asks)|what\s+it\s+asks)\b",
+    re.IGNORECASE,
+)
+
+
+def follow_up(text: str) -> bool:
+    return bool(FOLLOW_UP.search(text))
 
 
 def file_intent(text: str) -> list[str]:

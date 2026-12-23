@@ -428,7 +428,9 @@ def create_app(
         # it had enough turns that no summary covers yet.
         if episodes is not None and repo is not None:
             msgs = await repo.messages(sid)
-            await episodes.on_delete(sid, msgs, s.user_turns, s.summarized_turns)
+            await episodes.on_delete(
+                sid, msgs, s.user_turns, s.summarized_turns, private=s.private_data
+            )
         store.delete(sid)
         audit.write("session.deleted", session_id=sid)
 
@@ -637,10 +639,12 @@ def create_app(
         if extracting:
             await asyncio.gather(*list(extracting), return_exceptions=True)
         context = None
+        recalled = ""  # the <memory> block, for the outbound checks on web calls
         paused = False
         if memory is not None:
             try:
                 context = (await memory.recall(text, session_id=sid)).text
+                recalled = context or ""
                 paused = await memory.store.paused()
             except Exception:
                 log.exception("memory recall failed")  # answer without it
@@ -656,6 +660,8 @@ def create_app(
             private=s.private_data,
             on_private=lambda: store.mark_private(s),
             user_urls=typed_urls(text),
+            user_text=text,
+            memory_text=recalled,
         )
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
@@ -669,6 +675,7 @@ def create_app(
             toolset=toolset,
             base=registry.schemas(),
             max_exposed=settings.tools.max_exposed,
+            after_files=s.last_turn_files,
         )
         integration = plan.integration
         turn_tools = plan.schemas
@@ -727,7 +734,9 @@ def create_app(
             secret=memory is not None and is_secret_request(text),
             tools=turn_tools,
             integration=integration,
+            earlier_actions=s.actions_done,
         )
+        used_files = False
         gen = agent.run(list(s.messages), ctx)
         if speak and voice.filler_ready and integration is None and search_intent(text):
             # Before the model's tool decision (which takes 1-3 s): one filler per turn.
@@ -736,6 +745,7 @@ def create_app(
         try:
             async for ev in gen:
                 if isinstance(ev, ToolStarted):
+                    used_files = used_files or ev.name.startswith("mcp_")
                     if (
                         speak
                         and not parts
@@ -831,6 +841,14 @@ def create_app(
                             tools=plan.mcp_tools,
                             select_ms=round(plan.select_ms, 1),
                         )
+                    ac = agent.action_claims
+                    if ac.replaced:  # kinds only, never the text
+                        audit.write(
+                            "reply.action_claim",
+                            session_id=sid,
+                            replaced=len(ac.replaced),
+                            kinds=sorted(set(ac.replaced)),
+                        )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
                             "chat.tool_text",
@@ -873,6 +891,9 @@ def create_app(
                 if speaking and voice.speaker.owner is conn:
                     await voice.stop_speaking(reason="cancel")
                 await _cancelled(conn, s, "".join(parts))
+            # For the next turn (Phase 5a.1): what really worked, and whether files were used.
+            s.actions_done |= agent.action_claims.done - {"web"}
+            s.last_turn_files = used_files or bool(plan.mcp_tools)  # used, or offered
             s.busy = False
             s.task = None
 
@@ -1001,6 +1022,7 @@ class _Connection:
                     "args": req.args,
                     "after_untrusted": req.after_untrusted,
                     "private_data": req.private_data,
+                    "reason": req.reason,
                     "timeout_s": req.timeout_s,
                 }
             )

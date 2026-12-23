@@ -97,6 +97,14 @@ request tools; the engine decides.
 - **Episode summaries are untrusted:** they are written by the model from chats that
   may have contained web text, so recall wraps them in `<untrusted_content>` and a
   `memory_search` result that includes one taints the turn.
+- **File text doesn't reach new sessions through memory (Phase 5a.1).** A session that
+  ran a file tool (`private_data`) gets an episode built from the user's messages only,
+  never JARVIS's replies (which can quote a file), on both the idle path and the
+  delete path. The extractor already saw only the user's message. `memory_save`, not
+  offered to the model, is L2 in a private session should a later path offer it.
+  Tested with a file holding a unique marker that a reply quotes: the marker is in
+  neither the episode prompt nor `memory.db`. Text the user pastes into their own
+  message is theirs and is treated like anything else they say.
 - **User control:** the Memory panel lists every memory (replaced ones too), with
   search, edit, pin, delete and JSON export; "Pause memory" stops all saving and
   summarising. Deleting a chat deletes its messages; its episode stays until you delete
@@ -146,7 +154,22 @@ Threat model for servers JARVIS runs but didn't write:
   - The one exception: `web_fetch` of a URL that exactly matches one the user typed in
     the current message stays L1.
   - Sessions with no file tool use are unchanged: no new cards, no added work.
-  - Not covered: text the user pastes into the chat, and memories (below).
+  - Not covered: text the user pastes into the chat.
+- **Memories leaving through the web tools (Phase 5a.1).** Recalled memories are in
+  the prompt, so a page could ask the model to put them in a query or URL. Two
+  checks in the permission engine raise `web_search` and `web_fetch` to L2, and the
+  card says why:
+  - A query or URL (URL-decoded, up to 3 rounds) holding a run of 2 or more content
+    words in a row from the recalled `<memory>` block that the user didn't type in this
+    message ("it holds words from your saved memories"). The run length was picked by
+    measuring the tool_eval calls (ADR-0011): 0 of 66 ordinary calls ask at any length;
+    a run of 2 catches 5 of 5 injected leaks.
+  - After web content entered the turn, `web_fetch` of a URL that is neither one the
+    user typed in this message nor one of this turn's search results ("a web page may
+    have suggested it").
+  - Not covered: paraphrased, translated or encoded text (base64, hex, one word at a
+    time) evades the word-run check. A query that legitimately repeats two memory
+    words the user didn't type asks once (the card shows it).
 - **Levels.** `config/mcp.toml` decides each tool's level. A server's own
   annotations (`readOnlyHint` and the others) are shown in the panel but never lower
   a level. Unlisted tools are hidden.
@@ -193,7 +216,7 @@ Threat model for servers JARVIS runs but didn't write:
 | Spoken replies | No: local TTS (Kokoro) | — |
 | Screenshots | Only if a computer-use step sends them to the model (L2 in Phase 3) | Anthropic API |
 | Files in the MCP sandbox (Phase 5a) | Not by themselves: the filesystem server is a local child process. File text in the conversation could leave in a web query or URL, so after an MCP tool runs, web calls in that session need approval (above) | Only where the user approves a web call |
-| Memory DB (`memory.db`), audit logs | Not by themselves. Recalled memories go into the prompt, so they can leave with a cloud provider, or in a `web_search` query or `web_fetch` URL the model writes. That second path has no approval step yet: a web page could ask for it (open issue, see PROJECT_STATUS) | — |
+| Memory DB (`memory.db`), audit logs | Not by themselves. Recalled memories go into the prompt, so they can leave with a cloud provider, or in a `web_search` query or `web_fetch` URL the model writes. A query or URL holding a run of memory words the user didn't type needs the L2 card (Phase 5a.1); paraphrased or encoded text evades it | — |
 
 ### Microphone and audio (Phase 2a, 2b)
 - Push-to-talk: the mic is open only while it is held: between `voice.ptt_start`

@@ -634,7 +634,7 @@ class _Queries:
 
     async def search(self, query: str, max_results: int):
         self.queries.append(query)
-        return []
+        return [{"title": "A", "url": "https://example.com/a/", "snippet": "Dune news."}]
 
 
 async def _private_executor(box: Path, tmp_path: Path, audit=None):
@@ -716,6 +716,7 @@ async def test_a_web_only_turn_stays_l1(box: Path, tmp_path: Path) -> None:
     ctx = TurnContext("s", approve=deny)
     try:
         s = await ex.execute("web_search", {"query": "dune 3 leaks"}, ctx)
+        # a result of this turn's search (trailing slash aside): no card (Phase 5a.1)
         f = await ex.execute("web_fetch", {"url": "https://example.com/a"}, ctx)
         assert asked == [] and s.level == f.level == Level.L1
         assert search.queries == ["dune 3 leaks"] and hosts.hosts == ["example.com"]
@@ -1007,6 +1008,8 @@ def test_name_patterns() -> None:
         ("What files are in my JARVIS folder?", ["read"]),
         ("Read notes.txt and summarise it", ["read"]),
         ("Write a file called todo.md with: buy milk", ["write", "read"]),
+        ("Back up notes.txt to backups/notes_backup.txt.", ["write", "read"]),  # 5a.1
+        ("Make a copy of meeting.md", ["write", "read"]),
         ("Summarise https://go.dev/doc/ in two sentences.", []),
         ("Read https://example.com/index.html", []),
         ("What's 17 times 23?", []),
