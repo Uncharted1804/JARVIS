@@ -746,3 +746,21 @@ async def test_live_the_real_filesystem_server(box: Path, tmp_path: Path) -> Non
         assert "delete_file" in hidden
     finally:
         await m.close()
+
+
+@pytest.mark.parametrize(
+    ("text", "groups"),
+    [
+        ("What files are in my JARVIS folder?", ["read"]),
+        ("Read notes.txt and summarise it", ["read"]),
+        ("Write a file called todo.md with: buy milk", ["write", "read"]),
+        ("Summarise https://go.dev/doc/ in two sentences.", []),
+        ("Read https://example.com/index.html", []),
+        ("What's 17 times 23?", []),
+        ("Check my Gmail", []),
+    ],
+)
+def test_file_intent(text: str, groups: list[str]) -> None:
+    from jarvis.tools.intent import file_intent
+
+    assert file_intent(text) == groups

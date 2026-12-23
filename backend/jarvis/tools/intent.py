@@ -170,8 +170,13 @@ _FILE_WRITE = re.compile(
 )
 
 
+_URL = re.compile(r"\b(?:https?://|www\.)\S+", re.I)
+
+
 def file_intent(text: str) -> list[str]:
-    """[] (not about files), ["read"], or ["write", "read"] (write tools first)."""
+    """[] (not about files), ["read"], or ["write", "read"] (write tools first).
+    Web addresses don't count ("https://go.dev/doc/" is a page, not a document)."""
+    text = _URL.sub(" ", text)
     if not _FILE.search(text):
         return []
     return ["write", "read"] if _FILE_WRITE.search(text) else ["read"]
