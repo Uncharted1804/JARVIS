@@ -37,6 +37,7 @@ from jarvis.brain.provider import (
 from jarvis.clock import format_now, local_now
 from jarvis.tools.base import Source, TurnContext
 from jarvis.tools.executor import ToolExecutor
+from jarvis.tools.intent import is_recent
 from jarvis.tools.untrusted import wrap_untrusted
 
 FINAL_ANSWER_NUDGE = (
@@ -176,6 +177,79 @@ NO_SECRETS_REPLY = (
     "A password manager is the safe place for it."
 )
 PERSONAL_FALLBACK = "You haven't told me that yet. Want me to remember it?"
+# Thin answers (ADR-0009 addendum): a web answer left with fewer than THIN_WORDS content
+# words after the guard is held back and, at the end, replaced by a line built from the
+# top source's name, date and headline (never its body). One that still holds a figure
+# keeps it, with where and when it came from added.
+THIN_WORDS = 8
+THIN_FALLBACK = "The {lead} I found is from {by}: {headline}. I couldn't confirm more than that."
+THIN_SOURCE = "That's from {by}."
+_FUNCTION_WORDS = frozenset(
+    """a an the this that these those it its it's is are was were be been being am do does
+    did has have had i i'm i've i'd you your we our they their he she his her him them me my
+    of in on at to for from by with as and or but if so than then there here what which who
+    whom when where why how not no yes just also very about into over up out can could would
+    should will shall may might must""".split()
+)
+_RESULT_HEAD = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
+_MONTHS = (
+    "January February March April May June July August September October November December"
+).split()
+
+
+def content_word_count(text: str) -> int:
+    """Words that carry meaning (not articles, pronouns, auxiliaries or prepositions),
+    counted with repeats; numbers count."""
+    words = re.findall(r"[A-Za-z0-9$€£₹][\w'\u2019$€£₹.,%-]*", text)
+    return sum(
+        1 for w in words if w.lower().replace("\u2019", "'").strip(".,") not in _FUNCTION_WORDS
+    )
+
+
+def _without_fixed_lines(text: str) -> str:
+    for line in (COULDNT_CONFIRM_REST, COULDNT_CONFIRM):
+        text = text.replace(line, " ")
+    return " ".join(text.split())
+
+
+def _headline(raw: str) -> str:
+    """A result title as safe, speakable text: no markdown, URLs or brackets; short."""
+    t = re.sub(r"https?://\S+|www\.\S+", "", raw)
+    t = re.sub(r"[*_`#<>\[\]{}|]", "", t)
+    t = " ".join(t.split()).strip(" .:;,-")
+    if len(t) > 140:
+        t = t[:140].rsplit(" ", 1)[0].rstrip(" .:;,-") + "..."
+    return t
+
+
+def _when(date: str) -> str:
+    try:
+        _y, m, d = (int(x) for x in date.split("-"))
+        return f"{d} {_MONTHS[m - 1]}" if 1 <= m <= 12 else ""
+    except ValueError:
+        return ""
+
+
+def top_source(results: list[str]) -> tuple[str, str, str] | None:
+    """(site, date, headline) of the top read source in this turn's web results: the
+    first read page of a search, else a fetched page, else the top search result."""
+    first: tuple[str, str, str] | None = None
+    for content in results:
+        if content.startswith("Title: "):  # web_fetch
+            title = content.split("\n", 1)[0].removeprefix("Title: ")
+            url = re.search(r"^URL: (\S+)", content, re.M)
+            host = (
+                re.sub(r"^www\.", "", re.sub(r"^https?://([^/]+).*", r"\1", url[1])) if url else ""
+            )
+            return host, "", title
+        m = _RESULT_HEAD.search(content)
+        if m is None:
+            continue
+        site, date, title = m[2], m[3] or "", m[4]
+        if " were read;" in content.split("\n", 1)[0]:
+            return site, date, title
+        first = first or (site, date, title)
+    return first
 
 
 @dataclass
@@ -189,6 +263,7 @@ class GroundingStats:
     hold_ms: int = 0  # first model token -> first sentence released
     retry_ms: int = 0  # failed sentence found -> end of the regenerated answer
     fallback: bool = False  # personal: the retry failed too, so the fixed line was said
+    thin: str | None = None  # web answer too thin: "replaced" or "sourced" (ADR-0009)
 
 
 @dataclass
@@ -290,6 +365,8 @@ class Agent:
         self.tool_text_failed = False  # ...and the retry did it again (fixed line said)
         self.found: list[tuple[str, Source]] = []
         self._evidence: list[str] = []  # web tool results this turn
+        self._fixed_end = False  # the turn ends with a fixed line (declined, tripped up)
+        self._asked = ""  # the user's message
 
     def _passes(self, sentence: str, gate: _Gate) -> bool:
         """Release this sentence? Records a failure (first attempt) or a drop (second)."""
@@ -507,7 +584,57 @@ class Agent:
     def _tool_message(self, call: ToolCall, content: str) -> Message:
         return {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": content}
 
+    def _thin_answer(self, text: str) -> str:
+        """The answer to send in place of a thin one (see THIN_FALLBACK)."""
+        top = top_source(self._evidence)
+        if top is None:
+            return text
+        site, date, title = top
+        by = f"{site} on {_when(date)}" if _when(date) else site
+        body = _without_fixed_lines(text)
+        if re.search(r"\d", body) and not unsupported(body, Evidence(*self._evidence)):
+            self.grounding.thin = "sourced"
+            source = THIN_SOURCE.format(by=by)
+            head, sep, _ = text.rstrip().rpartition(COULDNT_CONFIRM_REST)
+            if sep:  # the source goes before "I couldn't confirm the rest."
+                return f"{head.rstrip()} {source} {COULDNT_CONFIRM_REST}"
+            return f"{text.rstrip()} {source}"
+        headline = _headline(title)
+        if not headline:
+            return text
+        self.grounding.thin = "replaced"
+        lead = "latest" if is_recent(self._asked) else "best match"
+        return THIN_FALLBACK.format(lead=lead, by=by, headline=headline)
+
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
+        """The turn, with a web answer held back until it has THIN_WORDS content words; a
+        thinner one is replaced or sourced at the end (THIN_FALLBACK)."""
+        held: list[str] = []
+        released = False  # this answer reached THIN_WORDS: the rest streams as it comes
+        async for ev in self._run(history, ctx):
+            web_answer = self.grounding_guard and bool(self._evidence)
+            if isinstance(ev, TextDelta) and web_answer and not released:
+                held.append(ev.text)
+                so_far = "".join(held)
+                if content_word_count(_without_fixed_lines(so_far)) >= THIN_WORDS:
+                    held.clear()
+                    released = True
+                    yield TextDelta(so_far)
+                continue
+            if held and isinstance(ev, Done):
+                text = "".join(held)
+                held.clear()
+                if not self._fixed_end:
+                    text = self._thin_answer(text)
+                yield TextDelta(text)
+            elif isinstance(ev, ToolStarted):
+                if held:  # text before another tool round
+                    yield TextDelta("".join(held))
+                    held.clear()
+                released = False
+            yield ev
+
+    async def _run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
         if self.secret:
             yield TextDelta(NO_SECRETS_REPLY)
             yield Done(usage=Usage(), stop_reason="end_turn", model=self.provider.model, content=[])
@@ -522,7 +649,8 @@ class Agent:
         untrusted_noted = False
         shown: list[str] = []  # text released to the user this turn
         asked = next((m["content"] for m in reversed(history) if m.get("role") == "user"), "")
-        self._remember_ask = isinstance(asked, str) and bool(REMEMBER_ASK.search(asked))
+        self._asked = asked if isinstance(asked, str) else ""
+        self._remember_ask = bool(REMEMBER_ASK.search(self._asked))
         acted = False  # an action tool (L2+) ran and worked this turn
         separate = False  # put a space between the promise and the re-prompted reply
         while True:
@@ -583,7 +711,7 @@ class Agent:
                     msgs.append({"role": "system", "content": TOOL_TEXT_REPROMPT})
                     separate = bool(scan.shown.strip())
                     continue
-                self.tool_text_failed = True
+                self.tool_text_failed = self._fixed_end = True
                 yield TextDelta((" " if "".join(shown).strip() else "") + TOOL_TEXT_FAILED)
                 model = done.model if done is not None else self.provider.model
                 yield Done(usage=usage, stop_reason="end_turn", model=model, content=[])
@@ -666,6 +794,7 @@ class Agent:
                 untrusted_noted = self._web_turn = True
                 msgs.append({"role": "system", "content": UNTRUSTED_NOTE})
             if declined:
+                self._fixed_end = True
                 yield TextDelta((" " if "".join(text).strip() else "") + NOT_DONE[declined])
                 yield Done(usage=usage, stop_reason="end_turn", model=done.model, content=[])
                 return

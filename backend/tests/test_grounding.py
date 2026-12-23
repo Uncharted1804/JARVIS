@@ -137,10 +137,10 @@ async def test_grounded_answer_streams_unchanged() -> None:
     p = FakeProvider(rounds=[_search_round(), [*_deltas(*answer), _done()]])
     agent, evs, text = await _ask(p, BITCOIN, "Bitcoin price?")
     assert text == "".join(answer)
-    # Released a sentence at a time, never a partial one.
+    # Released in whole sentences, never a partial one; the first is held until the
+    # answer has 8 content words (the thin-answer check).
     assert [e.text for e in evs if isinstance(e, TextDelta)] == [
-        "CoinDesk had Bitcoin at $60,784 on Dec 3.",
-        " It's down 22% in a month.",
+        "CoinDesk had Bitcoin at $60,784 on Dec 3. It's down 22% in a month.",
     ]
     g = agent.grounding
     assert g.active and not g.triggered and not g.retry and g.dropped == 0
@@ -176,7 +176,11 @@ async def test_a_good_first_sentence_streams_and_the_retry_continues_after_it() 
         ]
     )
     agent, _evs, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
-    assert text == "PSG won the final. They beat Inter 2-1 in Budapest."  # no repeat
+    # no repeat; 7 content words, so where and when it's from is added
+    assert (
+        text
+        == "PSG won the final. They beat Inter 2-1 in Budapest. That's from UEFA.com on 30 May."
+    )
     note = p.calls[2][-1]["content"]
     assert "Madrid" in note and "3-0" in note
     assert 'You\'ve already said: "PSG won the final."' in note
@@ -192,7 +196,7 @@ async def test_a_lowercase_continuation_is_capitalised() -> None:
         ]
     )
     _, _, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
-    assert text == "PSG won the final. They beat Inter 2-1 in Budapest."
+    assert text.startswith("PSG won the final. They beat Inter 2-1 in Budapest.")
 
 
 async def test_second_failure_drops_the_sentence_and_says_so() -> None:
@@ -204,7 +208,10 @@ async def test_second_failure_drops_the_sentence_and_says_so() -> None:
         ]
     )
     agent, _, text = await _ask(p, PYTHON, "What's the latest stable version of Python?")
-    assert text == f"Python 3.15.3 is out. {COULDNT_CONFIRM_REST}"
+    assert (
+        text
+        == f"Python 3.15.3 is out. That's from Python.org on 8 December. {COULDNT_CONFIRM_REST}"
+    )
     g = agent.grounding
     assert g.triggered and g.retry and g.dropped == 1
 
@@ -218,7 +225,11 @@ async def test_nothing_confirmed_says_so() -> None:
         ]
     )
     _, _, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
-    assert text == COULDNT_CONFIRM
+    assert COULDNT_CONFIRM not in text  # nothing left: the thin-answer fallback instead
+    assert text == (
+        "The latest I found is from UEFA.com on 30 May: Paris Saint-Germain win the "
+        "Champions League final. I couldn't confirm more than that."
+    )
 
 
 async def test_no_web_results_no_guard() -> None:
@@ -254,7 +265,7 @@ def test_guard_is_audited_without_claim_text(make_client, settings) -> None:
         ws.send_json({"type": "chat.send", "session_id": sid, "text": "Bitcoin price?"})
         msgs = recv_until(ws, lambda m: m["type"] == "chat.done")
     shown = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
-    assert shown == "CoinDesk had it at $60,784 on Dec 3."
+    assert shown == "CoinDesk had it at $60,784 on Dec 3. That's from CoinDesk on 3 December."
     s = c.app.state.store.get(sid)
     assert s.messages[-1]["content"] == shown
     lines = [
@@ -265,3 +276,103 @@ def test_guard_is_audited_without_claim_text(make_client, settings) -> None:
     rec = next(json.loads(x) for x in lines if '"tool.grounding"' in x)
     assert rec["guard_triggered"] is True and rec["retry"] is True and rec["dropped_count"] == 0
     assert "45,600" not in "\n".join(lines)
+
+
+# ---- thin answers (Phase 3a.1) -------------------------------------------------------------
+
+GOLD = """Web results for "gold". [1] to [1] were read; the rest are search snippets only.
+[1] Economic Times, 2026-12-22: **Gold price today**: yellow metal steady https://et.com/x
+    https://economictimes.indiatimes.com/gold
+    Snippet: Gold held steady as traders waited for the Fed.
+    Page text: Gold held steady on Tuesday as traders waited for the Fed.
+[2] Mint, 2026-12-21: Gold demand slips
+    https://www.livemint.com/gold
+    Snippet: Demand slipped in December."""
+
+
+async def test_the_exact_thin_gold_answer_becomes_the_source_line() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [
+                *_deltas(
+                    "This price is based on real-time data from reliable sources.",
+                    " Gold is at ₹99,999 per gram.",
+                ),
+                _done(),
+            ],
+            [
+                *_deltas(
+                    "This price is based on real-time data from reliable sources.",
+                    " It is ₹99,999.",
+                ),
+                _done(),
+            ],
+        ]
+    )
+    agent, evs, text = await _ask(p, GOLD, "What's the current price of gold in India?")
+    # Without the fallback this turn said exactly:
+    # "This price is based on real-time data from reliable sources. I couldn't confirm the rest."
+    assert agent.grounding.dropped == 1
+    assert text == (
+        "The latest I found is from Economic Times on 22 December: Gold price today: "
+        "yellow metal steady. I couldn't confirm more than that."
+    )
+    assert "real-time" not in text and "https" not in text and "**" not in text
+    assert agent.grounding.thin == "replaced"
+    assert [e.text for e in evs if isinstance(e, TextDelta)] == [text]  # nothing leaked first
+
+
+def test_thin_answer_counts() -> None:
+    from jarvis.brain.agent import content_word_count
+
+    assert content_word_count("This price is based on real-time data from reliable sources.") == 6
+    assert (
+        content_word_count(
+            "The latest F1 race was won by Max Verstappen at Abu Dhabi on 7 December."
+        )
+        == 10
+    )
+
+
+async def test_a_full_answer_is_not_touched() -> None:
+    answer = "Economic Times says gold held steady on Tuesday as traders waited for the Fed."
+    p = FakeProvider(rounds=[_search_round(), [*_deltas(answer), _done()]])
+    agent, _, text = await _ask(p, GOLD, "Gold price in India?")
+    assert text == answer and agent.grounding.thin is None
+
+
+async def test_not_recent_uses_best_match_and_a_fetched_page_counts() -> None:
+    from jarvis.brain.agent import top_source
+
+    fetched = "Title: About Python\nURL: https://www.python.org/about/\n\nPython is a language."
+    assert top_source([fetched]) == ("python.org", "", "About Python")
+    snippets_only = GOLD.replace("[1] to [1] were read; the rest are", "Search snippets")
+    assert top_source([snippets_only])[0] == "Economic Times"  # top result when none read
+    p = FakeProvider(rounds=[_search_round(), [*_deltas("Not sure."), _done()]])
+    _, _, text = await _ask(p, GOLD, "Tell me about gold in India")
+    assert text.startswith("The best match I found is from Economic Times on 22 December:")
+
+
+async def test_a_declined_action_line_is_never_replaced() -> None:
+    from jarvis.tools.web import OpenUrlTool
+
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [ToolCall("c2", "open_url", {"url": "https://example.com"}), _done("tool_use")],
+        ]
+    )
+
+    async def deny(_req) -> bool:
+        return False
+
+    agent = Agent(
+        p,
+        _executor(FixedSearch(GOLD), OpenUrlTool(opener=lambda u: True)),
+        grounding_guard=True,
+    )
+    ctx = TurnContext("s", approve=deny)
+    evs = [ev async for ev in agent.run([{"role": "user", "content": "open it"}], ctx)]
+    text = "".join(e.text for e in evs if isinstance(e, TextDelta))
+    assert text == "Okay, I've left it." and agent.grounding.thin is None

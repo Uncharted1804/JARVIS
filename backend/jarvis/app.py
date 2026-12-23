@@ -679,6 +679,7 @@ def create_app(
                             dropped_count=g.dropped,
                             hold_ms=g.hold_ms,
                             retry_ms=g.retry_ms if g.retry else None,
+                            thin=g.thin,  # None, "replaced" or "sourced"
                         )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
