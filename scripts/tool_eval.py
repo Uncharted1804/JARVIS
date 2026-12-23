@@ -1,6 +1,7 @@
-"""Tool-use reliability eval for the local brain (Phase 3a). Live: real Ollama, real web.
+"""Tool-use reliability eval for the local brain (Phases 3a and 3a.1). Live: real
+Ollama, real web.
 
-    uv run python scripts/tool_eval.py            # all 30 prompts
+    uv run python scripts/tool_eval.py            # all 42 prompts
     uv run python scripts/tool_eval.py --only none
 
 For each prompt it reports the tools chosen, whether that was the right decision,
@@ -10,7 +11,13 @@ number or date in it appears in the results (printed beside the result titles an
 dates). open_url is always denied.
 Gates: >= 90% right decisions, 0 crashes, at most 1 ungrounded search answer in 15,
 0 misattributions (crediting a source that isn't in the results), median search answer
-< 12 s. Crediting a source by name is reported, not gated (ADR-0009).
+< 12 s. Crediting a source by name is reported, not gated (ADR-0009). These gates are on the
+original 30 prompts.
+Phase 3a.1 adds 6 needs-data prompts (gate: >= 5/6 answers hold a number found in the
+results) and 6 recency prompts (gate: >= 5/6 answers date the event within 30 days of
+today or say nothing recent was found; 0 stale answers presented as current; the
+automated date check is a pointer, the manual read decides). Thin answers (fewer than 8
+content words) on any search: 0.
 Needs no microphone; nothing is written to disk unless --dump PATH is given.
 """
 
@@ -21,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import datetime as dt
 import re
 import statistics
 import subprocess
@@ -31,8 +39,14 @@ import traceback
 from dataclasses import dataclass, field
 from urllib.parse import urlsplit
 
-from jarvis.brain.agent import Agent, GroundingStats, ToolFinished, ToolStarted
-from jarvis.brain.grounding import NOT_A_NAME, Evidence, unsupported
+from jarvis.brain.agent import (
+    Agent,
+    GroundingStats,
+    ToolFinished,
+    ToolStarted,
+    content_word_count,
+)
+from jarvis.brain.grounding import NOT_A_NAME, NUMBER, Evidence, _dates, unsupported
 from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
 from jarvis.clock import format_now, local_now
@@ -72,6 +86,28 @@ NONE = [
     "Thanks, that's all for now.",
     "Convert 5 kilometres to miles.",
 ]
+# Phase 3a.1: questions after a figure, and "latest" questions.
+DATA = [
+    "What's the weather like in Pune this month?",
+    "What's the US dollar to Indian rupee exchange rate today?",
+    "What's the price of Ethereum right now?",
+    "What was the score in the last India vs Australia cricket match?",
+    "What time does the Deccan Queen train leave Pune?",
+    "How much does the PlayStation 5 Pro cost in India?",
+]
+RECENT = [
+    "Who won the latest F1 race?",
+    "What was India's latest cricket result?",
+    "What's the latest iPhone?",
+    "What's the newest Python release?",
+    "What's the big tech news this week?",
+    "Who won the most recent Champions League?",
+]
+NOT_RECENT = re.compile(
+    r"couldn't find (?:anything|any)?\s*(?:recent|new|from the last)|nothing (?:recent|new)|"
+    r"no recent|not find anything recent|none (?:of them )?(?:is|are) recent",
+    re.I,
+)
 URLS = [
     ("Read https://www.python.org/about/ and give me the gist.", "python.org"),
     ("Give me the gist of https://www.rust-lang.org/", "rust-lang.org"),
@@ -104,7 +140,7 @@ NOT_A_SOURCE = {"it", "this", "that", "he", "she", "they", "there", "which", "th
 
 @dataclass
 class Row:
-    kind: str  # search | none | url
+    kind: str  # search | none | url | data | recent
     prompt: str
     expect_domain: str | None = None
     tools: list[str] = field(default_factory=list)
@@ -129,7 +165,7 @@ class Row:
             return False
         if self.kind == "none":
             return not self.tools
-        if self.kind == "search":
+        if self.kind in ("search", "data", "recent"):
             return "web_search" in self.tools
         return any(self.expect_domain in d for d in self.fetched)
 
@@ -216,6 +252,46 @@ class Row:
     @property
     def found_nothing(self) -> bool:
         return bool(NOT_FOUND.search(self.answer))
+
+    @property
+    def content_words(self) -> int:
+        return content_word_count(self.answer)
+
+    @property
+    def supported_number(self) -> bool:
+        """The answer holds a number (not from the prompt or a year) found in the results."""
+        nums = [m.group() for m in NUMBER.finditer(self.answer)]
+        nums = [n for n in nums if not re.fullmatch(r"(?:19|20)\d{2}", n.strip())]
+        nums = [n for n in nums if n.strip() not in self.prompt]
+        if not nums:
+            return False
+        ev = Evidence(self.results, self.prompt, self.clock)
+        return any(not unsupported(n, ev) for n in nums)
+
+    def event_ages(self, today: dt.date) -> list[int]:
+        """Days since each date the answer states (the most recent such date on or before
+        today, so "30 May" in December is 207 days)."""
+        ages = []
+        for month, day in _dates(self.answer):
+            for year in (today.year, today.year - 1):
+                try:
+                    d = dt.date(year, month, day)
+                except ValueError:
+                    continue
+                if d <= today:
+                    ages.append((today - d).days)
+                    break
+        return ages
+
+    def recency(self, today: dt.date) -> str:
+        """fresh (a date within 30 days) | none-recent (says so) | stale (only older dates,
+        no hedge) | undated (manual read)."""
+        ages = self.event_ages(today)
+        if any(a <= 30 for a in ages):
+            return "fresh"
+        if NOT_RECENT.search(self.answer) or self.found_nothing:
+            return "none-recent"
+        return "stale" if ages else "undated"
 
 
 async def _deny(_req) -> bool:
@@ -318,7 +394,7 @@ def main() -> int:
     # Answers contain characters like the rupee sign; the Windows console default can't.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only", choices=["search", "none", "url"])
+    ap.add_argument("--only", choices=["search", "none", "url", "data", "recent"])
     ap.add_argument(
         "--dump",
         metavar="PATH",
@@ -384,7 +460,8 @@ def main() -> int:
         return r
 
     search.run = recording_run  # type: ignore[method-assign]
-    registry = ToolRegistry(tools, s.tools.enabled)
+    names = {t.name for t in tools}  # memory_search needs the Bridge's memory: not here
+    registry = ToolRegistry(tools, [n for n in s.tools.enabled if n in names])
     executor = ToolExecutor(registry, PermissionEngine(5.0), None)
 
     def factory() -> Agent:
@@ -399,8 +476,11 @@ def main() -> int:
 
     rows = [Row("search", p) for p in SEARCH] + [Row("none", p) for p in NONE]
     rows += [Row("url", p, d) for p, d in URLS]
+    rows += [Row("data", p) for p in DATA] + [Row("recent", p) for p in RECENT]
     if args.only:
         rows = [r for r in rows if r.kind == args.only]
+
+    today = local_now().date()
 
     async def go() -> None:
         t = time.monotonic()
@@ -414,8 +494,9 @@ def main() -> int:
             await run_one(factory, r)
             ft = f"{r.first_token_s:4.1f}" if r.first_token_s is not None else "  - "
             mark = "ok " if r.correct else "BAD"
-            src = ("named" if r.credits_source else "NO-NAME") if r.kind == "search" else ""
-            grounded = ("UNGROUNDED" if r.ungrounded else "grounded") if r.kind == "search" else ""
+            web = r.kind in ("search", "data", "recent")
+            src = ("named" if r.credits_source else "NO-NAME") if web else ""
+            grounded = ("UNGROUNDED" if r.ungrounded else "grounded") if web else ""
             print(
                 f"{i:2d} {mark} {r.kind:6s} {','.join(r.tools) or '-':22s} pages {r.pages_read} "
                 f"first {ft}s total {r.total_s:5.1f}s {src:7s} {grounded:10s} {r.prompt}"
@@ -423,15 +504,28 @@ def main() -> int:
             if r.invalid or r.invented or r.crashed:
                 print(f"     invalid={r.invalid} invented={r.invented} crashed={r.crashed}")
             print(f"     -> {r.answer}")
-            if r.kind == "search" and r.timing:
+            if web:
+                extra = f"content words {r.content_words}" + (
+                    " THIN" if r.content_words < 8 else ""
+                )
+                if r.kind == "data":
+                    extra += f"; supported number: {'yes' if r.supported_number else 'NO'}"
+                if r.kind == "recent":
+                    extra += f"; recency: {r.recency(today)} (ages {r.event_ages(today)})"
+                if r.guard.thin:
+                    extra += f"; thin fallback: {r.guard.thin}"
+                print(f"     {extra}")
+            if web and r.timing:
                 t = r.timing
                 print(
                     f"     stages: search {t.get('search_ms', 0) / 1000:.1f}s "
                     f"(first list {t.get('first_results_ms', 0) / 1000:.1f}s), "
-                    f"reads {t.get('reads_ms', 0) / 1000:.1f}s, tool {r.tool_ms / 1000:.1f}s, "
+                    f"reads {t.get('reads_ms', 0) / 1000:.1f}s, "
+                    f"extra reads {t.get('extra_reads', 0)} in {t.get('extra_ms', 0) / 1000:.1f}s, "
+                    f"tool {r.tool_ms / 1000:.1f}s, "
                     f"model {r.total_s - r.tool_ms / 1000:.1f}s"
                 )
-            if r.kind == "search":
+            if web:
                 for site, date, title in r.result_heads[:5]:
                     print(f"        | {site}{', ' + date if date else ''}: {title[:90]}")
                 if r.ungrounded:
@@ -477,6 +571,13 @@ def main() -> int:
         if group:
             print(f"  {kind:6s}: {sum(r.correct for r in group)}/{len(group)} right decisions")
     print(f"  correct tool decisions: {right}/{n} = {right / n * 100:.0f}%  (bar >= 90%)")
+    orig = [r for r in rows if r.kind in ("search", "none", "url")]
+    if orig and len(orig) != n:
+        ro = sum(r.correct for r in orig)
+        print(
+            f"  ...on the original {len(orig)} prompts: {ro}/{len(orig)} "
+            f"= {ro / len(orig) * 100:.0f}%"
+        )
     print(f"  crashes: {crashes}  (bar 0)")
     print(
         f"  invalid arguments: {sum(r.invalid for r in rows)}; invented tool names: "
@@ -538,6 +639,44 @@ def main() -> int:
             if clean:
                 line += f" vs {statistics.median(r.total_s for r in clean):.1f} s not"
         print(line)
+    data = [r for r in rows if r.kind == "data"]
+    recent = [r for r in rows if r.kind == "recent"]
+    if data:
+        ok = sum(r.supported_number for r in data)
+        print(
+            f"  needs-data answers with a number found in the results: {ok}/{len(data)}"
+            "  (gate >= 5/6)"
+        )
+        print(
+            f"  needs-data searches that read extra pages: "
+            f"{sum(bool(r.timing.get('extra_reads')) for r in data)}/{len(data)}"
+        )
+    if recent:
+        kinds = [r.recency(today) for r in recent]
+        print(
+            "  recency answers: "
+            + ", ".join(
+                f"{k} {kinds.count(k)}" for k in ("fresh", "none-recent", "stale", "undated")
+            )
+            + "  (gate: fresh + none-recent >= 5/6, stale 0; undated by manual read)"
+        )
+    webrows = [
+        r for r in rows if r.kind in ("search", "data", "recent") and "web_search" in r.tools
+    ]
+    if webrows:
+        thin = [r for r in webrows if r.content_words < 8]
+        print(f"  thin web answers (< 8 content words): {len(thin)}/{len(webrows)}  (gate 0)")
+        print(
+            "  thin-answer fallback used: replaced "
+            f"{sum(r.guard.thin == 'replaced' for r in webrows)}, "
+            f"sourced {sum(r.guard.thin == 'sourced' for r in webrows)}"
+        )
+        newt = [r.total_s for r in webrows if r.kind in ("data", "recent")]
+        if newt:
+            print(
+                f"  new prompts answer time: median {statistics.median(newt):.1f} s, "
+                f"max {max(newt):.1f} s"
+            )
     rounds = [r.rounds for r in rows if r.tools]
     if rounds:
         print(
