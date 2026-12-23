@@ -3,11 +3,10 @@
 _Last updated: 2026-12-18_
 
 ## Current phase
-Phase 2b (hands-free: "Hey JARVIS", voice barge-in, global hotkeys, always-on
-privacy controls) is **built** on branch `feat/phase2b-wake-word` (pushed; no PR).
-It ships at wake threshold 0.5 with no custom verifier. On your voice, recall is
-7–8/10 with 0 false triggers, and every UI check passed (ADR-0007, "Tuning
-results"). Phase 2a is merged (PRs #2, #3).
+Phase 3a (tools behind a permission engine: web search that reads the top pages,
+page reading, time, opening a web page with approval, the grounding guard) is
+**built** on branch `feat/phase3a-tools-web` (pushed, no PR).
+Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
 
 ## Done (verified)
 - Phase 0: environment audit, architecture, security model, roadmap, ADR-0001..0005.
@@ -60,29 +59,76 @@ results"). Phase 2a is merged (PRs #2, #3).
     - About 20% of your attempts score near 0 on the stock model, so no gate or
       verifier can recover them. Shipped at 0.5, with no verifier.
 
+- Phase 3a (2026-12-18), ADR-0008 and ADR-0009:
+  - Tool eval (`scripts/tool_eval.py`, 30 prompts; qwen3:8b, think off, guard on,
+    Whisper on the GPU):
+    - 30/30 right tool decisions, 0 crashes;
+    - ungrounded 0/15 automated and 1/15 by manual read (a claimed "iPhone 18" that
+      the result says doesn't exist);
+    - 0 misattributions; 7% of answers credit a source by name;
+    - median 6.8 s, p90 9.2 s; VRAM peak 6.2 GB, 100% on the GPU;
+    - the guard fired on 2/15 answers: a retry took 1.7 s at the median, and holding
+      back the first sentence 0.4 s.
+  - Model bake-off: qwen3.5:4b and qwen3.5:9b, each with thinking off and on, all
+    failed the grounding gate without the guard (the table is in ADR-0009). The
+    default stays qwen3:8b.
+  - Typed live acceptance (real Bridge over the WebSocket, voice mode on, so replies
+    were spoken; times from send):
+
+    | Prompt | Tools | First text / first audio | Sources shown, not spoken |
+    |---|---|---|---|
+    | "any Dune 3 leaks?" | web_search | 8.7 s / 9.1 s | yes (3), no URL in the reply |
+    | "what's 17 times 23?" | none | 0.4 s / 1.1 s | n/a ("391.") |
+    | "read <IGN article> and give me the gist" | web_fetch | 3.7 s / 5.0 s | yes (1), no URL in the reply |
+    | "open youtube.com", approved | open_url (approved) | 2.5 s / 3.0 s, including ~1 s to click | YouTube opened |
+    | "open youtube.com", denied | open_url (denied) | 1.8 s / 2.3 s | "Okay, I've left it."; nothing opened |
+    | Stop during a search (twice) | web_search (cancelled) | turn ended "cancelled" 0.5 s after Stop | audited `cancelled` |
+
+    Four bugs were found and fixed on the way (CHANGELOG, Fixed).
+  - 313 backend tests (15 skipped: live), ruff clean; 32 Vitest tests, tsc, lint and
+    the build clean.
+
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
   the full-precision model, models fetched only by an explicit, hash-checked script.
 - ADR-0007: openWakeWord `hey_jarvis` (CC BY-NC-SA models), one shared mic
   stream, barge-in = stop audio then cancel, pynput hotkeys.
+- ADR-0008: the tool framework and a permission engine enforced in code (L1/L2/L3,
+  taint after web content, deny by default).
+- ADR-0009: ddgs search that reads the top pages itself, the SSRF-guarded fetch, the
+  grounding guard, and qwen3:8b with thinking off (the bake-off).
 
 ## Next step
-Run the voice checks below, review `feat/phase2b-wake-word`, then open a PR and
-merge. After that: Phase 3 (computer control + permission engine).
+Do the spoken pass of the Phase 3a acceptance, review `feat/phase3a-tools-web`,
+then open a PR.
 
 ## Needs from you
-- **Your saved voice clips:** `%LOCALAPPDATA%\JARVIS\wake_clips` holds the
-  tuning recordings. Delete them when you no longer need them:
-  `uv run python scripts\wake_spike.py purge`.
-- **Blocked-mic banner:** turn off "Let desktop apps access your microphone",
-  press the mic button, check the banner, then turn it back on. Not done for you,
-  because it changes your Windows settings. It is covered by a unit test.
-- Approval to push and merge the branch.
+- **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
+  say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
+  the gist" (or type the URL), "open youtube.com" (approve once, deny once), and
+  press Stop during a search. The typed pass is done; the spoken pass needs your mic.
+- Approval to open a PR and merge.
+- **Blocked-mic banner (Phase 2b):** turn off "Let desktop apps access your
+  microphone", press the mic button, check the banner, then turn it back on. Not done
+  for you, because it changes your Windows settings. It is covered by a unit test.
+- **Your saved voice clips:** `%LOCALAPPDATA%\JARVIS\wake_clips` holds the Phase
+  2b tuning recordings. Delete them with `uv run python scripts\wake_spike.py purge`.
 
 ## Known issues
 - (Claude only) A cancelled request's tokens are billed by the API but not counted in today's cost.
-- qwen3:8b can state wrong facts confidently, and claims actions it cannot take
-  (it said "I'll set a timer" before saying it can't). Tools arrive in Phase 3.
+- qwen3:8b can state wrong facts confidently when it doesn't search. Web answers
+  pass the grounding guard, but:
+  - a claim that reuses words from the results while contradicting them gets
+    through (the "iPhone 18" answer);
+  - answers can be grounded but stale when the results are old (the Qatar GP as
+    "the last race");
+  - when the guard drops the key sentence the answer can be thin ("I couldn't
+    confirm the rest.").
+- Some sites refuse `User-Agent: JARVIS/0.1` (Wikipedia, AP, Reuters, Ars
+  Technica); `web_search` reads the next result instead. Yahoo search sometimes
+  returns 429.
+- Ollama's GPU runner crashed once at model load ("CUDA error: shared object
+  initialization failed"); the retry worked.
 - Transcripts live only in the Bridge's memory: reloading the page shows the
   session list but empty transcripts.
 - On Windows, asyncio logs a harmless `ConnectionResetError` traceback when a browser drops a WebSocket abruptly.
@@ -102,5 +148,6 @@ merge. After that: Phase 3 (computer control + permission engine).
   (Windows UIPI; not verified).
 
 ## GitHub status
-- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–2a.
-  `feat/phase2b-wake-word` is pushed, with no PR.
+- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–2b (Phase 2b via PRs #4
+  and #5).
+- `feat/phase3a-tools-web` is pushed (2026-12-18), with no PR.

@@ -36,6 +36,7 @@ class FakeProvider:
         stop_reason: str = "end_turn",
         events: list[BrainEvent] | None = None,
         paid: bool = False,
+        rounds: list[list[BrainEvent]] | None = None,
     ) -> None:
         self.paid = paid
         self.name = "claude" if paid else "ollama"
@@ -48,6 +49,10 @@ class FakeProvider:
         self.stop_reason = stop_reason
         self.events = events
         self.calls: list[list[Message]] = []
+        self.tools_seen: list[list[dict] | None] = []
+        self.think_seen: list[bool | None] = []
+        # Scripted tool rounds: each stream_chat call plays the next list of events.
+        self.rounds = list(rounds) if rounds is not None else None
         self.has_credential = True
 
     async def health(self) -> ProviderHealth:
@@ -63,9 +68,27 @@ class FakeProvider:
         )
 
     async def stream_chat(
-        self, messages: list[Message], *, cancel: asyncio.Event
+        self,
+        messages: list[Message],
+        *,
+        cancel: asyncio.Event,
+        tools: list[dict] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[BrainEvent]:
-        self.calls.append(messages)
+        self.calls.append(list(messages))
+        self.tools_seen.append(tools)
+        self.think_seen.append(think)
+        if self.rounds is not None:
+            events = self.rounds.pop(0) if self.rounds else [TextDelta("(no more script)")]
+            for ev in events:
+                if cancel.is_set():
+                    return
+                if self.delay:
+                    await asyncio.sleep(self.delay)
+                yield ev
+            if not any(isinstance(e, Done) for e in events):
+                yield Done(usage=self.usage, stop_reason="end_turn", model=self.model)
+            return
         if self.events is not None:
             for ev in self.events:
                 yield ev
@@ -329,7 +352,10 @@ def make_client(settings: Settings):
     clients: list[TestClient] = []
 
     def _make(
-        provider: FakeProvider | None = None, voice: VoiceManager | None = None, **overrides
+        provider: FakeProvider | None = None,
+        voice: VoiceManager | None = None,
+        tools: list | None = None,
+        **overrides,
     ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
         app = create_app(
@@ -338,6 +364,7 @@ def make_client(settings: Settings):
             token=TOKEN,
             restrict_token_file=False,
             voice=voice,
+            tools=tools,
         )
         c = TestClient(app)
         c.__enter__()

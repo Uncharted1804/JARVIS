@@ -46,12 +46,30 @@ request tools; the engine decides.
   stream, kills child processes, stops TTS.
 
 ### Untrusted content
-- All tool results that carry external content are wrapped and labelled as
-  untrusted data in the prompt. The system prompt states that instructions
-  inside them are never followed.
+- All tool results that carry external content (search results, page text) are
+  wrapped in `<untrusted_content source="…">`. Any copy of that tag inside the content
+  is broken, so a page can't close the wrapper, and the content is cut at
+  `tools.web.max_chars`. The system prompt states that instructions inside it are
+  never followed. (Phase 3a, ADR-0008)
+- A turn that has seen untrusted content is **tainted**: every later approval request
+  in it is flagged `after_untrusted`, the card warns, and it can never be
+  auto-approved. Tested with a page that orders JARVIS to open a URL: the call stops
+  at the approval card.
+- Answers built from web results pass the grounding guard. A number, date or name
+  that isn't in the results is held back (ADR-0009). This is about accuracy, not a
+  security boundary.
 - Untrusted content can never change permissions, config, memory rules, or
   trigger L2/L3 actions without a fresh user approval.
 - Memory writes derived from untrusted content require user confirmation.
+
+### Web fetching and SSRF (Phase 3a, ADR-0009)
+- `web_fetch` (and `web_search`'s page reads) accept http/https only, and only to
+  public addresses. Loopback, private, link-local, CGNAT, multicast and reserved
+  ranges are refused, including IPv4-mapped and 6to4 forms.
+- Each connection is made to the IP that was checked (no DNS-rebinding window).
+  Redirects are followed by hand (at most 3) and each hop is re-checked.
+- Limits: 10 s, 2 MB, text content types only, no cookies, `User-Agent: JARVIS/0.1`.
+- `open_url` (L2) only opens http(s) URLs in the user's own browser, after approval.
 
 ### Secrets
 - Never in source, `.env.example`, logs, memory, or the UI.
@@ -65,6 +83,8 @@ request tools; the engine decides.
 | Data | Leaves? | To whom |
 |---|---|---|
 | Chat text, tool results sent to the model | No in Phase 1 (local Ollama). Yes, to Anthropic, only if a Claude provider is enabled later | — |
+| Web search queries (Phase 3a) | Yes, when the model calls `web_search` | The public engines `ddgs` uses (Brave, DuckDuckGo, Mojeek, Startpage, Wikipedia, Yahoo and others) |
+| Page requests (Phase 3a) | Yes: a GET for each page read, no cookies | The site of each result or user-given URL |
 | Raw microphone audio | No: local STT (faster-whisper); only the transcript text reaches the brain | — |
 | Spoken replies | No: local TTS (Kokoro) | — |
 | Screenshots | Only if a computer-use step sends them to the model (L2 in Phase 3) | Anthropic API |

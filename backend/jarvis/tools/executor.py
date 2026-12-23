@@ -1,0 +1,165 @@
+"""Runs one tool call: validate, ask the permission engine, run with a timeout, audit.
+
+Never raises for a bad call: unknown tools, invalid arguments, timeouts and tool errors
+come back as an error ToolResult for the model. Cancellation (Stop) propagates.
+The audit log gets the tool, level, decision, duration and result size; for web_fetch
+only the domain. Never the query or page text.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlparse
+
+from pydantic import BaseModel, ValidationError
+
+from jarvis.audit import AuditLog
+from jarvis.tools.base import Level, Tool, ToolResult, TurnContext
+from jarvis.tools.permissions import PermissionEngine
+from jarvis.tools.registry import ToolRegistry
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class Outcome:
+    result: ToolResult
+    decision: str  # allowed | approved | denied | timeout | refused | invalid | unknown | ...
+    level: Level | None
+    duration_ms: int
+    args: BaseModel | None = None
+    label: str = ""
+
+
+def _validation_message(e: ValidationError) -> str:
+    parts = []
+    for err in e.errors()[:5]:
+        loc = ".".join(str(x) for x in err["loc"]) or "arguments"
+        parts.append(f"{loc}: {err['msg']}")
+    return "; ".join(parts)
+
+
+class ToolExecutor:
+    def __init__(
+        self, registry: ToolRegistry, permissions: PermissionEngine, audit: AuditLog | None
+    ) -> None:
+        self.registry = registry
+        self.permissions = permissions
+        self.audit = audit
+
+    def prepare(self, name: str, arguments: Any) -> tuple[Tool | None, BaseModel | str]:
+        """Look up and validate a call: (tool, parsed args) or (tool|None, error text)."""
+        tool = self.registry.get(name)
+        if tool is None:
+            names = ", ".join(self.registry.enabled) or "none"
+            return None, f"There is no tool named {name!r}. Available tools: {names}."
+        if not isinstance(arguments, dict):
+            return tool, "arguments must be a JSON object"
+        try:
+            return tool, tool.params.model_validate(arguments)
+        except ValidationError as e:
+            return tool, f"invalid arguments for {name}: {_validation_message(e)}"
+
+    def describe(self, name: str, arguments: Any) -> str:
+        tool, args = self.prepare(name, arguments)
+        if tool is None or not isinstance(args, BaseModel):
+            return f"Using {name}"
+        try:
+            return tool.describe(args)
+        except Exception:
+            return f"Using {name}"
+
+    async def execute(self, name: str, arguments: Any, ctx: TurnContext) -> Outcome:
+        t0 = time.monotonic()
+        tool, parsed = self.prepare(name, arguments)
+        if tool is None or isinstance(parsed, str):
+            decision = "unknown" if tool is None else "invalid"
+            out = Outcome(
+                ToolResult.fail(str(parsed), summary=f"{name}: {decision} call"),
+                decision,
+                tool.level if tool else None,
+                0,
+            )
+            self._audit(name, out, ctx, None)
+            return out
+        label = self.describe(name, arguments)
+        decision = await self.permissions.check(tool, parsed.model_dump(), ctx)
+        if not decision.allowed:
+            out = Outcome(
+                ToolResult.fail(decision.message, summary=f"{tool.name}: {decision.outcome}"),
+                decision.outcome,
+                tool.level,
+                int((time.monotonic() - t0) * 1000),
+                parsed,
+                label,
+            )
+            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+            return out
+        try:
+            result = await asyncio.wait_for(tool.run(parsed, ctx), timeout=tool.timeout_s)
+            outcome = decision.outcome
+        except asyncio.CancelledError:
+            out = Outcome(
+                ToolResult.fail("cancelled"),
+                "cancelled",
+                tool.level,
+                int((time.monotonic() - t0) * 1000),
+                parsed,
+                label,
+            )
+            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+            raise
+        except TimeoutError:
+            result = ToolResult.fail(
+                f"{tool.name} took longer than {tool.timeout_s:.0f} s and was stopped.",
+                summary=f"{tool.name}: timed out",
+            )
+            outcome = "tool_timeout"
+        except Exception as e:  # a tool bug must not end the conversation
+            log.warning("tool %s failed: %s", tool.name, type(e).__name__, exc_info=True)
+            result = ToolResult.fail(f"{tool.name} failed ({type(e).__name__}).")
+            outcome = "error"
+        if result.error and outcome in ("allowed", "approved"):
+            outcome = "failed"
+        out = Outcome(
+            result,
+            outcome,
+            tool.level,
+            int((time.monotonic() - t0) * 1000),
+            parsed,
+            label,
+        )
+        if result.untrusted and not result.error:
+            ctx.tainted = True
+        self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+        return out
+
+    def _audit(
+        self,
+        name: str,
+        out: Outcome,
+        ctx: TurnContext,
+        args: BaseModel | None,
+        after_untrusted: bool = False,
+    ) -> None:
+        if self.audit is None:
+            return
+        domain = None
+        if name in ("web_fetch", "open_url") and args is not None:
+            domain = urlparse(str(getattr(args, "url", ""))).hostname
+        self.audit.write(
+            "tool.call",
+            session_id=ctx.session_id,
+            tool=name,
+            level=str(out.level) if out.level else None,
+            decision=out.decision,
+            duration_ms=out.duration_ms,
+            result_chars=len(out.result.content),
+            untrusted=out.result.untrusted or None,
+            after_untrusted=after_untrusted or None,
+            domain=domain,
+        )

@@ -8,8 +8,11 @@ Ollama stop generating.
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
+import json
 import logging
-from collections.abc import AsyncIterator
+import uuid
+from collections.abc import AsyncIterator, Callable
 from typing import Any
 
 import httpx
@@ -22,8 +25,11 @@ from jarvis.brain.provider import (
     Message,
     ProviderHealth,
     TextDelta,
+    ToolCall,
+    ToolSpec,
     Usage,
 )
+from jarvis.clock import format_now, local_now
 from jarvis.redact import redact
 from jarvis.sessions import estimate_tokens, fit_context
 
@@ -55,6 +61,21 @@ def _text_of(content: Any) -> str:
             b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text"
         )
     return str(content)
+
+
+def _to_ollama(m: Message) -> dict[str, Any]:
+    """A stored or in-turn message in the shape the ollama library sends (verified against
+    ollama 0.6.5: Message.tool_calls[].function.{name, arguments}; role "tool" with
+    tool_name)."""
+    out: dict[str, Any] = {"role": m["role"], "content": _text_of(m.get("content", ""))}
+    if m.get("tool_calls"):
+        out["tool_calls"] = [
+            {"function": {"name": c["name"], "arguments": c.get("arguments") or {}}}
+            for c in m["tool_calls"]
+        ]
+    if m["role"] == "tool":
+        out["tool_name"] = m.get("name", "")
+    return out
 
 
 def tokens_per_second(eval_count: int | None, eval_duration_ns: int | None) -> float | None:
@@ -95,11 +116,13 @@ class OllamaProvider:
         request_timeout_s: float = 120.0,
         client: ollama.AsyncClient | None = None,
         health_client: ollama.AsyncClient | None = None,
+        now: Callable[[], dt.datetime] = local_now,
     ) -> None:
         self.model = model
         self.system_prompt = system_prompt
         # Style examples: sent after the system prompt on every request, never trimmed.
         self.examples = list(examples or [])
+        self._now = now
         self.base_url = base_url
         self.think = think
         self.num_ctx = num_ctx
@@ -117,28 +140,40 @@ class OllamaProvider:
     def _prefix(self) -> list[Message]:
         return [{"role": "system", "content": self.system_prompt}, *self.examples]
 
-    def _history_budget(self) -> int:
-        """Tokens left for the conversation once the prefix and a reply are allowed for."""
-        return self.num_ctx - estimate_tokens(self._prefix) - REPLY_RESERVE_TOKENS
+    def _clock(self) -> Message:
+        """Today's date and time, on every request. It follows the fixed prefix so the
+        prefix stays cached in Ollama when the minute changes."""
+        return {
+            "role": "system",
+            "content": f"Current date and time: {format_now(self._now())}.",
+        }
 
-    def _messages(self, messages: list[Message]) -> list[dict[str, str]]:
-        history = fit_context(messages, self._history_budget())
+    def _history_budget(self, tools: list[ToolSpec] | None = None) -> int:
+        """Tokens left for the conversation once the prefix, the tool definitions and a
+        reply are allowed for."""
+        tool_tokens = len(json.dumps(tools)) // 3 if tools else 0
+        fixed = estimate_tokens([*self._prefix, self._clock()])
+        return self.num_ctx - fixed - tool_tokens - REPLY_RESERVE_TOKENS
+
+    def _messages(
+        self, messages: list[Message], tools: list[ToolSpec] | None = None
+    ) -> list[dict[str, Any]]:
+        history = fit_context(messages, self._history_budget(tools))
         if len(history) < len(messages):
             log.info(
                 "context: dropped %d old messages to fit num_ctx", len(messages) - len(history)
             )
-        return [
-            {"role": m["role"], "content": _text_of(m["content"])}
-            for m in (*self._prefix, *history)
-        ]
+        return [_to_ollama(m) for m in (*self._prefix, self._clock(), *history)]
 
-    async def warmup(self) -> None:
+    async def warmup(self, tools: list[ToolSpec] | None = None) -> None:
         """Load the model and pre-fill the system prompt + examples (1 output token), so
         the first real request neither loads the model nor re-reads the fixed prefix.
-        Uses the same num_ctx as chats: a different value would reload the model."""
+        Uses the same num_ctx (and tool definitions, which are part of the prompt) as
+        chats: a different num_ctx would reload the model."""
         await self._client.chat(
             model=self.model,
-            messages=self._messages([{"role": "user", "content": "Hi"}]),
+            messages=self._messages([{"role": "user", "content": "Hi"}], tools),
+            tools=tools or None,
             stream=False,
             think=self.think,
             keep_alive=self.keep_alive,
@@ -157,26 +192,42 @@ class OllamaProvider:
         return ProviderHealth(self.name, self.model, reachable=True, model_present=present)
 
     async def stream_chat(
-        self, messages: list[Message], *, cancel: asyncio.Event
+        self,
+        messages: list[Message],
+        *,
+        cancel: asyncio.Event,
+        tools: list[ToolSpec] | None = None,
+        think: bool | None = None,
     ) -> AsyncIterator[BrainEvent]:
         stream: AsyncIterator[ollama.ChatResponse] | None = None
         final: ollama.ChatResponse | None = None
+        calls: list[ToolCall] = []
         try:
             stream = await self._client.chat(
                 model=self.model,
-                messages=self._messages(messages),
+                messages=self._messages(messages, tools),
+                tools=tools or None,
                 stream=True,
-                think=self.think,
+                think=self.think if think is None else think,
                 keep_alive=self.keep_alive,
                 options={"num_ctx": self.num_ctx},
             )
             async for part in stream:
                 if cancel.is_set():
                     return
-                # Thinking text (only when think=true) is never shown as the answer.
+                # Thinking arrives in message.thinking (think=true) and is dropped here:
+                # never shown, spoken or stored.
                 text = part.message.content if part.message else None
                 if text:
                     yield TextDelta(text)
+                for tc in (part.message.tool_calls if part.message else None) or []:
+                    call = ToolCall(
+                        id=f"call_{uuid.uuid4().hex[:12]}",
+                        name=tc.function.name,
+                        arguments=dict(tc.function.arguments or {}),
+                    )
+                    calls.append(call)
+                    yield call
                 if part.done:
                     final = part
                     break
@@ -206,7 +257,9 @@ class OllamaProvider:
                 input_tokens=final.prompt_eval_count or 0,
                 output_tokens=final.eval_count or 0,
             ),
-            stop_reason=_STOP_REASON.get(final.done_reason or "", final.done_reason),
+            stop_reason="tool_use"
+            if calls
+            else _STOP_REASON.get(final.done_reason or "", final.done_reason),
             done_reason=final.done_reason,
             model=final.model or self.model,
             tokens_per_s=tokens_per_second(final.eval_count, final.eval_duration),

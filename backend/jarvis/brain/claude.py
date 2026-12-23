@@ -16,7 +16,16 @@ import logging
 from collections.abc import AsyncIterator
 from typing import TYPE_CHECKING, Any
 
-from jarvis.brain.provider import BrainEvent, Done, Error, Message, ProviderHealth, TextDelta, Usage
+from jarvis.brain.provider import (
+    BrainEvent,
+    Done,
+    Error,
+    Message,
+    ProviderHealth,
+    TextDelta,
+    ToolSpec,
+    Usage,
+)
 from jarvis.redact import redact
 
 if TYPE_CHECKING:
@@ -180,9 +189,20 @@ class ClaudeProvider:
             "fallbacks": "default",
         }
 
+    _warned_tools = False
+
     async def stream_chat(
-        self, messages: list[Message], *, cancel: asyncio.Event
+        self,
+        messages: list[Message],
+        *,
+        cancel: asyncio.Event,
+        tools: list[ToolSpec] | None = None,
+        think: bool | None = None,  # ignored: the dormant provider uses its own effort setting
     ) -> AsyncIterator[BrainEvent]:
+        if tools and not ClaudeProvider._warned_tools:
+            # Dormant provider (ADR-0005): tool mapping is not built; it answers without.
+            ClaudeProvider._warned_tools = True
+            log.warning("claude provider: tools are not supported yet; answering without")
         try:
             client = self._get_client()
             async with client.beta.messages.stream(**self._request(messages)) as stream:

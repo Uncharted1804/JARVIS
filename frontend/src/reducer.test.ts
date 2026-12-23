@@ -312,3 +312,94 @@ describe("hands-free (Phase 2b)", () => {
     ).not.toBeNull();
   });
 });
+
+describe("tools (Phase 3a)", () => {
+  const started: ServerMessage = {
+    v: 1, type: "tool_started", session_id: "s1", call_id: "c1", tool: "web_search",
+    label: "Searching the web: dune 3 leaks",
+  };
+  const finished: ServerMessage = {
+    v: 1, type: "tool_finished", session_id: "s1", call_id: "c1", tool: "web_search",
+    decision: "allowed", summary: "Searched: dune 3 leaks", error: false, duration_ms: 900,
+  };
+  const approval: ServerMessage = {
+    v: 1, type: "approval_request", id: "a1", session_id: "s1", tool: "open_url", level: "L2",
+    args: { url: "https://youtube.com" }, after_untrusted: true, timeout_s: 60,
+  };
+
+  it("shows an activity line while a tool runs, then a compact tool note", () => {
+    let s = reducer(withSession(), { kind: "sent", sessionId: "s1", text: "any dune 3 leaks?" });
+    s = server(s, started);
+    expect(s.activity.s1).toBe("Searching the web: dune 3 leaks");
+    s = server(s, finished);
+    expect(s.activity.s1).toBeNull();
+    expect(s.transcripts.s1!.at(-1)).toMatchObject({ role: "tool", text: "Searched: dune 3 leaks" });
+  });
+
+  it("attaches sources to the answer", () => {
+    let s = reducer(withSession(), { kind: "sent", sessionId: "s1", text: "q" });
+    s = server(s, { v: 1, type: "chat.delta", session_id: "s1", text: "Variety says so." });
+    s = server(s, {
+      v: 1, type: "sources", session_id: "s1",
+      sources: [{ title: "Variety", url: "https://variety.com/x" }],
+    });
+    s = server(s, {
+      v: 1, type: "chat.done", session_id: "s1", stop_reason: "end_turn", model: "qwen3:8b",
+      prompt_tokens: 1, output_tokens: 1, detail: null,
+    });
+    const last = s.transcripts.s1!.at(-1)!;
+    expect(last.role).toBe("assistant");
+    expect(last.sources).toEqual([{ title: "Variety", url: "https://variety.com/x" }]);
+    expect(last.streaming).toBe(false);
+  });
+
+  it("holds an approval card until answered, finished, or disconnected", () => {
+    let s = server(withSession(), approval);
+    expect(s.approvals).toHaveLength(1);
+    expect(s.approvals[0]).toMatchObject({ id: "a1", afterUntrusted: true, timeoutS: 60 });
+    expect(s.activity.s1).toBe("Waiting for your approval…");
+    expect(reducer(s, { kind: "approvalAnswered", id: "a1" }).approvals).toHaveLength(0);
+    const denied = server(s, { ...finished, tool: "open_url", decision: "timeout", error: true });
+    expect(denied.approvals).toHaveLength(0);
+    expect(denied.transcripts.s1!.at(-1)).toMatchObject({ text: "open_url: not approved in time" });
+    expect(reducer(s, { kind: "conn", conn: "closed" }).approvals).toHaveLength(0);
+  });
+
+  it("clears activity and approvals when the turn ends", () => {
+    let s = server(server(withSession(), started), approval);
+    s = server(s, {
+      v: 1, type: "chat.done", session_id: "s1", stop_reason: "cancelled", model: "qwen3:8b",
+      prompt_tokens: null, output_tokens: null, detail: "Stopped.",
+    });
+    expect(s.activity.s1).toBeNull();
+    expect(s.approvals).toHaveLength(0);
+  });
+
+  it("parses tool messages", () => {
+    for (const m of [started, finished, approval]) {
+      expect(parseServerMessage(JSON.stringify(m))).not.toBeNull();
+    }
+    expect(parseServerMessage('{"v":1,"type":"sources","session_id":"s1","sources":[]}')).not.toBeNull();
+  });
+});
+
+describe("source links", () => {
+  it("only renders http(s) links", async () => {
+    const { safeHref } = await import("./components/Chat");
+    expect(safeHref("https://variety.com/x")).toBe("https://variety.com/x");
+    expect(safeHref("javascript:alert(1)")).toBeNull();
+    expect(safeHref("data:text/html,hi")).toBeNull();
+    expect(safeHref("not a url")).toBeNull();
+  });
+
+  it("counts down approvals", async () => {
+    const { secondsLeft } = await import("./components/ApprovalCard");
+    const a = {
+      id: "a", sessionId: "s1", tool: "open_url", level: "L2" as const, args: {},
+      afterUntrusted: false, timeoutS: 60, receivedAt: 1_000,
+    };
+    expect(secondsLeft(a, 1_000)).toBe(60);
+    expect(secondsLeft(a, 31_500)).toBe(30);
+    expect(secondsLeft(a, 99_000)).toBe(0);
+  });
+});

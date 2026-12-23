@@ -139,7 +139,8 @@ async def test_examples_follow_system_prompt_and_are_not_in_the_session(tmp_path
     sent = seen[0]["messages"]
     assert sent[0] == {"role": "system", "content": "SYS"}
     assert sent[1:5] == ex
-    assert sent[5:] == [{"role": "user", "content": "hello"}]
+    assert sent[5]["role"] == "system" and sent[5]["content"].startswith("Current date")
+    assert sent[6:] == [{"role": "user", "content": "hello"}]
     assert history == [{"role": "user", "content": "hello"}]  # session untouched
 
 
@@ -168,7 +169,8 @@ async def test_long_history_trimmed_to_num_ctx_keeping_prefix() -> None:
     await _chat(p, history)
     sent = seen[0]["messages"]
     assert sent[0]["role"] == "system" and sent[1:3] == ex  # prefix always kept
-    convo = sent[3:]
+    assert sent[3]["content"].startswith("Current date")
+    convo = sent[4:]
     assert convo[-1] == {"role": "user", "content": "latest"} and convo[0]["role"] == "user"
     assert len(convo) < len(history)
     assert estimate_tokens(sent) <= num_ctx - REPLY_RESERVE_TOKENS

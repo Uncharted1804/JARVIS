@@ -193,6 +193,62 @@ class LLMConfig(BaseModel):
         return self.provider == "claude"
 
 
+KNOWN_TOOLS = ("web_search", "web_fetch", "get_time", "open_url")
+
+
+class WebToolsConfig(BaseModel):
+    # Characters of a search result list / page text given to the model (per result).
+    max_chars: int = Field(default=6000, ge=500, le=50_000)
+    region: str = Field(default="us-en", pattern=r"^[a-z]{2}-[a-z]{2}$")  # ddgs region
+    search_timeout_s: float = Field(default=5.0, gt=0, le=60)
+    # Once one of the parallel searches (news, web) returns, the other gets this long.
+    search_grace_s: float = Field(default=1.0, ge=0, le=30)
+    fetch_timeout_s: float = Field(default=10.0, gt=0, le=60)
+    max_download_bytes: int = Field(default=2_000_000, ge=10_000, le=20_000_000)
+    max_redirects: int = Field(default=3, ge=0, le=10)
+    # Search-then-read: web_search reads this many of the top results itself (0 = off),
+    # giving each page up to read_chars of text, all within read_budget_s.
+    read_pages: int = Field(default=2, ge=0, le=4)
+    read_chars: int = Field(default=2500, ge=200, le=20_000)
+    read_budget_s: float = Field(default=4.0, gt=0, le=30)
+    # Sites whose pages give no readable text to a plain fetch (domain or its subdomains):
+    # listed as snippets, never read.
+    read_skip_domains: list[str] = Field(default_factory=lambda: ["msn.com"])
+
+    @field_validator("read_skip_domains")
+    @classmethod
+    def _domains(cls, v: list[str]) -> list[str]:
+        out = [d.strip().lower().removeprefix("www.") for d in v]
+        if any(not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d) for d in out):
+            raise ValueError("tools.web.read_skip_domains must be plain domains like msn.com")
+        return out
+
+
+class ToolsConfig(BaseModel):
+    enabled: list[str] = Field(default_factory=lambda: list(KNOWN_TOOLS))
+    max_rounds: int = Field(default=4, ge=1, le=10)  # tool rounds per user turn
+    # Let the model think (qwen3 think=true) on the turn that answers from tool results;
+    # tool decisions and no-tool replies stay fast. The thinking text is never shown.
+    think_after_tools: bool = False
+    # Check each sentence of an answer built from web results against those results;
+    # hold back claims that aren't there (ADR-0009).
+    grounding_guard: bool = True
+    web: WebToolsConfig = Field(default_factory=WebToolsConfig)
+
+    @field_validator("enabled")
+    @classmethod
+    def _known(cls, v: list[str]) -> list[str]:
+        unknown = sorted(set(v) - set(KNOWN_TOOLS))
+        if unknown:
+            raise ValueError(f"tools.enabled: unknown tools {unknown}; known: {KNOWN_TOOLS}")
+        return v
+
+
+class PermissionsConfig(BaseModel):
+    # L2 (approval) requests: no answer within this time = deny.
+    approval_timeout_s: float = Field(default=60.0, ge=5, le=600)
+
+
 class PersonaConfig(BaseModel):
     # Substituted for {user_name} in the system prompt and the style examples.
     user_name: str = Field(default="", max_length=60)
@@ -242,6 +298,8 @@ class Settings(BaseSettings):
     audit: AuditConfig = Field(default_factory=AuditConfig)
     voice: VoiceConfig = Field(default_factory=VoiceConfig)
     persona: PersonaConfig = Field(default_factory=PersonaConfig)
+    tools: ToolsConfig = Field(default_factory=ToolsConfig)
+    permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
 
     @field_validator("host")
     @classmethod

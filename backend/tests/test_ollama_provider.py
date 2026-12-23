@@ -103,8 +103,10 @@ async def test_request_shape_streaming_and_done_metrics() -> None:
     assert body["think"] is False
     assert body["keep_alive"] == "10m"
     assert body["options"] == {"num_ctx": 8192}
-    # system prompt first; stored block content flattened to text
-    assert body["messages"] == [
+    # system prompt first, then today's date; stored block content flattened to text
+    clock = body["messages"][1]
+    assert clock["role"] == "system" and clock["content"].startswith("Current date and time: ")
+    assert body["messages"][:1] + body["messages"][2:] == [
         {"role": "system", "content": "You are JARVIS."},
         {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "Hello."},
@@ -305,3 +307,127 @@ def test_factory_claude() -> None:
     else:
         p = make_provider(s)
         assert p.name == "claude" and p.paid is True
+
+
+# ---- tool calling (Phase 3a) -------------------------------------------------------------
+
+_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "web_search",
+            "description": "Search the web.",
+            "parameters": {"type": "object", "properties": {"query": {"type": "string"}}},
+        },
+    }
+]
+
+
+async def test_tool_calls_stream_as_events_and_end_with_tool_use() -> None:
+    chunks = [
+        {
+            "model": "qwen3:8b",
+            "message": {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "web_search", "arguments": {"query": "dune 3"}}}
+                ],
+            },
+            "done": False,
+        },
+        *_chunks([]),
+    ]
+    seen: dict = {}
+    p = _provider(_stream_handler(chunks, seen))
+    evs = [
+        ev
+        async for ev in p.stream_chat(
+            [{"role": "user", "content": "any dune 3 leaks?"}], cancel=asyncio.Event(), tools=_TOOLS
+        )
+    ]
+    from jarvis.brain.provider import ToolCall
+
+    calls = [e for e in evs if isinstance(e, ToolCall)]
+    assert len(calls) == 1 and calls[0].name == "web_search"
+    assert calls[0].arguments == {"query": "dune 3"} and calls[0].id.startswith("call_")
+    assert isinstance(evs[-1], Done) and evs[-1].stop_reason == "tool_use"
+    assert seen["body"]["tools"] == _TOOLS
+
+
+async def test_tool_exchange_is_sent_in_ollama_shape() -> None:
+    seen: dict = {}
+    p = _provider(_stream_handler(_chunks(["Variety says so."]), seen))
+    history = [
+        {"role": "user", "content": "any dune 3 leaks?"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"id": "c1", "name": "web_search", "arguments": {"query": "dune 3"}}],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "web_search", "content": "1. Leak"},
+    ]
+    evs = [ev async for ev in p.stream_chat(history, cancel=asyncio.Event(), tools=_TOOLS)]
+    assert evs[-1].stop_reason == "end_turn"
+    msgs = seen["body"]["messages"]
+    assert msgs[-2]["tool_calls"] == [
+        {"function": {"name": "web_search", "arguments": {"query": "dune 3"}}}
+    ]
+    assert msgs[-1] == {"role": "tool", "content": "1. Leak", "tool_name": "web_search"}
+
+
+async def test_no_tools_key_without_tools() -> None:
+    seen: dict = {}
+    p = _provider(_stream_handler(_chunks(["Hi."]), seen))
+    [ev async for ev in p.stream_chat([{"role": "user", "content": "hi"}], cancel=asyncio.Event())]
+    assert not seen["body"].get("tools")
+
+
+async def test_every_request_carries_the_current_date_after_the_fixed_prefix() -> None:
+    import datetime as dt
+
+    seen: dict = {}
+    ist = dt.timezone(dt.timedelta(hours=5, minutes=30), "IST")
+    p = _provider(_stream_handler(_chunks(["ok"]), seen))
+    p._now = lambda: dt.datetime(2026, 12, 18, 14, 3, tzinfo=ist)
+    await _collect(p)
+    assert seen["body"]["messages"][1] == {
+        "role": "system",
+        "content": "Current date and time: Friday 18 December 2026, 14:03, IST (UTC+05:30).",
+    }
+
+
+async def test_think_override_per_turn_and_thinking_text_is_dropped() -> None:
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["body"] = json.loads(request.content)
+        lines = [
+            {
+                "model": "qwen3:8b",
+                "done": False,
+                "message": {"role": "assistant", "content": "", "thinking": "secret plan"},
+            },
+            {
+                "model": "qwen3:8b",
+                "done": False,
+                "message": {"role": "assistant", "content": "Answer."},
+            },
+            {
+                "model": "qwen3:8b",
+                "done": True,
+                "done_reason": "stop",
+                "message": {"role": "assistant", "content": ""},
+            },
+        ]
+        return httpx.Response(200, content="\n".join(json.dumps(x) for x in lines))
+
+    p = _provider(handler)
+    events = [
+        ev
+        async for ev in p.stream_chat(
+            [{"role": "user", "content": "q"}], cancel=asyncio.Event(), think=True
+        )
+    ]
+    assert seen["body"]["think"] is True
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["Answer."]

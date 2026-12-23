@@ -1,0 +1,267 @@
+"""The grounding guard: claims checked against the web results before they're released."""
+
+from __future__ import annotations
+
+import json
+from typing import ClassVar
+
+from pydantic import BaseModel
+
+from jarvis.brain.agent import COULDNT_CONFIRM, COULDNT_CONFIRM_REST, Agent
+from jarvis.brain.grounding import Evidence, SentenceSplitter, unsupported
+from jarvis.brain.provider import Done, TextDelta, ToolCall, Usage
+from jarvis.tools.base import Level, ToolResult, TurnContext
+from jarvis.tools.web import GetTimeTool
+from tests.conftest import FakeProvider, new_session, recv_until, ws_connect
+from tests.test_tools import _executor
+
+BITCOIN = """[1] CoinDesk, 2026-12-03: Bitcoin slides 22% in a month
+    https://www.coindesk.com/markets/btc
+    Snippet: Bitcoin traded at $60,784 on Dec 3, down 22% over 30 days.
+[2] Reuters, 2026-12-06: Crypto fears push bitcoin toward $42k
+    https://www.reuters.com/crypto
+    Snippet: Fears of AI-driven attacks pushed bitcoin below $42,000 on 6 December."""
+
+UCL = """[1] UEFA.com, 2026-05-30: Paris Saint-Germain win the Champions League final
+    https://www.uefa.com/final
+    Page text: PSG beat Inter 2-1 in Budapest to retain the trophy."""
+
+PYTHON = """[1] Python.org, 2026-12-08: Python 3.15.3 is now available
+    https://www.python.org/downloads/release/python-3153/
+    Snippet: Python 3.15.3 is the third maintenance release of 3.15."""
+
+CLOCK = "Friday 18 December 2026, 14:03, IST (UTC+05:30)"
+
+
+# ---- the check ----------------------------------------------------------------------------
+
+
+def test_invented_price_is_unsupported() -> None:
+    ev = Evidence(BITCOIN, "What's the price of Bitcoin right now?", CLOCK)
+    assert unsupported("Bitcoin is trading at about $45,600 right now.", ev) == ["$45,600"]
+    assert unsupported("CoinDesk had it at $60,784 on December 3rd, down 22%.", ev) == []
+
+
+def test_last_years_winner_is_unsupported() -> None:
+    ev = Evidence(UCL, "Who won the most recent Champions League final?", CLOCK)
+    bad = unsupported("The last final saw Real Madrid beat Arsenal 2-0 in 2026.", ev)
+    assert {"Real", "Madrid", "Arsenal", "2-0"} <= set(bad)
+    assert unsupported("It was Paris Saint-Germain, who beat Inter 2-1 in Budapest.", ev) == []
+
+
+def test_version_from_memory_is_unsupported() -> None:
+    ev = Evidence(PYTHON, "What's the latest stable version of Python?", CLOCK)
+    assert unsupported("The latest stable version is Python 3.11.", ev) == ["3.11"]
+    assert unsupported("The latest stable release is Python 3.15.3, out December 8.", ev) == []
+
+
+def test_normalises_currency_separators_and_dates() -> None:
+    ev = Evidence(
+        "Gold: ₹1,27,740 per 10 grams. Bitcoin near $45k on 2026-12-06. Rain on Dec 9.", CLOCK
+    )
+    for ok in [
+        "Gold is ₹127,740 for 10 grams.",
+        "Bitcoin was near $45,000 on December 6th.",
+        "It rained on 9 December.",
+        "Today is Friday, 18 December 2026.",
+    ]:
+        assert unsupported(ok, ev) == [], ok
+    assert unsupported("It rained on December 10.", ev) == ["December 10"]
+
+
+def test_sentence_starts_common_words_and_hosts_are_not_flagged() -> None:
+    ev = Evidence("[1] theguardian.com: Max Verstappen wins\n    https://www.theguardian.com/f1")
+    assert unsupported("Sources say Verstappen won, per The Guardian.", ev) == []
+    assert unsupported("Note: I'd say Verstappen won. However, check it.", ev) == []
+    assert unsupported("It's said Hamilton won.", ev) == ["Hamilton"]
+
+
+def test_sentence_splitter_waits_for_whole_sentences() -> None:
+    sp = SentenceSplitter()
+    out: list[str] = []
+    for chunk in ["Python 3.", "15 is out. It came", " out on Dec. 8! Next"]:
+        out += sp.feed(chunk)
+    assert out == ["Python 3.15 is out.", " It came out on Dec. 8!"]
+    assert sp.flush() == " Next"
+
+
+# ---- in the agent -------------------------------------------------------------------------
+
+
+class _Q(BaseModel):
+    query: str
+
+
+class FixedSearch:
+    """web_search that returns fixed result text."""
+
+    name: ClassVar[str] = "web_search"
+    description: ClassVar[str] = "Search."
+    params: ClassVar[type[BaseModel]] = _Q
+    level: ClassVar[Level] = Level.L1
+    network: ClassVar[str] = "web"
+    data_sent: ClassVar[str] = "the query"
+    timeout_s = 1.0
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+    def describe(self, args: _Q) -> str:
+        return f"Searching the web: {args.query}"
+
+    async def run(self, args: _Q, ctx: TurnContext) -> ToolResult:
+        return ToolResult(content=self.text, untrusted=True, summary=f"Searched: {args.query}")
+
+
+def _done(reason: str = "end_turn") -> Done:
+    return Done(usage=Usage(10, 5), stop_reason=reason, model="qwen3:8b")
+
+
+def _search_round() -> list:
+    return [ToolCall("c1", "web_search", {"query": "q"}), _done("tool_use")]
+
+
+async def _ask(p: FakeProvider, results: str, prompt: str, guard: bool = True):
+    agent = Agent(p, _executor(FixedSearch(results), GetTimeTool()), grounding_guard=guard)
+    evs = [ev async for ev in agent.run([{"role": "user", "content": prompt}], TurnContext("s"))]
+    text = "".join(e.text for e in evs if isinstance(e, TextDelta))
+    return agent, evs, text
+
+
+def _deltas(*parts: str) -> list:
+    return [TextDelta(x) for x in parts]
+
+
+async def test_grounded_answer_streams_unchanged() -> None:
+    answer = ["CoinDesk had Bitcoin at ", "$60,784 on Dec 3.", " It's down 22% in a month."]
+    p = FakeProvider(rounds=[_search_round(), [*_deltas(*answer), _done()]])
+    agent, evs, text = await _ask(p, BITCOIN, "Bitcoin price?")
+    assert text == "".join(answer)
+    # Released a sentence at a time, never a partial one.
+    assert [e.text for e in evs if isinstance(e, TextDelta)] == [
+        "CoinDesk had Bitcoin at $60,784 on Dec 3.",
+        " It's down 22% in a month.",
+    ]
+    g = agent.grounding
+    assert g.active and not g.triggered and not g.retry and g.dropped == 0
+    assert len(p.calls) == 2
+
+
+async def test_unsupported_claim_is_never_shown_and_the_answer_is_redone() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("Bitcoin is at ", "$45,600 right now.", " Markets are jittery."), _done()],
+            [*_deltas("I couldn't confirm today's price; CoinDesk had $60,784 on Dec 3."), _done()],
+        ]
+    )
+    agent, evs, text = await _ask(p, BITCOIN, "What's the price of Bitcoin right now?")
+    assert "45,600" not in text
+    assert text == "I couldn't confirm today's price; CoinDesk had $60,784 on Dec 3."
+    retry_msgs = p.calls[2]
+    assert retry_msgs[-1]["role"] == "system"
+    assert "These are not in the results: $45,600." in retry_msgs[-1]["content"]
+    assert p.tools_seen[2] is None and p.think_seen[2] is None  # answer only, no thinking
+    g = agent.grounding
+    assert g.triggered and g.retry and g.dropped == 0
+    assert evs[-1].content == []  # the session stores the released text
+
+
+async def test_a_good_first_sentence_streams_and_the_retry_continues_after_it() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("PSG won the final.", " They beat Real Madrid 3-0."), _done()],
+            [*_deltas("PSG won the final.", " They beat Inter 2-1 in Budapest."), _done()],
+        ]
+    )
+    agent, _evs, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
+    assert text == "PSG won the final. They beat Inter 2-1 in Budapest."  # no repeat
+    note = p.calls[2][-1]["content"]
+    assert "Madrid" in note and "3-0" in note
+    assert 'You\'ve already said: "PSG won the final."' in note
+    assert agent.grounding.dropped == 0
+
+
+async def test_a_lowercase_continuation_is_capitalised() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("PSG won the final.", " They beat Real Madrid 3-0."), _done()],
+            [*_deltas("they beat Inter 2-1 in Budapest."), _done()],
+        ]
+    )
+    _, _, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
+    assert text == "PSG won the final. They beat Inter 2-1 in Budapest."
+
+
+async def test_second_failure_drops_the_sentence_and_says_so() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("The latest is Python 3.11."), _done()],
+            [*_deltas("Python 3.15.3 is out.", " Python 3.11 is still popular."), _done()],
+        ]
+    )
+    agent, _, text = await _ask(p, PYTHON, "What's the latest stable version of Python?")
+    assert text == f"Python 3.15.3 is out. {COULDNT_CONFIRM_REST}"
+    g = agent.grounding
+    assert g.triggered and g.retry and g.dropped == 1
+
+
+async def test_nothing_confirmed_says_so() -> None:
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("Real Madrid won in 2024."), _done()],
+            [*_deltas("Real Madrid won it in 2024 against Dortmund."), _done()],
+        ]
+    )
+    _, _, text = await _ask(p, UCL, "Who won the most recent Champions League final?")
+    assert text == COULDNT_CONFIRM
+
+
+async def test_no_web_results_no_guard() -> None:
+    p = FakeProvider(rounds=[[*_deltas("17 times 23 ", "is 391."), _done()]])
+    agent, evs, _text = await _ask(p, BITCOIN, "What's 17 times 23?")
+    assert [e.text for e in evs if isinstance(e, TextDelta)] == ["17 times 23 ", "is 391."]
+    assert not agent.grounding.active
+
+
+async def test_guard_off_streams_as_before() -> None:
+    p = FakeProvider(rounds=[_search_round(), [*_deltas("Bitcoin is $45,600."), _done()]])
+    agent, _, text = await _ask(p, BITCOIN, "Bitcoin?", guard=False)
+    assert text == "Bitcoin is $45,600." and not agent.grounding.active
+
+
+# ---- over the WebSocket: audit counts, never claims ---------------------------------------
+
+
+def test_guard_is_audited_without_claim_text(make_client, settings) -> None:
+
+    p = FakeProvider(
+        rounds=[
+            _search_round(),
+            [*_deltas("Bitcoin is at $45,600 right now."), _done()],
+            [*_deltas("CoinDesk had it at $60,784 on Dec 3."), _done()],
+        ]
+    )
+    c = make_client(p, tools=[FixedSearch(BITCOIN), GetTimeTool()])
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        for _ in range(3):
+            ws.receive_json()  # hello, state, listening mode
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": "Bitcoin price?"})
+        msgs = recv_until(ws, lambda m: m["type"] == "chat.done")
+    shown = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+    assert shown == "CoinDesk had it at $60,784 on Dec 3."
+    s = c.app.state.store.get(sid)
+    assert s.messages[-1]["content"] == shown
+    lines = [
+        line
+        for f in sorted(settings.audit.dir.glob("*.jsonl"))
+        for line in f.read_text(encoding="utf-8").splitlines()
+    ]
+    rec = next(json.loads(x) for x in lines if '"tool.grounding"' in x)
+    assert rec["guard_triggered"] is True and rec["retry"] is True and rec["dropped_count"] == 0
+    assert "45,600" not in "\n".join(lines)

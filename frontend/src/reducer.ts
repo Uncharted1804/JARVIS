@@ -4,6 +4,8 @@ import type {
   ReactorState,
   ServerMessage,
   SessionSummary,
+  ToolLevel,
+  ToolSource,
   VoiceHealth,
   VoiceMode,
 } from "./protocol";
@@ -12,11 +14,23 @@ export type ConnState = "connecting" | "open" | "closed" | "unauthorized";
 
 export interface ChatMessage {
   id: string;
-  role: "user" | "assistant" | "notice";
+  role: "user" | "assistant" | "notice" | "tool";
   text: string;
   streaming?: boolean;
   meta?: string;
   error?: boolean;
+  sources?: ToolSource[];
+}
+
+export interface Approval {
+  id: string;
+  sessionId: string;
+  tool: string;
+  level: ToolLevel;
+  args: Record<string, unknown>;
+  afterUntrusted: boolean;
+  timeoutS: number;
+  receivedAt: number; // Date.now() when it arrived, for the countdown
 }
 
 export interface AppState {
@@ -50,6 +64,9 @@ export interface AppState {
   wakeCount: number; // increments on every wake word: the Reactor flashes
   lastWakeToAudioMs: number | null;
   hotkeys: HotkeyHealth | null;
+  // Phase 3a
+  activity: Record<string, string | null>; // per session: "Searching the web: …"
+  approvals: Approval[];
 }
 
 export const initialState: AppState = {
@@ -77,6 +94,8 @@ export const initialState: AppState = {
   wakeCount: 0,
   lastWakeToAudioMs: null,
   hotkeys: null,
+  activity: {},
+  approvals: [],
 };
 
 export type Action =
@@ -89,6 +108,7 @@ export type Action =
   | { kind: "select"; id: string }
   | { kind: "sent"; sessionId: string; text: string }
   | { kind: "banner"; text: string | null }
+  | { kind: "approvalAnswered"; id: string }
   | { kind: "server"; msg: ServerMessage };
 
 export const OLLAMA_DOWN = "Ollama isn't running. Start the Ollama app and try again.";
@@ -165,8 +185,63 @@ function doneMeta(msg: Extract<ServerMessage, { type: "chat.done" }>): string {
   return parts.join(" · ");
 }
 
+function setActivity(state: AppState, sid: string, text: string | null): AppState {
+  return { ...state, activity: { ...state.activity, [sid]: text } };
+}
+
+function endTurn(state: AppState, sid: string): AppState {
+  return {
+    ...setActivity(state, sid, null),
+    approvals: state.approvals.filter((a) => a.sessionId !== sid),
+  };
+}
+
+const TOOL_NOTE: Record<string, string> = {
+  denied: "denied",
+  timeout: "not approved in time",
+  refused: "not allowed",
+};
+
 function reduceServer(state: AppState, msg: ServerMessage): AppState {
   switch (msg.type) {
+    case "tool_started":
+      return setActivity(state, msg.session_id, msg.label);
+    case "tool_finished": {
+      const note = TOOL_NOTE[msg.decision];
+      const text = note ? `${msg.tool}: ${note}` : msg.summary;
+      const next = updateTranscript(setActivity(state, msg.session_id, null), msg.session_id, (msgs) => [
+        ...closeStreaming(msgs),
+        { id: nextId(), role: "tool", text, error: msg.error && !note },
+      ]);
+      // An approval card for this session is settled once its tool call finishes.
+      return { ...next, approvals: next.approvals.filter((a) => a.sessionId !== msg.session_id) };
+    }
+    case "approval_request":
+      return {
+        ...setActivity(state, msg.session_id, "Waiting for your approval…"),
+        approvals: [
+          ...state.approvals.filter((a) => a.id !== msg.id),
+          {
+            id: msg.id,
+            sessionId: msg.session_id,
+            tool: msg.tool,
+            level: msg.level,
+            args: msg.args,
+            afterUntrusted: msg.after_untrusted,
+            timeoutS: msg.timeout_s,
+            receivedAt: Date.now(),
+          },
+        ],
+      };
+    case "sources":
+      return updateTranscript(state, msg.session_id, (msgs) => {
+        const i = msgs.length - 1;
+        const last = msgs[i];
+        if (last && last.role === "assistant") {
+          return [...msgs.slice(0, i), { ...last, sources: msg.sources }];
+        }
+        return [...msgs, { id: nextId(), role: "assistant", text: "", sources: msg.sources }];
+      });
     case "hello":
       return {
         ...state,
@@ -231,7 +306,7 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         return [...msgs, { id: nextId(), role: "assistant", text: msg.text, streaming: true }];
       });
     case "chat.done": {
-      let next = updateTranscript(state, msg.session_id, (msgs) => {
+      let next = updateTranscript(endTurn(state, msg.session_id), msg.session_id, (msgs) => {
         const closed = closeStreaming(msgs, doneMeta(msg));
         if (msg.detail) {
           const notice: ChatMessage = {
@@ -259,6 +334,7 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
       if (BRAIN_ERRORS.has(msg.code)) next = { ...next, llmBanner: msg.message };
       const sid = msg.session_id;
       if (!sid) return { ...next, banner: next.banner ?? msg.message };
+      if (msg.code !== "busy") next = endTurn(next, sid);
       next = updateTranscript(next, sid, (msgs) => [
         ...closeStreaming(msgs),
         { id: nextId(), role: "notice", text: msg.message, error: true },
@@ -283,6 +359,9 @@ export function reducer(state: AppState, action: Action): AppState {
         level: open ? state.level : 0,
         // No Face connected: the Bridge stops listening; it re-announces on connect.
         alwaysOn: open ? state.alwaysOn : false,
+        // A dropped connection denies every open approval on the Bridge side.
+        approvals: open ? state.approvals : [],
+        activity: open ? state.activity : {},
       };
     }
     case "health": {
@@ -344,6 +423,8 @@ export function reducer(state: AppState, action: Action): AppState {
     }
     case "banner":
       return { ...state, banner: action.text };
+    case "approvalAnswered":
+      return { ...state, approvals: state.approvals.filter((a) => a.id !== action.id) };
     case "server":
       return reduceServer(state, action.msg);
   }

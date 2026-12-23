@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError
 
 from jarvis import __version__
 from jarvis.audit import AuditLog
+from jarvis.brain.agent import Agent, ToolFinished, ToolStarted
 from jarvis.brain.factory import make_provider
 from jarvis.brain.provider import Done, Error, LLMProvider, TextDelta
 from jarvis.config import Settings
@@ -24,6 +25,11 @@ from jarvis.cost import CostTracker, response_cost
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
+from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
+from jarvis.tools.executor import ToolExecutor
+from jarvis.tools.factory import build_tools
+from jarvis.tools.permissions import PermissionEngine
+from jarvis.tools.registry import ToolRegistry
 from jarvis.voice.manager import VoiceManager, build_voice
 
 log = logging.getLogger(__name__)
@@ -71,6 +77,14 @@ class VoiceSetListening(BaseModel):
     always_on: bool
 
 
+class ApprovalResponse(BaseModel):
+    """The user's answer to an approval_request (must match one pending on this socket)."""
+
+    type: Literal["approval_response"]
+    id: str = Field(min_length=1, max_length=64)
+    approve: bool
+
+
 class SessionFocus(BaseModel):
     """The session this Face shows: hands-free and hotkey turns go there."""
 
@@ -87,6 +101,7 @@ _Msg = (
     | VoiceMode
     | VoiceSetListening
     | SessionFocus
+    | ApprovalResponse
 )
 ClientMessage = Annotated[_Msg, Field(discriminator="type")]
 _client_adapter: TypeAdapter[_Msg] = TypeAdapter(ClientMessage)
@@ -107,6 +122,7 @@ def create_app(
     write_token_file: bool = True,
     restrict_token_file: bool = True,
     voice: VoiceManager | None = None,
+    tools: list[Tool] | None = None,
 ) -> FastAPI:
     token = token or new_token()
     if provider is None:
@@ -118,11 +134,19 @@ def create_app(
     started = time.monotonic()
     if voice is None:
         voice = build_voice(settings.voice, audit)  # loads nothing, opens no device
+    # Tools (ADR-0008): every call goes through the permission engine in the executor.
+    registry = ToolRegistry(
+        tools if tools is not None else build_tools(settings.tools),
+        [n for n in settings.tools.enabled if tools is None or n in {t.name for t in tools}],
+    )
+    executor = ToolExecutor(
+        registry, PermissionEngine(settings.permissions.approval_timeout_s), audit
+    )
 
     async def _warm_brain() -> None:
         t0 = time.monotonic()
         try:
-            await provider.warmup()  # type: ignore[attr-defined]
+            await provider.warmup(registry.schemas())  # type: ignore[attr-defined]
             log.info("ollama warm-up: %s ready in %.1f s", provider.model, time.monotonic() - t0)
         except Exception as e:  # Ollama down: chat reports it when used
             log.warning("ollama warm-up failed: %s", type(e).__name__)
@@ -157,6 +181,7 @@ def create_app(
     app.state.audit = audit
     app.state.provider = provider
     app.state.voice = voice
+    app.state.tools = registry
 
     app.add_middleware(
         CORSMiddleware,
@@ -188,6 +213,10 @@ def create_app(
             "llm": h.as_dict(),
             "voice": voice.health(),
         }
+
+    @app.get("/capabilities", dependencies=auth)
+    async def capabilities() -> dict[str, Any]:
+        return {"tools": registry.capabilities(), "max_rounds": settings.tools.max_rounds}
 
     @app.get("/api/sessions", dependencies=auth)
     async def list_sessions() -> dict[str, Any]:
@@ -244,6 +273,7 @@ def create_app(
             pass
         finally:
             conn.closed = True
+            conn.deny_pending()  # an open approval request on a closed socket = deny
             await voice.disconnect(conn)  # closes the mic if it was listening for us
             for t in conn.tasks:
                 if not t.done():
@@ -266,6 +296,11 @@ def create_app(
             return
         if isinstance(msg, VoiceSetListening):
             await voice.set_always_on(msg.always_on, source="ui")
+            return
+        if isinstance(msg, ApprovalResponse):
+            if not conn.resolve(msg.id, msg.approve):
+                # Unknown, expired, or another connection's request: ignore, but record it.
+                audit.write("tool.approval_ignored", reason="no_pending_request")
             return
 
         s = store.get(msg.session_id)
@@ -360,9 +395,49 @@ def create_app(
             content=text,
         )
         await conn.send({"type": "state", "state": "thinking", "session_id": sid})
-        gen = provider.stream_chat(list(s.messages), cancel=s.cancel)
+
+        async def approve(req: ApprovalRequest) -> bool:
+            return await conn.ask(req)
+
+        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve)
+        agent = Agent(
+            provider,
+            executor if registry.enabled else None,
+            max_rounds=settings.tools.max_rounds,
+            max_chars=settings.tools.web.max_chars,
+            think_after_tools=settings.tools.think_after_tools,
+            grounding_guard=settings.tools.grounding_guard,
+        )
+        gen = agent.run(list(s.messages), ctx)
         try:
             async for ev in gen:
+                if isinstance(ev, ToolStarted):
+                    await conn.send(
+                        {
+                            "type": "tool_started",
+                            "session_id": sid,
+                            "call_id": ev.call_id,
+                            "tool": ev.name,
+                            "label": ev.label,
+                        }
+                    )
+                    await conn.send({"type": "state", "state": "executing", "session_id": sid})
+                    continue
+                if isinstance(ev, ToolFinished):
+                    await conn.send(
+                        {
+                            "type": "tool_finished",
+                            "session_id": sid,
+                            "call_id": ev.call_id,
+                            "tool": ev.name,
+                            "decision": ev.decision,
+                            "summary": ev.summary,
+                            "error": ev.error,
+                            "duration_ms": ev.duration_ms,
+                        }
+                    )
+                    await conn.send({"type": "state", "state": "thinking", "session_id": sid})
+                    continue
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
@@ -388,6 +463,25 @@ def create_app(
                             await voice.stop_speaking(reason="refusal")
                         else:
                             voice.speaker.end()
+                    g = agent.grounding
+                    if g.active:  # counts only: never the claims (they're web text)
+                        audit.write(
+                            "tool.grounding",
+                            session_id=sid,
+                            guard_triggered=g.triggered,
+                            retry=g.retry,
+                            dropped_count=g.dropped,
+                            hold_ms=g.hold_ms,
+                            retry_ms=g.retry_ms if g.retry else None,
+                        )
+                    if agent.sources and ev.stop_reason != "refusal":
+                        await conn.send(
+                            {
+                                "type": "sources",
+                                "session_id": sid,
+                                "sources": [x.as_dict() for x in agent.sources],
+                            }
+                        )
                     await _finish(conn, s, ev, "".join(parts))
                     return
         except asyncio.CancelledError:
@@ -500,6 +594,45 @@ class _Connection:
         self.tasks: set[asyncio.Task[Any]] = set()
         # Replies are spoken only in voice mode; the UI sends voice.mode on connect.
         self.voice_mode: Literal["voice", "text"] = "text"
+        # Approval requests waiting for this socket's answer: id -> future.
+        self.pending: dict[str, asyncio.Future[bool]] = {}
+
+    async def ask(self, req: ApprovalRequest) -> bool:
+        """Show an approval card on this Face and wait (the caller applies the timeout)."""
+        if self.closed:
+            return False
+        fut: asyncio.Future[bool] = asyncio.get_running_loop().create_future()
+        self.pending[req.id] = fut
+        try:
+            await self.send(
+                {
+                    "type": "approval_request",
+                    "id": req.id,
+                    "session_id": req.session_id,
+                    "tool": req.tool,
+                    "level": str(req.level),
+                    "args": req.args,
+                    "after_untrusted": req.after_untrusted,
+                    "timeout_s": req.timeout_s,
+                }
+            )
+            if self.closed:
+                return False
+            return await fut
+        finally:
+            self.pending.pop(req.id, None)
+
+    def resolve(self, approval_id: str, approve: bool) -> bool:
+        fut = self.pending.get(approval_id)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(approve is True)
+        return True
+
+    def deny_pending(self) -> None:
+        for fut in self.pending.values():
+            if not fut.done():
+                fut.set_result(False)
 
     async def send(self, msg: dict[str, Any]) -> None:
         if self.closed:

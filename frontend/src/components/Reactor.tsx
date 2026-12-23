@@ -7,6 +7,7 @@ const LABEL: Record<ReactorState, string> = {
   transcribing: "Transcribing",
   thinking: "Thinking",
   speaking: "Responding",
+  executing: "Working",
   error: "Error",
 };
 
