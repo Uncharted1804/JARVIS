@@ -7,7 +7,7 @@ from typing import ClassVar
 
 from pydantic import BaseModel
 
-from jarvis.brain.agent import COULDNT_CONFIRM, COULDNT_CONFIRM_REST, Agent
+from jarvis.brain.agent import COULDNT_CONFIRM, COULDNT_CONFIRM_REST, Agent, GroundingStats
 from jarvis.brain.grounding import Evidence, SentenceSplitter, unsupported
 from jarvis.brain.provider import Done, TextDelta, ToolCall, Usage
 from jarvis.tools.base import Level, ToolResult, TurnContext
@@ -376,3 +376,47 @@ async def test_a_declined_action_line_is_never_replaced() -> None:
     evs = [ev async for ev in agent.run([{"role": "user", "content": "open it"}], ctx)]
     text = "".join(e.text for e in evs if isinstance(e, TextDelta))
     assert text == "Okay, I've left it." and agent.grounding.thin is None
+
+
+# ---- recency date (Phase 3a.1) -------------------------------------------------------
+
+_F1 = (
+    'Web results for "latest F1 race winner". [1] to [1] were read; the rest are search '
+    "snippets only. Newest first.\n"
+    "[1] Sporting News, 2026-12-09: F1 2026 schedule: full race calendar\n"
+    "    https://sportingnews.com/f1\n"
+    "    Snippet: Every round of the season.\n"
+    "[2] BBC Sport, 2026-12-07: Verstappen wins Abu Dhabi Grand Prix to end the season\n"
+    "    https://bbc.com/f1\n"
+    "    Snippet: Max Verstappen won the Abu Dhabi Grand Prix on Sunday.\n"
+)
+
+
+def _recent_agent(asked: str = "Who won the latest F1 race?"):
+    from jarvis.brain.agent import Agent
+
+    a = Agent.__new__(Agent)
+    a._asked = asked
+    a._evidence = [_F1]
+    a.grounding = GroundingStats()
+    return a
+
+
+def test_a_latest_answer_without_a_date_gets_its_sources_date() -> None:
+    a = _recent_agent()
+    clause = a._recency_date("Max Verstappen won the Abu Dhabi Grand Prix.")
+    assert clause == "That was on 7 December." and a.grounding.dated  # [2], not [1]
+
+
+def test_no_date_clause_when_the_answer_has_one_or_found_nothing() -> None:
+    a = _recent_agent()
+    assert a._recency_date("Max Verstappen won in Abu Dhabi on 6 December.") is None
+    assert a._recency_date("Verstappen won the Abu Dhabi race last week.") is None
+    assert a._recency_date("I couldn't find the latest F1 race winner.") is None
+    assert a._recency_date("The winner isn't mentioned in the results.") is None
+    assert _recent_agent("Who won the 2021 F1 title?")._recency_date("Verstappen won.") is None
+
+
+def test_the_date_clause_falls_back_to_the_top_source() -> None:
+    a = _recent_agent()
+    assert a._recency_date("Formula One had a big year.") == "That was on 9 December."

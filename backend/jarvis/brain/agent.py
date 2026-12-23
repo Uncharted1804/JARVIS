@@ -23,7 +23,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-from jarvis.brain.grounding import Evidence, SentenceSplitter, unsupported
+from jarvis.brain.grounding import Evidence, SentenceSplitter, _dates, unsupported
 from jarvis.brain.provider import (
     BrainEvent,
     Done,
@@ -252,6 +252,50 @@ def top_source(results: list[str]) -> tuple[str, str, str] | None:
     return first
 
 
+# Recency (ADR-0009 addendum): an answer to a "latest" question that gives no date gets
+# the date of the source it used: RECENCY_DATE.
+RECENCY_DATE = "That was on {when}."
+_WHEN_WORDS = re.compile(
+    r"\b(?:today|yesterday|tonight|this (?:week|month|morning|evening)|last (?:week|month|"
+    r"night)|(?:jan|febr)uary|march|april|may|june|july|august|september|october|november|"
+    r"december)\b",
+    re.I,
+)
+_NOT_FOUND = re.compile(
+    r"\b(?:couldn't|could not|can't|cannot|didn't|did not) (?:find|confirm|see)|"
+    r"\b(?:isn't|is not|aren't|wasn't|not) (?:available|listed|mentioned|clear|shown|in the)|"
+    r"\b(?:don't|doesn't|do not|does not) (?:show|mention|say|give)|"
+    r"\bnone of (?:the|these) results|\bnothing recent",
+    re.I,
+)
+_ENTRY = re.compile(r"^\[\d+\] ", re.M)
+_LONG_WORD = re.compile(r"[a-z][a-z0-9']{3,}")
+
+
+def has_when(text: str) -> bool:
+    """Does the answer say when (a date, a month, today or yesterday)?"""
+    return bool(_dates(text) or _WHEN_WORDS.search(text))
+
+
+def source_used(results: list[str], answer: str) -> tuple[str, str, str] | None:
+    """(site, date, headline) of the result the answer most likely came from: the one
+    whose headline and snippet share the most words (of 4+ letters) with it, at least 2;
+    else the top source."""
+    words = set(_LONG_WORD.findall(answer.lower()))
+    best: tuple[int, tuple[str, str, str]] | None = None
+    for content in results:
+        for entry in _ENTRY.split(content)[1:]:
+            m = _RESULT_HEAD.search("[0] " + entry)
+            if m is None:
+                continue
+            snippet = re.search(r"^\s+Snippet: (.*)$", entry, re.M)
+            text = f"{m[4]} {snippet[1] if snippet else ''}".lower()
+            score = len(words & set(_LONG_WORD.findall(text)))
+            if score >= 2 and (best is None or score > best[0]):
+                best = (score, (m[2], m[3] or "", m[4]))
+    return best[1] if best else top_source(results)
+
+
 @dataclass
 class GroundingStats:
     """What the guard did this turn (audited; never the claims themselves)."""
@@ -264,6 +308,7 @@ class GroundingStats:
     retry_ms: int = 0  # failed sentence found -> end of the regenerated answer
     fallback: bool = False  # personal: the retry failed too, so the fixed line was said
     thin: str | None = None  # web answer too thin: "replaced" or "sourced" (ADR-0009)
+    dated: bool = False  # a "latest" answer got its source's date added (ADR-0009)
 
 
 @dataclass
@@ -606,10 +651,25 @@ class Agent:
         lead = "latest" if is_recent(self._asked) else "best match"
         return THIN_FALLBACK.format(lead=lead, by=by, headline=headline)
 
+    def _recency_date(self, answer: str) -> str | None:
+        """The clause to add to a "latest" answer that says no date (RECENCY_DATE), or
+        None: not a recency question, the answer has a date or says it found nothing,
+        or the source it used is undated."""
+        if not is_recent(self._asked) or has_when(answer) or _NOT_FOUND.search(answer):
+            return None
+        used = source_used(self._evidence, answer)
+        when = _when(used[1]) if used else ""
+        if not when:
+            return None
+        self.grounding.dated = True
+        return RECENCY_DATE.format(when=when)
+
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
         """The turn, with a web answer held back until it has THIN_WORDS content words; a
-        thinner one is replaced or sourced at the end (THIN_FALLBACK)."""
+        thinner one is replaced or sourced at the end (THIN_FALLBACK). A "latest" answer
+        with no date gets its source's (RECENCY_DATE)."""
         held: list[str] = []
+        said: list[str] = []  # the answer text sent since the last tool round
         released = False  # this answer reached THIN_WORDS: the rest streams as it comes
         async for ev in self._run(history, ctx):
             web_answer = self.grounding_guard and bool(self._evidence)
@@ -619,19 +679,35 @@ class Agent:
                 if content_word_count(_without_fixed_lines(so_far)) >= THIN_WORDS:
                     held.clear()
                     released = True
+                    said.append(so_far)
                     yield TextDelta(so_far)
                 continue
+            if isinstance(ev, TextDelta):
+                said.append(ev.text)
             if held and isinstance(ev, Done):
                 text = "".join(held)
                 held.clear()
                 if not self._fixed_end:
                     text = self._thin_answer(text)
+                said.append(text)
                 yield TextDelta(text)
             elif isinstance(ev, ToolStarted):
                 if held:  # text before another tool round
                     yield TextDelta("".join(held))
                     held.clear()
+                said.clear()
                 released = False
+            if (
+                isinstance(ev, Done)
+                and web_answer
+                and not self._fixed_end
+                and self.grounding.thin is None
+                and said
+            ):
+                answer = "".join(said)
+                clause = self._recency_date(answer)
+                if clause:
+                    yield TextDelta(clause if answer[-1:].isspace() else " " + clause)
             yield ev
 
     async def _run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
