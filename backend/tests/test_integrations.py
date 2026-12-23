@@ -121,6 +121,12 @@ def test_an_unconnected_integration_turn_has_no_tools_and_a_note(make_client, ca
     assert said == "Gmail isn't connected yet. Connecting it needs a Google sign-in. Want a to-do?"
 
 
+def test_a_reply_said_twice_is_sent_once(make_client, catalog) -> None:
+    once = ["GitHub isn't connected yet. ", "It needs a token. ", "Want a to-do? "]
+    _, _, said = _turn(make_client, catalog, "Any open pull requests on GitHub?", once + once)
+    assert said == "GitHub isn't connected yet. It needs a token. Want a to-do?"
+
+
 def test_an_invented_result_is_replaced_by_the_fixed_line(make_client, settings, catalog) -> None:
     _, _, said = _turn(
         make_client,

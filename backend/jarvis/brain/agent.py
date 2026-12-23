@@ -695,6 +695,8 @@ class Agent:
             # After one made-up claim the rest elaborates on it: drop it all.
             if self.integration_dropped or guard.claims(sentence):
                 self.integration_dropped += 1
+            elif sentence.strip() in (k.strip() for k in kept):
+                pass  # the model said it twice (seen in the Phase 5a eval)
             else:
                 kept.append(sentence)
 
