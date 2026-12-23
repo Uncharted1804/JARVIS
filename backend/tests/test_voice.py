@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import threading
@@ -251,6 +252,28 @@ def test_disconnect_while_listening_closes_the_mic(make_client) -> None:
         recv(ws, is_type("state"))
     # Leaving the block waits for the server's disconnect cleanup, which is shielded from
     # the test client's cancel: the mic is closed by now, with no clock involved.
+    assert not rec.active and rec.stops == 1
+
+
+def test_disconnect_cleanup_survives_the_handler_being_cancelled(make_client) -> None:
+    """The race behind the old flake, made certain: the cleanup is still awaiting when the
+    test client cancels the handler (as it does right after closing). Unshielded, the
+    cancel cut it before the mic was closed."""
+    rec = FakeRecorder()
+    v = make_voice(recorder=rec)
+    sync = v._sync_listening
+
+    async def slow_sync() -> None:
+        await asyncio.sleep(0.3)  # still running when the cancel arrives
+        await sync()
+
+    v._sync_listening = slow_sync  # type: ignore[method-assign]
+    c = make_client(voice=v)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.ptt_start", "session_id": sid})
+        recv(ws, is_type("state"))
     assert not rec.active and rec.stops == 1
 
 
