@@ -23,6 +23,24 @@ Format: idea · benefit · approach · cost/deps · privacy · priority · when 
 | S17 | Flagship scenario: "Hey JARVIS, decline this WhatsApp call and message them '…'" | Shows wake word from idle + app control + messaging in one flow | Wake word (2b) → UIA on WhatsApp Desktop: read caller name from the incoming-call toast/window, click Decline, open that chat, type the message, **L2 confirm (show recipient + text) before Send**, verify the message appears as sent | none | message leaves via WhatsApp; caller name read from screen | high | Phase 3 acceptance scenario (after a simpler safe task passes) | planned |
 | S18 | Custom-trained "Hey JARVIS" wake model | The stock `hey_jarvis` misses ~20% of the owner's attempts (they score ~0); a gate or verifier can't recover them (ADR-0007, "Tuning results") | Train an openWakeWord model on the RTX 4060 with its training pipeline: thousands of synthetic TTS "hey Jarvis" clips (many voices, speeds, accents) plus the owner's own clips, augmented with room noise; negatives from the owner's talk and JARVIS's Kokoro voice. Accept only at ≥ 9/10 on held-out runs and ≤ 0.2 false/min. **Alternative:** Picovoice Porcupine "Jarvis" (built-in keyword, free personal AccessKey, closed engine) | GPU hours; PyTorch in a separate training env only (not in JARVIS); or a Picovoice account | clips stay local; training is local | medium | after Phase 3, or sooner if misses annoy | idea |
 | S20 | Encrypt memory.db at rest | Sessions and memories are plain SQLite today, readable by any process running as the user or from an unencrypted disk copy (SECURITY.md, Memory) | Option A: SQLCipher (`sqlcipher3` wheel) with a random key sealed by Windows DPAPI (`CryptProtectData`, per-user) in `%LOCALAPPDATA%\JARVIS`; option B: keep SQLite, encrypt the text columns with a DPAPI-sealed AES key (FTS then needs a separate approach). Migrate the existing file once | SQLCipher wheel or `cryptography`; pywin32/ctypes for DPAPI | improves | medium | after Phase 4, before memory holds anything sensitive or remote access (Phase 8) | idea |
-| S19 | SearXNG in Docker as the search backend | One stable JSON API; choose engines; date-sorted news for fresher "latest" answers; no reliance on ddgs scraping | Run SearXNG on loopback in Docker; a `SearxngSearch` provider behind the same `search_parts()` interface; config switch | Docker Desktop | queries still go to the chosen engines, but from one place with no tracking cookies | medium | after 3a, when ddgs is flaky or answers go stale | idea |
+| S19 | SearXNG in Docker as the search backend | One stable JSON API; choose engines; date-sorted news for fresher "latest" answers; no reliance on ddgs scraping | Run SearXNG on loopback in Docker; a `SearxngSearch` provider behind the same `search_parts()` interface; config switch | Docker Desktop | queries still go to the chosen engines, but from one place with no tracking cookies | medium | after 3a, when ddgs is flaky or answers go stale | next: Phase 3a.1 measured why (below) |
+
+Notes on S19 (2026-12-23, Phase 3a.1): ddgs is now the limit on data and freshness.
+- Needs-data questions (weather, rates, prices, scores, train times) get a supported
+  number in only 0/6 and 4/6 of answers in the final two eval runs (run 6 was first
+  scored 1/6; that one was a date read as the figure), and 0/6 to 4/6 across seven runs. The same prompt passes in one run and fails in the next because the result
+  list changes: no INR source for "USD to INR", railyatri's 07:15 there in one run and
+  gone in the next, CoinMarketCap pages for a PS5 question. When the figure is in the
+  results the model mostly uses it (ADR-0009 addendum).
+- What freshness still lacks with ddgs: the news `timelimit` ("m") only narrows to the
+  last month, and only for the news engines; the dates are the article's, not the
+  event's; there's no "sort by date", and web results carry no date, so they can't be
+  ranked by freshness at all. The parallel site-limited search ("site:xe.com OR ...") is
+  a stopgap that adds a second scraped query per needs-data question.
+- What SearXNG should give: date-sorted news (`time_range` plus a date order), engines
+  chosen per category (a weather, finance or sports engine for needs-data questions),
+  dates on more results, one stable JSON API instead of scraping, and no rate-limit
+  surprises from several engines at once. Measure it on the same 12 new tool_eval prompts:
+  the supported-number rate is the number to beat.
 
 Notes on S17: WhatsApp has no official desktop automation API, so this relies on UI Automation and will break when WhatsApp's UI changes; selectors must be isolated in one adapter with a verify step. WhatsApp's terms prohibit unauthorized automated or bulk messaging; one user-confirmed message from your own account is low risk, but JARVIS must never send unattended or in bulk. Caller identity comes from what WhatsApp shows (contact name or number); if ambiguous, JARVIS asks. Sending requires per-message approval (L2) in v1; voice-only confirmation is a Phase 3 design question (SECURITY.md: wake word is not identity).

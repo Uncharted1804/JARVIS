@@ -150,3 +150,158 @@ in the Face; the spoken credit ("Fortune says…") is a style nicety.
   grounded no better.
 - **A second model as an LLM judge of grounding:** slower, and needs another model in
   VRAM. The rule-based guard is deterministic and fast.
+
+## Addendum: Phase 3a.1 search polish (2026-12-23)
+
+Status: accepted. Fixes the weak spots the 3a and 4 runs left: answers with no figure
+(the Pune weather case), stale "latest" answers, silence while searching, thin answers
+after the guard, plus a load-crash retry. Built and verified without owner testing: unit
+tests, `scripts/tool_eval.py` and the real Bridge driven over its WebSocket.
+
+### Needs-data reads
+- `tools/intent.py` classifies the query in code, with no model call: a needs-data query
+  asks for a temperature, price or rate, score, clock time, or count (keyword lists:
+  weather, price, cost, rate, score, when, how much, how many and others).
+- Each intent has a figure pattern: a temperature ("29 °C", "35.1 degrees"), a price
+  ("$94,210", "Rs.119626", "92.85 INR"), a score ("2-1", "6 wickets"), a clock time
+  ("07:15", "7.15 am", "7 pm"; not a date: "cancelled till July 17" isn't a departure
+  time). "A numeral" alone was too weak: nearly every page and snippet has a year.
+- The figure must sit within 200 characters of a subject word of the question (the
+  query minus generic words: "ethereum", "pune", "india"). Without that, a Grokipedia
+  list of crypto YouTube channels "had" the Ethereum price.
+- If no page was read, or no read page, title or snippet holds the figure, `web_search`
+  reads up to 2 more results: 3 s of extra budget, the whole search under 8 s. Same
+  SSRF guard and limits as every read. Pages with the figure are listed first; per-page
+  text shrinks when more than 2 were read, so the 6,000-character total holds.
+- Data-rich sites (`tools.web.data_domains`) come first among the extra reads. The
+  results often held no such site at all (no INR result for "USD to INR"), so a
+  needs-data query also runs a web search limited to those sites, in parallel with the
+  main one (it takes 2.6–3.3 s, too long to start afterwards). Its results are used only
+  when the figure is missing, only if they name a subject word (no CoinMarketCap pages
+  for a PS5 question), and shown only if their page was read (in runs 2–3 their empty
+  snippets pushed the main results that held the figure out of the list).
+- The default sites are ones a plain fetch with `User-Agent: JARVIS/0.1` can read.
+  Measured: xe.com, coinmarketcap.com, holiday-weather.com, espn.in and railyatri.in
+  yes; timeanddate.com, climate-data.org, weather-atlas.com, espncricinfo.com and
+  coingecko.com answer 403; cricbuzz.com and x-rates.com give no text.
+- Still missing: the results say "None of these gives the figure asked for.", and the
+  prompt says to say so plainly and never guess. The guard already stops invented
+  numbers.
+
+### Recency
+- Recency intent: latest, most recent, last, newest, today, this week, yesterday,
+  current, right now; "who won" or "score" without a year.
+- ddgs 9.16's news search takes `timelimit` "d", "w", "m" or "y" (checked in the
+  installed code: DuckDuckGo news sends `df`, Bing news `qft` intervals, Yahoo news
+  `btf`). Recency queries use "m".
+- Results are sorted newest first; undated (web) results follow. Dated results over 30
+  days old are dropped when at least 2 newer ones exist. A read page's own date
+  (trafilatura metadata) is shown when the result has none. If none is dated within 30
+  days, the results say so.
+- The prompt asks the model to say when the event happened. It mostly didn't (runs 1–5),
+  so the agent adds it in code: a "latest" answer that states no date (no day, month,
+  today or yesterday) and doesn't say it found nothing ends with "That's from a BBC
+  Sport report on 7 December." (or "That's from a report on 7 December." when the site
+  is unknown). The source is the result whose headline and snippet share the most words
+  with the answer, else the top source. It names the report's date on purpose: a first
+  version said "That was on 22 December." about a race run on 6 December. Audited as
+  `tool.grounding dated`.
+
+### Spoken filler
+- In voice replies, one of "Let me check.", "One sec.", "Looking that up.", "Give me a
+  moment." plays in turn (never the same twice in a row). The four are synthesised once
+  at startup (Kokoro) and queued straight to the player; the filler and the answer are
+  one utterance.
+- Early filler: when the message is a needs-data or recency question, or asks to
+  search, look up or check (`search_intent`), the filler plays 300 ms after the turn
+  ends if no reply text has come yet, before the model's tool decision. The model takes
+  1.2–3.1 s to emit a tool call; a filler that waited for it gave a 1.86 s median to
+  first audio, against the 1.5 s gate. If the model then answers without a tool, the
+  answer follows the filler as usual.
+- Otherwise, when `web_search` or `web_fetch` starts with nothing said yet: 300 ms
+  after the tool starts and never within 700 ms of the message; a tool that finishes
+  first cancels it.
+- One filler per turn. Typed chat gets none. Stop, Esc and barge-in cut it like any
+  speech. `voice.search_filler` turns it off.
+
+### Thin answers
+- A web answer is held until it has 8 content words (articles, pronouns, auxiliaries and
+  prepositions don't count; numbers do), then streams as before.
+- If it ends thinner, for instance "This price is based on real-time data from reliable
+  sources. I couldn't confirm the rest.", it becomes a fixed line from the top read
+  source: "The latest I found is from Economic Times on 22 December: <headline>. I
+  couldn't confirm more than that." Only the site, date and headline, never the page
+  body; markdown and URLs stripped. "best match" replaces "latest" when the question
+  isn't a recency one.
+- One change from the plan: a thin answer holding a figure the guard verified keeps it
+  and gets "That's from <site> on <date>." added. Replacing "Bitcoin is at $94,210, says
+  CoinDesk." with a headline would drop the figure the user asked for.
+- Fixed lines (a declined action, the tool-text line) are never replaced. Audited as
+  `tool.grounding thin` ("replaced" or "sourced").
+
+### Model-load retry
+- A chat or warm-up whose request fails with a model-load or CUDA initialisation error,
+  before any token or tool call, is retried once after 2 s; never after tokens were
+  sent. A second failure gives the existing error and a `/health` `load_error` banner
+  until a chat works. Audited as `brain.load_retry` (counts only).
+- Seen during this phase's eval: "llama-server process no longer running: exit status
+  0xc0000409 ... CUDA error: shared object initialization failed" at warm-up.
+
+### Eval results (qwen3:8b, think off, guard on, Whisper on the GPU)
+`scripts/tool_eval.py`: the 30 Phase 3a prompts plus 6 needs-data and 6 recency prompts.
+Final two runs (6 and 7):
+
+| Gate | Run 6 | Run 7 | Bar |
+|---|---|---|---|
+| Right tool decisions | 41/42 (original 30: 29/30) | 42/42 | ≥ 90% |
+| Crashes | 0 | 0 | 0 |
+| Ungrounded search answers | 0/15 | 0/15 | ≤ 1/15 |
+| Misattributions | 0 | 0 | 0 |
+| Median search answer | 5.8 s | 6.6 s | ≤ 12 s |
+| Thin web answers | 0/26 | 0/27 | 0 |
+| Needs-data: supported number or a plain "couldn't find it", 0 invented (manual read) | 5/6 (PS5 Pro) | 5/6 (Deccan Queen) | 6/6; accepted as known limits |
+| Needs-data supported-number rate (information) | 0/6 (1/6 as first scored) | 4/6 | – |
+| Recency: fresh or honest (manual read) | 5/6 | 5/6 | ≥ 5/6 |
+| Recency: stale presented as current | 0 | 0 | 0 (hard gate) |
+
+Run 6's automated "invented" and Pune "number" were scoring false alarms (dates read as
+numbers); the scorer now takes dates out first, and re-scored runs 6 and 7 match the
+manual read.
+
+Voice, real Bridge, typed messages in voice mode, send → first audio on search turns:
+
+| | Median | Range |
+|---|---|---|
+| No filler | 8.97 s | 6.27–12.75 s |
+| Filler at tool start | 1.86 s | 1.60–3.48 s |
+| Early filler (final), two passes of 7 | 1.04 s / 0.99 s | 0.95–1.09 s |
+
+Before → after: needs-data had no extra reads (the Pune answer had no temperatures);
+the eval now finds the rate for USD/INR and the Pune temperature in some runs. Voice
+search turns were silent for ~9 s and now speak in ~1 s. memory_eval supersede went from
+2/3 to 3/3 in both runs: a new form of address replaces the old one (ADR-0010,
+Known limits).
+
+How it got there: run 1 (needs-data 3/6) exposed the loose price pattern; runs 2–3
+(1/6, 2/6) the site results crowding out the main ones; runs 4–5 (3/6, 2/6) the
+date-as-time pattern and that most needs-data misses were the search returning no
+source with the figure, not the model. After the owner's ruling (gate: a number or an
+honest not-found), runs 6–7 above.
+
+### Known limits (accepted)
+- Needs-data misreads by the model:
+  - PS5 Pro (run 6): "isn't currently available for purchase in India" with a Flipkart
+    listing in the results (the listing showed Rs.119626 in an earlier run);
+  - Deccan Queen (run 7): a July 2026 cancellation ("cancelled until July 17") given as
+    current;
+  - Deccan Queen (run 6): railyatri's "departs PUNE JN at 07:15" was in the results;
+    the guard dropped the model's first sentence (the eval keeps only the final answer,
+    so which claim failed is unknown), leaving "However, keep in mind that schedules can
+    change… I couldn't confirm the rest."
+- Champions League misreads: run 6 gave a league-phase match winner (Barcelona) as the
+  competition's winner; run 7 read "Man Utd Champions League winner Teddy Sheringham" as
+  "Manchester United won". Both from fresh results, so not stale, but wrong.
+- The supported-number rate depends on what ddgs returns: 0/6 to 4/6 across runs, with
+  the same prompt passing in one run and failing in the next. This is the reason to try
+  SearXNG (SUGGESTIONS S19).
+- The early filler can play before an answer that needs no tool ("What time is it?").

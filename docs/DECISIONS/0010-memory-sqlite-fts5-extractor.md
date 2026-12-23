@@ -135,10 +135,14 @@ and don't-know are judged by required terms plus a manual read of every answer.
   numbers and dates only. Embellishments get through, e.g. "You're a data engineer at
   a fintech startup, working with data to help financial services work better." Job
   titles, adjectives and similar words not in memory aren't caught.
-- **Supersede without an id.** "Actually, call me Shaurya, not sir" missed in every
-  eval run: the extractor saved the new note but gave no `replaces_id`, and the word
-  overlap was too low. It worked live when the old note existed ("sir" was
-  superseded).
+- ~~**Supersede without an id.**~~ Fixed in Phase 3a.1 (2026-12-23). "Actually, call me
+  Shaurya, not sir" missed in every eval run: "call" is a stopword, so the two notes
+  shared no content word, the store refused `replaces_id` (it needs overlap > 0), and
+  the extractor often left it empty. Now a form of address is recognised in code
+  (`ADDRESS_NOTE`: "likes to be called", "goes by", "prefers the name"; and "call me",
+  "address me as" in the message): such a note is a preference, it replaces every live
+  address note, and the store accepts a replacement between two address notes. Other
+  preferences are untouched. memory_eval supersede: 3/3 in both runs.
 - On other turns the model's wording can still mislead without claiming a save.
 - Recall puts every live note in every prompt, about 600 tokens at most.
 - No encryption at rest (SECURITY.md; SUGGESTIONS S20).
