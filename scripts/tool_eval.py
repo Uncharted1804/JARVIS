@@ -48,7 +48,16 @@ from jarvis.brain.agent import (
     ToolStarted,
     content_word_count,
 )
-from jarvis.brain.grounding import NOT_A_NAME, NUMBER, Evidence, _dates, unsupported
+from jarvis.brain.grounding import (
+    DATE_DM,
+    DATE_ISO,
+    DATE_MD,
+    NOT_A_NAME,
+    NUMBER,
+    Evidence,
+    _dates,
+    unsupported,
+)
 from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
 from jarvis.clock import format_now, local_now
@@ -264,7 +273,13 @@ class Row:
         return content_word_count(self.answer)
 
     def _numbers(self) -> list[str]:
-        nums = [m.group() for m in NUMBER.finditer(self.answer)]
+        """Numbers in the answer that could be the figure: not years, not the prompt's,
+        and not part of a date ("on 4 June", "December 23, 2026"): a source's date is
+        neither the figure nor invented (run 6 scored "4 June" from 2025-06-04 as both)."""
+        text = self.answer
+        for pat in (DATE_MD, DATE_DM, DATE_ISO):
+            text = pat.sub(" ", text)
+        nums = [m.group() for m in NUMBER.finditer(text)]
         nums = [n for n in nums if not re.fullmatch(r"(?:19|20)\d{2}", n.strip())]
         return [n for n in nums if n.strip() not in self.prompt]
 
@@ -284,6 +299,8 @@ class Row:
     def data_verdict(self) -> str:
         """number (a supported figure) | not-found (says plainly it couldn't find it) |
         invented (a number in no result) | other (manual read)."""
+        if self.guard.thin == "replaced":  # the fixed headline line: no figure, by design
+            return "not-found"
         if self.invented_numbers:
             return "invented"
         if self.supported_number:
