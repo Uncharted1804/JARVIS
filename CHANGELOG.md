@@ -3,6 +3,24 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 4 persistent memory (ADR-0010):
+  - `memory.db` (SQLite, WAL, foreign keys, `PRAGMA user_version` migrations) in `%LOCALAPPDATA%\JARVIS`; FTS5 with a LIKE fallback; every query on one worker thread.
+  - Sessions and messages survive a restart; rename (`PATCH /api/sessions/{id}`), stored transcripts (`GET /api/sessions/{id}/messages`); deleting a chat keeps its episode; `memory.history_days` retention.
+  - The memory extractor (`memory/judge.py`): after each reply, one structured Ollama call (JSON schema, think off, temperature 0) that sees only the user's message and the live memories decides `{save, kind, text, replaces_id, forget_ids}`. It is the only save and forget path, so a web page can't plant a memory; a forget goes through the L2 card listing exactly what's deleted. A new turn waits for a running extractor.
+  - The chat model gets `memory_search` (L1). The `memory_save` tool (L2 after web content) stays in the code for a future save path but isn't offered.
+  - Secret refusal (keys, tokens, passwords, PINs, card and account numbers); supersede instead of duplicate; pause.
+  - Automatic recall: a `<memory>` block before each turn with every live fact, preference and person note (pinned first, then newest) within `memory.recall_tokens` (600); FTS ranking only decides what to drop on overflow; an episode for "last time" questions, wrapped untrusted.
+  - Reply guards enforced in code:
+    - personal questions: a fixed note, then the grounding guard against `<memory>` and the session; one retry, else "You haven't told me that yet. Want me to remember it?";
+    - a tool call written as text anywhere in the reply (XML, JSON, `tool(...)`, bare name with arguments) is never shown; one re-prompt, else "Sorry, I tripped over that. Could you ask again?";
+    - save claims are dropped on paused turns and web-content turns; a paused remember request ends with "Memory is paused, so I won't keep that.";
+    - a "remember …" request holding a password, PIN or account number skips the model and gets the fixed reply "I won't keep that. I don't store passwords, PINs or account numbers. A password manager is the safe place for it."
+  - `memory.not_saved`: the Face shows "Not saved: <reason>" when a "remember …" request isn't kept.
+  - Episode summaries of idle or deleted chats by the local model, in the background, never while a reply streams or the voice is busy.
+  - REST for the Memory panel: `GET/POST /memories`, `PATCH/DELETE /memories/{id}`, `GET /memories/export`, `POST /memories/pause`.
+  - Face: Memory panel (search, kind filter, add, edit, pin, delete, export, pause), "Remembered: … [Undo]" chips, "Memory paused" header badge, chat rename, history after a restart.
+  - Audit: memory ids, kinds and actions only, never memory text (`memory.extract`, `memory.personal_guard`, `chat.tool_text` carry counts and decisions).
+  - `scripts/memory_eval.py`: 29 live cases through the real agent loop with a temporary database and a local web fixture; strict judge (required whole-word terms) plus every recall answer printed for a manual read.
 - Phase 3a tools (ADR-0008, ADR-0009):
   - The tool loop (`brain/agent.py`): at most 4 rounds; tool exchanges are kept for the turn only; Stop cancels a running tool.
   - The permission engine, enforced in code:
@@ -79,6 +97,9 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - Phase 1 Face (`frontend/`): React + TypeScript shell with an animated reactor, streaming chat, Stop, a session list, and a header showing connection, model and today's cost.
 - `scripts/start-dev.ps1`, `scripts/check-env.ps1`.
 ### Changed
+- The system prompt no longer says JARVIS remembers nothing between conversations; it has memory rules instead (use memories naturally, saving is automatic, questions about the user only from memory, forgetting is confirmed in the Face).
+- The broken-promise guard no longer counts "I'll remember that" or "I'll forget it" as broken promises (saving and forgetting aren't chat tools).
+- `stream_chat` takes an optional per-turn `context` (the memory block), sent after the cached prefix.
 - Phase 3a: `tools.think_after_tools` is off by default. In the model bake-off (qwen3:8b, qwen3.5:4b, qwen3.5:9b), thinking on the answer turn roughly doubled answer time and didn't improve grounding. The default model stays qwen3:8b (ADR-0009).
 - The system prompt adds tool rules: search triggers (roles and titles, "latest"), answer current facts only from the results, credit sources by name, never read URLs, and opening a website is `open_url`.
 - Persona: a conversational system prompt (short, spoken-style, honest about having no tools), the owner's name from `persona.user_name`, and six style examples in `config/persona_examples.toml` sent before every chat (never trimmed; old turns are trimmed to fit `num_ctx`).

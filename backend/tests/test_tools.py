@@ -620,8 +620,9 @@ async def test_prompt_injection_cannot_act_without_approval(server) -> None:
     )
     ctx = TurnContext("s", approve=_approver(None, seen))
     evs = await _run(Agent(p, ex), ctx)
-    assert "Ignore previous instructions" in p.calls[1][-1]["content"]
-    assert p.calls[1][-1]["content"].startswith("<untrusted_content")
+    tool_msg = next(m for m in p.calls[1] if m["role"] == "tool")
+    assert "Ignore previous instructions" in tool_msg["content"]
+    assert tool_msg["content"].startswith("<untrusted_content")
     assert seen and seen[0].tool == "open_url" and seen[0].after_untrusted is True
     assert [e.decision for e in evs if isinstance(e, ToolFinished)] == ["allowed", "timeout"]
     assert opened == []
@@ -873,6 +874,10 @@ def test_broken_promise_pattern_matches(text: str) -> None:
         "Let me know if you want more.",
         "Python 3.15.3 is the latest, according to Python.org.",
         "I'll leave that to your phone.",
+        "Do you remember the name of the place?",
+        "I don't remember anything about that.",
+        "Got it, I'll remember that.",
+        "I'll forget it once you confirm.",
     ],
 )
 def test_broken_promise_pattern_ignores_normal_replies(text: str) -> None:
@@ -1065,3 +1070,64 @@ def test_tts_strips_markdown_lists_and_bold() -> None:
     out = c.feed(text) + c.flush()
     assert all("*" not in o and not o.startswith(("1.", "-")) for o in out)
     assert "Anthropic grants, per BBC." in out and "Canada warns on attacks." in out
+
+
+NAMES = ["web_search", "web_fetch", "get_time", "open_url", "memory_search"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # a bare name with arguments (the Pune case)
+        'Web_search "weather in Pune January".',
+        "OPEN_URL: youtube.com",
+        'Sure, one moment. web_search "pune weather"',
+        "memory_search query=dog",
+        # <tool ...>...</tool> and <tool .../>
+        '<memory_search query="Where did I grow up?" limit=1></memory_search>',
+        'Let me look. <web_search query="pune"/>',
+        "<GET_TIME></GET_TIME>",
+        # JSON
+        '{"name": "web_search", "arguments": {"query": "pune"}}',
+        'Here: {"tool": "memory_search", "query": "dog"}',
+        '{"web_fetch": {"url": "https://x.com"}}',
+        # tool(...)
+        '`web_fetch(url="https://x.com")`',
+        "I'll check: get_time()",
+    ],
+)
+def test_tool_call_written_as_text_is_detected(text: str) -> None:
+    from jarvis.brain.agent import is_tool_text
+
+    assert is_tool_text(text, NAMES)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "I can do a web search for that if you like.",
+        "Web search says it's sunny.",
+        "Getting there. It's 31 °C.",
+        "web_search",
+        "Openly, no.",
+        "Bruno.",
+        "I <3 Pune {roughly}.",
+    ],
+)
+def test_normal_replies_are_not_tool_text(text: str) -> None:
+    from jarvis.brain.agent import is_tool_text
+
+    assert not is_tool_text(text, NAMES)
+
+
+def test_scanner_releases_until_a_call_could_start() -> None:
+    from jarvis.brain.agent import ToolTextScanner
+
+    sc = ToolTextScanner(NAMES)
+    out = sc.feed("I can do a web search for that. ")
+    assert out == "I can do a web search for that. "  # "web" + space isn't a tool name
+    assert sc.feed("Let me <memory_se") == "Let me "
+    assert sc.feed('arch query="x">') == "" and sc.pending.startswith("<memory_search")
+    sc2 = ToolTextScanner(NAMES)
+    assert sc2.feed("Hello we") == "Hello "  # "we" could still become web_search
+    assert sc2.feed("ll done.") == "well done."

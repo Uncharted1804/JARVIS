@@ -148,22 +148,31 @@ class OllamaProvider:
             "content": f"Current date and time: {format_now(self._now())}.",
         }
 
-    def _history_budget(self, tools: list[ToolSpec] | None = None) -> int:
-        """Tokens left for the conversation once the prefix, the tool definitions and a
-        reply are allowed for."""
+    def _turn_prefix(self, context: str | None) -> list[Message]:
+        extra: list[Message] = [{"role": "system", "content": context}] if context else []
+        return [*self._prefix, self._clock(), *extra]
+
+    def _history_budget(
+        self, tools: list[ToolSpec] | None = None, context: str | None = None
+    ) -> int:
+        """Tokens left for the conversation once the prefix, the memory block, the tool
+        definitions and a reply are allowed for."""
         tool_tokens = len(json.dumps(tools)) // 3 if tools else 0
-        fixed = estimate_tokens([*self._prefix, self._clock()])
+        fixed = estimate_tokens(self._turn_prefix(context))
         return self.num_ctx - fixed - tool_tokens - REPLY_RESERVE_TOKENS
 
     def _messages(
-        self, messages: list[Message], tools: list[ToolSpec] | None = None
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec] | None = None,
+        context: str | None = None,
     ) -> list[dict[str, Any]]:
-        history = fit_context(messages, self._history_budget(tools))
+        history = fit_context(messages, self._history_budget(tools, context))
         if len(history) < len(messages):
             log.info(
                 "context: dropped %d old messages to fit num_ctx", len(messages) - len(history)
             )
-        return [_to_ollama(m) for m in (*self._prefix, self._clock(), *history)]
+        return [_to_ollama(m) for m in (*self._turn_prefix(context), *history)]
 
     async def warmup(self, tools: list[ToolSpec] | None = None) -> None:
         """Load the model and pre-fill the system prompt + examples (1 output token), so
@@ -179,6 +188,30 @@ class OllamaProvider:
             keep_alive=self.keep_alive,
             options={"num_ctx": self.num_ctx, "num_predict": 1},
         )
+
+    async def structured(
+        self, system: str, user: str, schema: dict[str, Any], *, num_predict: int = 96
+    ) -> dict[str, Any] | None:
+        """One focused JSON answer (ADR-0010): `format` = the JSON schema, think off,
+        temperature 0, a short num_predict. Same model and num_ctx as chat, so Ollama
+        never reloads. None on any failure (callers then do nothing)."""
+        try:
+            r = await self._client.chat(
+                model=self.model,
+                messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
+                format=schema,
+                stream=False,
+                think=False,
+                keep_alive=self.keep_alive,
+                options={"num_ctx": self.num_ctx, "num_predict": num_predict, "temperature": 0},
+            )
+            out = json.loads(r.message.content or "")
+            return out if isinstance(out, dict) else None
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.info("structured call failed: %s", type(e).__name__)
+            return None
 
     async def health(self) -> ProviderHealth:
         """Reachability + whether the model is pulled, via /api/tags (does not load it)."""
@@ -198,6 +231,7 @@ class OllamaProvider:
         cancel: asyncio.Event,
         tools: list[ToolSpec] | None = None,
         think: bool | None = None,
+        context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
         stream: AsyncIterator[ollama.ChatResponse] | None = None
         final: ollama.ChatResponse | None = None
@@ -205,7 +239,7 @@ class OllamaProvider:
         try:
             stream = await self._client.chat(
                 model=self.model,
-                messages=self._messages(messages, tools),
+                messages=self._messages(messages, tools, context),
                 tools=tools or None,
                 stream=True,
                 think=self.think if think is None else think,

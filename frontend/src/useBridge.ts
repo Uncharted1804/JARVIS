@@ -1,6 +1,14 @@
-import { useCallback, useEffect, useReducer, useRef } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { BRIDGE_HTTP, BRIDGE_WS, TOKEN } from "./config";
-import type { ClientMessage, Health, SessionSummary, VoiceMode } from "./protocol";
+import type {
+  ClientMessage,
+  Health,
+  MemoryItem,
+  MemoryKind,
+  SessionSummary,
+  StoredMessage,
+  VoiceMode,
+} from "./protocol";
 import { parseServerMessage } from "./protocol";
 import { initialState, reducer } from "./reducer";
 
@@ -16,13 +24,42 @@ function loadMode(): VoiceMode {
   }
 }
 
+/** A failed REST call; `detail` is the Bridge's reason when it gave one. */
+export class ApiError extends Error {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly detail: string | null,
+  ) {
+    super(message);
+  }
+}
+
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const res = await fetch(`${BRIDGE_HTTP}${path}`, {
     ...init,
     headers: { ...authHeaders, "Content-Type": "application/json", ...(init.headers ?? {}) },
   });
-  if (!res.ok) throw new Error(`${init.method ?? "GET"} ${path}: ${res.status}`);
+  if (!res.ok) {
+    let detail: string | null = null;
+    try {
+      const body = (await res.json()) as { detail?: unknown };
+      if (typeof body.detail === "string") detail = body.detail;
+    } catch {
+      // no JSON body
+    }
+    throw new ApiError(`${init.method ?? "GET"} ${path}: ${res.status}`, res.status, detail);
+  }
   return (res.status === 204 ? undefined : await res.json()) as T;
+}
+
+export interface MemoryApi {
+  list: (q: string, kind: MemoryKind | "") => Promise<MemoryItem[]>;
+  add: (text: string, kind: MemoryKind) => Promise<void>;
+  edit: (id: number, change: { text?: string; pinned?: boolean }) => Promise<void>;
+  remove: (id: number) => Promise<void>;
+  exportAll: () => Promise<void>;
+  setPaused: (paused: boolean) => Promise<void>;
 }
 
 function costOf(data: { today_cost_usd?: number }): { todayCost?: number } {
@@ -149,7 +186,73 @@ export function useBridge() {
     dispatch({ kind: "deleted", id });
   }, []);
 
+  const renameSession = useCallback(async (id: string, title: string) => {
+    const s = await api<SessionSummary>(`/api/sessions/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    });
+    dispatch({ kind: "renamed", session: s });
+  }, []);
+
   const select = useCallback((id: string) => dispatch({ kind: "select", id }), []);
+
+  // A chat from before a restart: fetch its stored messages the first time it's shown.
+  const activeSummary = state.sessions.find((s) => s.id === state.activeId);
+  const needsHistory =
+    activeSummary !== undefined &&
+    activeSummary.message_count > 0 &&
+    !(state.transcripts[activeSummary.id]?.length) &&
+    !state.busy[activeSummary.id];
+  const historyId = needsHistory ? activeSummary.id : null;
+  useEffect(() => {
+    if (!historyId) return;
+    api<{ messages: StoredMessage[] }>(`/api/sessions/${historyId}/messages`)
+      .then((d) => dispatch({ kind: "history", sessionId: historyId, messages: d.messages }))
+      .catch(() => undefined); // the chat just shows empty
+  }, [historyId]);
+
+  // ---- memory (Phase 4) ------------------------------------------------------------------
+  const memory: MemoryApi = useMemo(
+    () => ({
+      list: async (q, kind) => {
+        const params = new URLSearchParams();
+        if (q.trim()) params.set("q", q.trim());
+        if (kind) params.set("kind", kind);
+        const qs = params.toString();
+        const d = await api<{ memories: MemoryItem[]; paused: boolean }>(
+          `/memories${qs ? `?${qs}` : ""}`,
+        );
+        dispatch({ kind: "memoryPaused", paused: d.paused });
+        return d.memories;
+      },
+      add: async (text, kind) => {
+        await api("/memories", { method: "POST", body: JSON.stringify({ text, kind }) });
+        dispatch({ kind: "memoryChanged" });
+      },
+      edit: async (id, change) => {
+        await api(`/memories/${id}`, { method: "PATCH", body: JSON.stringify(change) });
+        dispatch({ kind: "memoryChanged" });
+      },
+      remove: async (id) => {
+        await api<void>(`/memories/${id}`, { method: "DELETE" }); // memory.deleted follows on the WS
+      },
+      exportAll: async () => {
+        const res = await fetch(`${BRIDGE_HTTP}/memories/export`, { headers: authHeaders });
+        if (!res.ok) throw new ApiError("export failed", res.status, null);
+        const url = URL.createObjectURL(await res.blob());
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = "jarvis-memories.json";
+        a.click();
+        URL.revokeObjectURL(url);
+      },
+      setPaused: async (paused) => {
+        await api("/memories/pause", { method: "POST", body: JSON.stringify({ paused }) });
+        dispatch({ kind: "memoryPaused", paused });
+      },
+    }),
+    [],
+  );
 
   // ---- voice ----------------------------------------------------------------------------
   const pttStart = useCallback(() => {
@@ -207,7 +310,9 @@ export function useBridge() {
     stop,
     newSession,
     deleteSession,
+    renameSession,
     select,
+    memory,
     pttStart,
     pttStop,
     stopSpeaking,

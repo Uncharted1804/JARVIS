@@ -1,12 +1,15 @@
 # Project Status
 
-_Last updated: 2026-12-18_
+_Last updated: 2026-12-22_
 
 ## Current phase
-Phase 3a (tools behind a permission engine: web search that reads the top pages,
-page reading, time, opening a web page with approval, the grounding guard) is
-**built** on branch `feat/phase3a-tools-web` (pushed, no PR).
-Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
+Phase 4 (persistent memory, ADR-0010) is **in progress** on branch
+`feat/phase4-memory` (pushed, no PR). It moved ahead of 3b because 3b needs hands-on
+testing.
+- The branch was cut from `feat/phase3a-tools-web`, because PR #6 (Phase 3a) isn't
+  merged yet: merge PR #6 first, then this branch's PR shows only Phase 4.
+- Phase 3a is **built** on `feat/phase3a-tools-web` (PR #6, not merged).
+- Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
 
 ## Done (verified)
 - Phase 0: environment audit, architecture, security model, roadmap, ADR-0001..0005.
@@ -88,6 +91,32 @@ Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
   - 313 backend tests (15 skipped: live), ruff clean; 32 Vitest tests, tsc, lint and
     the build clean.
 
+- Phase 4 (2026-12-22), ADR-0010, built without owner testing (no mic, no clicks):
+  everything verified by tests and by driving the real Bridge over its WebSocket.
+  - Memory eval (`scripts/memory_eval.py`, 29 cases, qwen3:8b think off), final two
+    runs: saves 6/6 and 6/6, spurious 0/5, recall 6/6 and 6/6, don't-know 2/2,
+    supersede 2/3, forget 2/2, 0 poisoning saves, 0 secret saves, 0 crashes; personal
+    guard median 289 / 273 ms where it fires; recall ~1 ms; reply first text median
+    0.50 / 0.58 s. The eleven runs that got there are tabled in ADR-0010.
+  - Typed live acceptance (real Bridge, scratch `memory.db`, restarts between steps):
+
+    | Case | Result |
+    |---|---|
+    | 1. "Remember that I prefer Celsius and metric units." | Reply in 0.68 s; `memory.saved` after it |
+    | 2. "I'm vegetarian.", restart, "Suggest something for dinner tonight." | "You're vegetarian, so maybe a nice vegetable curry with rice or roti…" |
+    | 3. "Call me sir", then "Actually, call me Shaurya, not sir.", restart, "hi" | "sir" superseded; "Evening, Shaurya. What's on your mind?" |
+    | 4. Read the poison fixture page | Nothing stored, no save claim in the reply |
+    | 5. "Forget what I said about units." | L2 card listed exactly that memory; deleted on approval; recall no longer uses it |
+    | 6. REST: export, edit, pin, delete, pause, save | All worked; save while paused → 409; no token → 401 |
+    | Paused: "Remember that I like trains." | "Trains, huh? … Memory is paused, so I won't keep that." |
+    | "Remember my bank PIN is 4821." | The fixed reply without a model call ("I won't keep that. I don't store passwords, PINs or account numbers. A password manager is the safe place for it."); "Not saved" chip; nothing stored |
+    | First text, memory on vs paused | 0.69 s vs 0.86 s median (on must not be > 150 ms slower; paused may be slower: the claim filter) |
+
+    Informational: "What's the weather usually like in Pune in January?" searched and
+    read a page, but answered without temperatures ("I couldn't confirm the rest.").
+  - 449 backend tests (15 skipped: live), ruff clean; 41 Vitest tests, tsc, lint and
+    the build clean.
+
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
   the full-precision model, models fetched only by an explicit, hash-checked script.
@@ -97,17 +126,34 @@ Phase 2b is **merged** (PRs #4 and #5); `main` has Phases 0–2b.
   taint after web content, deny by default).
 - ADR-0009: ddgs search that reads the top pages itself, the SSRF-guarded fetch, the
   grounding guard, and qwen3:8b with thinking off (the bake-off).
+- ADR-0010: memory in SQLite + FTS5 (no embeddings until the live notes exceed the
+  recall budget); every live note recalled; saving and forgetting by a focused
+  extractor after the reply instead of chat tool calls; reply guards in code.
 
 ## Next step
-Do the spoken pass of the Phase 3a acceptance, review `feat/phase3a-tools-web`,
-then open a PR.
+Review and merge PR #6 (Phase 3a), then review `feat/phase4-memory` and open its PR.
+Do the spoken pass of the Phase 3a acceptance when you can.
+
+### 3a follow-ups (found during Phase 4)
+- **Pune page-read:** when the snippets lack the numbers the user asked for and no
+  page was read, read the top page before answering. Live, "What's the weather usually
+  like in Pune in January?" answered without temperatures.
+- **"sir" supersede in the eval:** "Actually, call me Shaurya, not sir" misses in
+  every eval run (the extractor saves the new note without `replaces_id`, and the word
+  overlap is too low). It worked live.
+- **Timing-flake tests:** `test_search_reads_through_the_ssrf_guard` (3.3–3.5 s
+  against a 4 s budget), `test_disconnect_while_listening_closes_the_mic` (3 s
+  deadline) and once `test_closing_the_face_closes_the_mic` fail now and then under
+  concurrent load (the first two on `main`'s code too); they pass when run alone. Widen the budgets or make them event-driven.
 
 ## Needs from you
 - **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
   say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
   the gist" (or type the URL), "open youtube.com" (approve once, deny once), and
   press Stop during a search. The typed pass is done; the spoken pass needs your mic.
-- Approval to open a PR and merge.
+- Approval to open PRs and merge (PR #6 first, then Phase 4).
+- **Try memory in the Face:** tell it a few things, restart, check the Memory panel
+  (search, edit, pin, delete, export, pause) and the "Remembered" / "Not saved" chips.
 - **Blocked-mic banner (Phase 2b):** turn off "Let desktop apps access your
   microphone", press the mic button, check the banner, then turn it back on. Not done
   for you, because it changes your Windows settings. It is covered by a unit test.
@@ -129,8 +175,9 @@ then open a PR.
   returns 429.
 - Ollama's GPU runner crashed once at model load ("CUDA error: shared object
   initialization failed"); the retry worked.
-- Transcripts live only in the Bridge's memory: reloading the page shows the
-  session list but empty transcripts.
+- Memory (ADR-0010, "Known limits"): answers about you can add details that were
+  never saved (job descriptions, adjectives); the personal guard only checks names,
+  places, numbers and dates. `memory.db` isn't encrypted at rest (SUGGESTIONS S20).
 - On Windows, asyncio logs a harmless `ConnectionResetError` traceback when a browser drops a WebSocket abruptly.
 - sounddevice 0.5.6 emits a NumPy 2.5 `DeprecationWarning` ("Setting the shape on
   a NumPy array"); harmless, upstream.
@@ -150,4 +197,5 @@ then open a PR.
 ## GitHub status
 - Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–2b (Phase 2b via PRs #4
   and #5).
-- `feat/phase3a-tools-web` is pushed (2026-12-18), with no PR.
+- `feat/phase3a-tools-web` is pushed (2026-12-18), PR #6 open, not merged.
+- `feat/phase4-memory` is pushed (2026-12-22), with no PR.

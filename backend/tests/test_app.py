@@ -90,6 +90,7 @@ def test_hello_and_sessions_hide_cost_for_free_provider(make_client) -> None:
         "model": "qwen3:8b",
         "provider": "ollama",
         "paid": False,
+        "memory": {"enabled": True, "paused": False},
     }
 
 

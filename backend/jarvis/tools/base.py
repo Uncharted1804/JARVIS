@@ -74,6 +74,11 @@ class TurnContext:
     approve: Approver = _deny
     tainted: bool = False  # untrusted content has entered this turn
     sources: list[Source] = field(default_factory=list)
+    # Sends an event to the Face (e.g. memory.saved); None outside a live connection.
+    notify: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+    # What the approval covered (a tool's plan(), e.g. the exact memories to delete);
+    # set by the executor just before run().
+    plan: dict[str, Any] | None = None
 
 
 class Tool(Protocol):

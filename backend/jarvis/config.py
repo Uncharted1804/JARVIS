@@ -28,6 +28,12 @@ from pydantic_settings import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def app_data_dir() -> Path:
+    """%LOCALAPPDATA%\\JARVIS: the per-user folder for the token file and memory.db."""
+    base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+    return Path(base) / "JARVIS"
+
+
 def config_dir() -> Path:
     return Path(os.environ.get("JARVIS_CONFIG_DIR", REPO_ROOT / "config"))
 
@@ -193,7 +199,13 @@ class LLMConfig(BaseModel):
         return self.provider == "claude"
 
 
-KNOWN_TOOLS = ("web_search", "web_fetch", "get_time", "open_url")
+KNOWN_TOOLS = (
+    "web_search",
+    "web_fetch",
+    "get_time",
+    "open_url",
+    "memory_search",
+)
 
 
 class WebToolsConfig(BaseModel):
@@ -249,6 +261,29 @@ class PermissionsConfig(BaseModel):
     approval_timeout_s: float = Field(default=60.0, ge=5, le=600)
 
 
+class MemoryConfig(BaseModel):
+    """Persistent sessions and long-term memory (Phase 4, ADR-0010)."""
+
+    enabled: bool = True
+    db_path: Path | None = None  # default: %LOCALAPPDATA%\JARVIS\memory.db
+    # Sessions not touched for this many days are deleted (0 = keep forever).
+    history_days: int = Field(default=0, ge=0, le=36500)
+    # Memories that match the message (FTS) are the last to be left out on overflow.
+    recall_k: int = Field(default=5, ge=0, le=20)
+    # Minimum relevance (-bm25) for an FTS match to be recalled; 0 = any match.
+    recall_min_score: float = Field(default=0.0, ge=0)
+    recall_tokens: int = Field(default=600, ge=50, le=2000)  # size of the <memory> block
+    # A new memory supersedes an old one of the same kind when their content words
+    # overlap at least this much (Jaccard), or when the model names it in `replaces`.
+    supersede_overlap: float = Field(default=0.5, gt=0, le=1)
+    episodes: bool = True  # summarise finished conversations
+    episode_idle_min: float = Field(default=15, gt=0, le=1440)
+    episode_min_user_turns: int = Field(default=4, ge=1, le=100)
+
+    def resolved_db_path(self) -> Path:
+        return self.db_path if self.db_path is not None else app_data_dir() / "memory.db"
+
+
 class PersonaConfig(BaseModel):
     # Substituted for {user_name} in the system prompt and the style examples.
     user_name: str = Field(default="", max_length=60)
@@ -300,6 +335,7 @@ class Settings(BaseSettings):
     persona: PersonaConfig = Field(default_factory=PersonaConfig)
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
 
     @field_validator("host")
     @classmethod
@@ -342,10 +378,7 @@ class Settings(BaseSettings):
         )
 
     def resolved_token_file(self) -> Path:
-        if self.token_file is not None:
-            return self.token_file
-        base = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
-        return Path(base) / "JARVIS" / "session.token"
+        return self.token_file if self.token_file is not None else app_data_dir() / "session.token"
 
     def load_system_prompt(self) -> str:
         text = self.system_prompt_path.read_text(encoding="utf-8").strip()

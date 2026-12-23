@@ -11,6 +11,7 @@ interface Props {
   canSend: boolean;
   onSend: (text: string) => void;
   onStop: () => void;
+  onUndoMemory?: (id: number) => void; // the "Remembered: …" chip's Undo (no approval)
 }
 
 /** Only plain http(s) links are rendered; anything else (javascript:, data:) is text. */
@@ -53,7 +54,16 @@ function Sources({ sources }: { sources: ToolSource[] }) {
   );
 }
 
-export function Chat({ messages, activity, approvals, busy, canSend, onSend, onStop }: Props) {
+export function Chat({
+  messages,
+  activity,
+  approvals,
+  busy,
+  canSend,
+  onSend,
+  onStop,
+  onUndoMemory,
+}: Props) {
   const [text, setText] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
@@ -73,19 +83,41 @@ export function Chat({ messages, activity, approvals, busy, canSend, onSend, onS
         {messages.length === 0 && (
           <p className="chat__empty">Good evening. How may I help?</p>
         )}
-        {messages.map((m) => (
-          <article key={m.id} className={`msg msg--${m.role}${m.error ? " msg--error" : ""}`}>
-            {/* Plain text only: React escapes it, so no HTML from the model is ever injected. */}
-            {(m.text || m.streaming) && (
-              <div className="msg__text">
-                {m.role === "assistant" ? cleanForDisplay(m.text) : m.text}
-                {m.streaming && <span className="msg__caret" aria-hidden="true" />}
-              </div>
-            )}
-            {m.sources && m.sources.length > 0 && <Sources sources={m.sources} />}
-            {m.meta && <div className="msg__meta">{m.meta}</div>}
-          </article>
-        ))}
+        {messages.map((m) =>
+          m.role === "memory" ? (
+            <div
+              key={m.id}
+              className={`memchip${m.undone || m.notSaved ? " memchip--undone" : ""}`}
+              role="status"
+            >
+              <span className="memchip__label">
+                {m.notSaved ? "Not saved:" : m.undone ? "Forgotten:" : "Remembered:"}
+              </span>
+              <span className="memchip__text">{m.text}</span>
+              {!m.undone && m.memoryId !== undefined && onUndoMemory && (
+                <button
+                  type="button"
+                  className="memchip__undo"
+                  onClick={() => onUndoMemory(m.memoryId!)}
+                >
+                  Undo
+                </button>
+              )}
+            </div>
+          ) : (
+            <article key={m.id} className={`msg msg--${m.role}${m.error ? " msg--error" : ""}`}>
+              {/* Plain text only: React escapes it, so no HTML from the model is ever injected. */}
+              {(m.text || m.streaming) && (
+                <div className="msg__text">
+                  {m.role === "assistant" ? cleanForDisplay(m.text) : m.text}
+                  {m.streaming && <span className="msg__caret" aria-hidden="true" />}
+                </div>
+              )}
+              {m.sources && m.sources.length > 0 && <Sources sources={m.sources} />}
+              {m.meta && <div className="msg__meta">{m.meta}</div>}
+            </article>
+          ),
+        )}
         {approvals}
         {activity && (
           <div className="activity" role="status">

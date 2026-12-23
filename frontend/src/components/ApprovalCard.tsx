@@ -8,7 +8,20 @@ interface Props {
 
 const TOOL_LABEL: Record<string, string> = {
   open_url: "Open a web page in your browser",
+  memory_save: "Remember this",
+  memory_forget: "Forget these memories",
 };
+
+interface Listed {
+  id: number;
+  kind: string;
+  text: string;
+}
+
+function listedMemories(args: Record<string, unknown>): Listed[] | null {
+  const m = args.memories;
+  return Array.isArray(m) ? (m as Listed[]) : null;
+}
 
 /** Seconds left before the Bridge treats silence as "deny". */
 export function secondsLeft(a: Approval, now: number): number {
@@ -37,7 +50,21 @@ export function ApprovalCard({ approval: a, onAnswer }: Props) {
         </div>
       )}
       {/* Plain text only: React escapes it. */}
-      <pre className="approval__args">{JSON.stringify(a.args, null, 2)}</pre>
+      {a.tool === "memory_forget" && listedMemories(a.args) ? (
+        <ul className="approval__memories" aria-label="Memories that will be deleted">
+          {listedMemories(a.args)!.map((m) => (
+            <li key={m.id}>
+              <span className="approval__kind">{m.kind}</span> {m.text}
+            </li>
+          ))}
+        </ul>
+      ) : a.tool === "memory_save" && typeof a.args.text === "string" ? (
+        <div className="approval__args">
+          <span className="approval__kind">{String(a.args.kind ?? "")}</span> {a.args.text}
+        </div>
+      ) : (
+        <pre className="approval__args">{JSON.stringify(a.args, null, 2)}</pre>
+      )}
       <div className="approval__buttons">
         <button type="button" className="approval__deny" onClick={() => onAnswer(a.id, false)}>
           Deny

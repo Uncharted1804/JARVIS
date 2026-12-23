@@ -12,6 +12,8 @@ from jarvis.tools.web import GetTimeTool, OpenUrlTool, WebSearchTool
 from tests.conftest import FakeProvider, auth, new_session, recv_until, ws_connect
 from tests.test_tools import FakeSearch
 
+MEMORY_TOOLS = ("memory_search",)
+
 
 def _done(reason: str = "end_turn") -> Done:
     return Done(usage=Usage(10, 5), stop_reason=reason, model="qwen3:8b", done_reason="stop")
@@ -97,6 +99,7 @@ def test_no_tool_turn_has_no_tool_events(make_client) -> None:
         "web_fetch",
         "get_time",
         "open_url",
+        *MEMORY_TOOLS,
     }
 
 
@@ -219,7 +222,7 @@ def test_capabilities_needs_token_and_lists_levels(make_client) -> None:
     assert c.get("/capabilities").status_code == 401
     body = c.get("/capabilities", headers=auth()).json()
     caps = {t["name"]: t for t in body["tools"]}
-    assert set(caps) == {"web_search", "web_fetch", "get_time", "open_url"}
+    assert set(caps) == {"web_search", "web_fetch", "get_time", "open_url", *MEMORY_TOOLS}
     assert caps["open_url"]["level"] == "L2" and caps["web_search"]["data_sent"].startswith(
         "the search query"
     )
@@ -231,7 +234,13 @@ def test_tools_can_be_switched_off(make_client, settings) -> None:
     p = FakeProvider(rounds=[[TextDelta("Hi."), _done()]])
     c = make_client(p)
     caps = {t["name"]: t["enabled"] for t in c.get("/capabilities", headers=auth()).json()["tools"]}
-    assert caps == {"web_search": False, "web_fetch": False, "get_time": True, "open_url": False}
+    assert caps == {
+        "web_search": False,
+        "web_fetch": False,
+        "get_time": True,
+        "open_url": False,
+        **dict.fromkeys(MEMORY_TOOLS, False),
+    }
     sid = new_session(c)
     with ws_connect(c) as ws:
         _greet(ws)

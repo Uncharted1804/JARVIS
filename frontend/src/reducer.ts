@@ -4,6 +4,7 @@ import type {
   ReactorState,
   ServerMessage,
   SessionSummary,
+  StoredMessage,
   ToolLevel,
   ToolSource,
   VoiceHealth,
@@ -14,8 +15,11 @@ export type ConnState = "connecting" | "open" | "closed" | "unauthorized";
 
 export interface ChatMessage {
   id: string;
-  role: "user" | "assistant" | "notice" | "tool";
+  role: "user" | "assistant" | "notice" | "tool" | "memory";
   text: string;
+  memoryId?: number; // role "memory": the "Remembered: …" chip
+  notSaved?: boolean; // role "memory": the "Not saved: <reason>" chip (no Undo)
+  undone?: boolean; // that memory has since been deleted (Undo or the Memory panel)
   streaming?: boolean;
   meta?: string;
   error?: boolean;
@@ -67,6 +71,10 @@ export interface AppState {
   // Phase 3a
   activity: Record<string, string | null>; // per session: "Searching the web: …"
   approvals: Approval[];
+  // Phase 4
+  memoryEnabled: boolean;
+  memoryPaused: boolean; // nothing is saved or summarised; recall still works
+  memoryRev: number; // bumps on every memory change, so an open Memory panel reloads
 }
 
 export const initialState: AppState = {
@@ -96,6 +104,9 @@ export const initialState: AppState = {
   hotkeys: null,
   activity: {},
   approvals: [],
+  memoryEnabled: false,
+  memoryPaused: false,
+  memoryRev: 0,
 };
 
 export type Action =
@@ -109,6 +120,10 @@ export type Action =
   | { kind: "sent"; sessionId: string; text: string }
   | { kind: "banner"; text: string | null }
   | { kind: "approvalAnswered"; id: string }
+  | { kind: "history"; sessionId: string; messages: StoredMessage[] }
+  | { kind: "renamed"; session: SessionSummary }
+  | { kind: "memoryPaused"; paused: boolean }
+  | { kind: "memoryChanged" }
   | { kind: "server"; msg: ServerMessage };
 
 export const OLLAMA_DOWN = "Ollama isn't running. Start the Ollama app and try again.";
@@ -250,7 +265,36 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
         paid: msg.paid,
         todayCost: msg.today_cost_usd ?? state.todayCost,
         dailyCap: msg.daily_cap_usd ?? null,
+        memoryEnabled: msg.memory?.enabled ?? false,
+        memoryPaused: msg.memory?.paused ?? false,
       };
+    case "memory.saved":
+      return {
+        ...updateTranscript(state, msg.session_id, (msgs) => [
+          ...closeStreaming(msgs),
+          { id: nextId(), role: "memory", text: msg.memory.text, memoryId: msg.memory.id },
+        ]),
+        memoryRev: state.memoryRev + 1,
+      };
+    case "memory.not_saved":
+      return updateTranscript(state, msg.session_id, (msgs) => [
+        ...closeStreaming(msgs),
+        { id: nextId(), role: "memory", text: msg.reason, notSaved: true },
+      ]);
+    case "memory.deleted": {
+      const gone = new Set(msg.ids);
+      const transcripts: Record<string, ChatMessage[]> = {};
+      for (const [sid, msgs] of Object.entries(state.transcripts)) {
+        transcripts[sid] = msgs.map((m) =>
+          m.role === "memory" && m.memoryId !== undefined && gone.has(m.memoryId)
+            ? { ...m, undone: true }
+            : m,
+        );
+      }
+      return { ...state, transcripts, memoryRev: state.memoryRev + 1 };
+    }
+    case "memory.paused":
+      return { ...state, memoryPaused: msg.paused, memoryRev: state.memoryRev + 1 };
     case "state":
       return {
         ...state,
@@ -425,6 +469,25 @@ export function reducer(state: AppState, action: Action): AppState {
       return { ...state, banner: action.text };
     case "approvalAnswered":
       return { ...state, approvals: state.approvals.filter((a) => a.id !== action.id) };
+    case "history":
+      // A stored chat (after a restart). Never replaces a transcript already on screen.
+      if (state.transcripts[action.sessionId]?.length) return state;
+      return updateTranscript(state, action.sessionId, () =>
+        action.messages
+          .filter((m) => m.text)
+          .map((m) => ({ id: nextId(), role: m.role, text: m.text })),
+      );
+    case "renamed":
+      return {
+        ...state,
+        sessions: state.sessions.map((s) =>
+          s.id === action.session.id ? { ...s, title: action.session.title } : s,
+        ),
+      };
+    case "memoryPaused":
+      return { ...state, memoryPaused: action.paused };
+    case "memoryChanged":
+      return { ...state, memoryRev: state.memoryRev + 1 };
     case "server":
       return reduceServer(state, action.msg);
   }

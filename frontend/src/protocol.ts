@@ -29,9 +29,31 @@ export type ToolLevel = "L1" | "L2" | "L3";
 export interface SessionSummary {
   id: string;
   created_at: number;
+  updated_at?: number; // Phase 4: last finished turn
   title: string;
   message_count: number;
   busy: boolean;
+}
+
+/** Long-term memory (Phase 4, ADR-0010). Times are epoch seconds. */
+export type MemoryKind = "fact" | "preference" | "person" | "episode";
+
+export interface MemoryItem {
+  id: number;
+  kind: MemoryKind;
+  text: string;
+  source: "user_said" | "user_edited" | "summary";
+  session_id: string | null;
+  created_at: number;
+  updated_at: number;
+  pinned: boolean;
+  superseded_by: number | null; // replaced by a newer memory: kept as history, not used
+}
+
+/** GET /api/sessions/{id}/messages: a stored chat, for showing it after a restart. */
+export interface StoredMessage {
+  role: "user" | "assistant";
+  text: string;
 }
 
 /** GET /health → llm. `reachable`/`model_present` are null when not checked (Claude). */
@@ -82,6 +104,7 @@ export type ServerMessage =
       // Only for a paid provider (Claude):
       today_cost_usd?: number;
       daily_cap_usd?: number;
+      memory?: { enabled: boolean; paused: boolean }; // Phase 4
     }
   | { v: 1; type: "state"; state: ReactorState; session_id?: string }
   | { v: 1; type: "chat.delta"; session_id: string; text: string }
@@ -139,6 +162,19 @@ export type ServerMessage =
       after_untrusted: boolean; // requested after web content entered the turn: warn
       timeout_s: number;
     }
+  // Memory (Phase 4): a save during a turn (shown as a chip with Undo), deletions and
+  // the pause switch (from any client).
+  | {
+      v: 1;
+      type: "memory.saved";
+      session_id: string;
+      memory: MemoryItem;
+      superseded: number[];
+    }
+  // A "remember ..." request the extractor didn't keep: "Not saved: <reason>".
+  | { v: 1; type: "memory.not_saved"; session_id: string; reason: string }
+  | { v: 1; type: "memory.deleted"; ids: number[]; session_id?: string }
+  | { v: 1; type: "memory.paused"; paused: boolean }
   // Sent before chat.done when the answer used web results.
   | { v: 1; type: "sources"; session_id: string; sources: ToolSource[] }
   // Voice (Phase 2a). An empty transcript means nothing was understood (no chat request).
@@ -202,6 +238,10 @@ const SERVER_TYPES = new Set([
   "tool_finished",
   "approval_request",
   "sources",
+  "memory.saved",
+  "memory.not_saved",
+  "memory.deleted",
+  "memory.paused",
 ]);
 
 /** Parse a raw frame; returns null for anything that isn't a known v1 message. */

@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from jarvis.app import create_app
 from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
-from jarvis.config import AuditConfig, Settings, VoiceConfig
+from jarvis.config import AuditConfig, MemoryConfig, Settings, VoiceConfig
 from jarvis.voice.audio_io import MicUnavailable
 from jarvis.voice.manager import VoiceManager
 from jarvis.voice.stt import STTError, Transcript
@@ -37,6 +37,7 @@ class FakeProvider:
         events: list[BrainEvent] | None = None,
         paid: bool = False,
         rounds: list[list[BrainEvent]] | None = None,
+        structured=None,
     ) -> None:
         self.paid = paid
         self.name = "claude" if paid else "ollama"
@@ -51,6 +52,10 @@ class FakeProvider:
         self.calls: list[list[Message]] = []
         self.tools_seen: list[list[dict] | None] = []
         self.think_seen: list[bool | None] = []
+        self.context_seen: list[str | None] = []
+        # Memory judge calls (ADR-0010): structured(system, user, schema) -> dict | None.
+        self.structured_fn = structured
+        self.structured_calls: list[tuple[str, str]] = []
         # Scripted tool rounds: each stream_chat call plays the next list of events.
         self.rounds = list(rounds) if rounds is not None else None
         self.has_credential = True
@@ -67,6 +72,10 @@ class FakeProvider:
             self.model_present if self.reachable else None,
         )
 
+    async def structured(self, system, user, schema, *, num_predict=96):
+        self.structured_calls.append((system, user))
+        return self.structured_fn(system, user, schema) if self.structured_fn else None
+
     async def stream_chat(
         self,
         messages: list[Message],
@@ -74,10 +83,12 @@ class FakeProvider:
         cancel: asyncio.Event,
         tools: list[dict] | None = None,
         think: bool | None = None,
+        context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
         self.calls.append(list(messages))
         self.tools_seen.append(tools)
         self.think_seen.append(think)
+        self.context_seen.append(context)
         if self.rounds is not None:
             events = self.rounds.pop(0) if self.rounds else [TextDelta("(no more script)")]
             for ev in events:
@@ -342,6 +353,8 @@ def settings(tmp_path: Path) -> Settings:
     return Settings(
         audit=AuditConfig(dir=tmp_path / "logs"),
         token_file=tmp_path / "session.token",
+        # Tests never touch the real %LOCALAPPDATA%\JARVIS\memory.db.
+        memory=MemoryConfig(db_path=tmp_path / "memory.db"),
         # Tests never load real voice models or open audio devices.
         voice=VoiceConfig(enabled=False, warmup=False, models_dir=tmp_path / "models"),
     )
@@ -355,6 +368,7 @@ def make_client(settings: Settings):
         provider: FakeProvider | None = None,
         voice: VoiceManager | None = None,
         tools: list | None = None,
+        memory_tools: bool | None = None,
         **overrides,
     ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
@@ -365,6 +379,7 @@ def make_client(settings: Settings):
             restrict_token_file=False,
             voice=voice,
             tools=tools,
+            memory_tools=memory_tools,
         )
         c = TestClient(app)
         c.__enter__()

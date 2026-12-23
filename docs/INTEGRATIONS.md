@@ -70,6 +70,17 @@ Reuters (401), Ars Technica (405). `web_search` then reads the next result.
 | `web_fetch` | L1 | the requested public web page (SSRF-guarded) | a GET request for the URL, User-Agent JARVIS/0.1, no cookies |
 | `get_time` | L1 | none | nothing |
 | `open_url` | L2 (approve each time) | the browser opens the URL | whatever the browser sends to that site |
+| `memory_search` | L1 | none | nothing |
+| Memory extractor (not a chat tool) | Saves from the user's own words after each reply; a forget is L2 (the card lists exactly what's deleted) | none (local model) | nothing (stored in memory.db on this laptop) |
+
+## Memory (Phase 4, ADR-0010)
+
+| Name | Purpose | Status | Notes |
+|---|---|---|---|
+| SQLite 3.45.3 (Python's bundled `sqlite3`) | Sessions, messages, memories in `%LOCALAPPDATA%\JARVIS\memory.db` | verified working (2026-12-22) | Public domain. WAL, foreign keys, `PRAGMA user_version` migrations. No new dependency |
+| SQLite FTS5 | Full-text memory search, BM25 ranking | verified available in the bundled build (2026-12-22) | Checked at startup; LIKE fallback with a warning if missing |
+| Ollama structured output (`format` = JSON schema) | The memory extractor's decisions | verified working with qwen3:8b (2026-12-22) | Same model and `num_ctx` as chat, so Ollama doesn't reload |
+| Vector embeddings | Semantic recall | not used | Not until the live notes exceed the recall budget (ADR-0010) |
 
 ## Brain (ADR-0005)
 
