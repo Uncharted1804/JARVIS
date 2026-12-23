@@ -31,6 +31,7 @@ max_tokens = 16000
 # L1 runs, L2 asks you in the Face first, L3 is refused.
 enabled = ["web_search", "web_fetch", "get_time", "open_url", "memory_search"]
 max_rounds = 4              # tool rounds per question, then it must answer
+max_exposed = 12            # tools offered per turn: built-ins, then MCP tools for file questions (config/mcp.toml)
 think_after_tools = false   # think before answering from tool results (slower, no better grounding: ADR-0009)
 grounding_guard = true      # hold back numbers, dates and names that aren't in the web results
 

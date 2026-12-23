@@ -155,6 +155,28 @@ def search_intent(text: str) -> bool:
     return bool(needs_data(text) or is_recent(text) or _SEARCH_ASK.search(text))
 
 
+# File questions (Phase 5a): which MCP tools a turn gets. Cheap and code-side, like the
+# rest of this module: a turn that isn't about files gets no MCP tools at all.
+_FILE = re.compile(
+    r"\b(?:files?|folders?|director(?:y|ies)|notes?|documents?|docs?|todo|to-do|"
+    r"readme|text file|markdown|spreadsheet|csv|jarvis[- ]files)\b"
+    r"|\b[\w-]+\.(?:txt|md|markdown|csv|json|log|ini|ya?ml|toml|py|html?)\b",
+    re.I,
+)
+_FILE_WRITE = re.compile(
+    r"\b(?:write|create|make|save|append|add|edit|change|update|rename|move|put|"
+    r"replace|insert|new folder|new file)\b",
+    re.I,
+)
+
+
+def file_intent(text: str) -> list[str]:
+    """[] (not about files), ["read"], or ["write", "read"] (write tools first)."""
+    if not _FILE.search(text):
+        return []
+    return ["write", "read"] if _FILE_WRITE.search(text) else ["read"]
+
+
 def is_recent(query: str) -> bool:
     """Recency intent: latest, most recent, today, this week...; or "who won" / "score"
     without a year."""

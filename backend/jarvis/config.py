@@ -273,6 +273,9 @@ class WebToolsConfig(BaseModel):
 class ToolsConfig(BaseModel):
     enabled: list[str] = Field(default_factory=lambda: list(KNOWN_TOOLS))
     max_rounds: int = Field(default=4, ge=1, le=10)  # tool rounds per user turn
+    # Tools the model sees in one turn (the 8B model gets worse with many): the built-ins
+    # always, then MCP tools picked by a code-side intent match (ADR-0011).
+    max_exposed: int = Field(default=12, ge=1, le=64)
     # Let the model think (qwen3 think=true) on the turn that answers from tool results;
     # tool decisions and no-tool replies stay fast. The thinking text is never shown.
     think_after_tools: bool = False

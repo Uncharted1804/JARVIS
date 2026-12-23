@@ -9,6 +9,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import anyio
@@ -23,6 +24,10 @@ from jarvis.brain.factory import make_provider
 from jarvis.brain.provider import Done, Error, LLMProvider, TextDelta
 from jarvis.config import Settings
 from jarvis.cost import CostTracker, response_cost
+from jarvis.integrations import Integration, load_catalog, unconnected_match
+from jarvis.mcp.bridge import McpToolset
+from jarvis.mcp.config import McpConfig, McpConfigError, load_mcp_config, write_override
+from jarvis.mcp.manager import McpManager
 from jarvis.memory.api import memory_router
 from jarvis.memory.db import Database
 from jarvis.memory.episodes import EpisodeWriter
@@ -41,10 +46,10 @@ from jarvis.memory.tools import MemoryForgetTool, MemorySearchTool
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
-from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
+from jarvis.tools.base import ApprovalRequest, Tool, TurnContext, tool_schema
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
-from jarvis.tools.intent import search_intent
+from jarvis.tools.intent import file_intent, search_intent
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
 from jarvis.voice.manager import VoiceManager, build_voice
@@ -92,6 +97,12 @@ class VoiceMode(BaseModel):
 class VoiceSetListening(BaseModel):
     type: Literal["voice.set_listening"]
     always_on: bool
+
+
+class ServerToggle(BaseModel):
+    """The Capabilities panel's per-server switch."""
+
+    enabled: bool
 
 
 class ApprovalResponse(BaseModel):
@@ -145,6 +156,9 @@ def create_app(
     voice: VoiceManager | None = None,
     tools: list[Tool] | None = None,
     memory_tools: bool | None = None,
+    mcp_config: McpConfig | None = None,
+    catalog: list[Integration] | None = None,
+    overrides_file: Path | None = None,
 ) -> FastAPI:
     """`memory_tools`: register memory_save/search/forget (default: yes, unless `tools`
     is given, as tests do)."""
@@ -200,6 +214,30 @@ def create_app(
     executor = ToolExecutor(
         registry, PermissionEngine(settings.permissions.approval_timeout_s), audit
     )
+    # MCP servers as tool providers (ADR-0011): started lazily on the first file question.
+    # Tests pass mcp_config (default: none, unless the real tool set is built).
+    mcp_error: str | None = None
+    if mcp_config is None:
+        if tools is None:
+            try:
+                mcp_config = load_mcp_config()
+            except McpConfigError as e:
+                mcp_error = str(e)
+                log.error("mcp.toml refused, no MCP servers: %s", e)
+                mcp_config = McpConfig()
+        else:
+            mcp_config = McpConfig()
+    mcp = McpManager(mcp_config, log_dir=settings.audit.dir)  # stderr beside the audit log
+    toolset = McpToolset(mcp)
+    registry.dynamic = toolset.get
+    if catalog is None:
+        catalog = load_catalog() if tools is None else []
+
+    def _connected() -> set[str]:
+        return {n for n, st in mcp.servers.items() if st.cfg.enabled}
+
+    for entry in catalog:
+        entry.connected = entry.server in _connected()
 
     async def _warm_brain() -> None:
         t0 = time.monotonic()
@@ -274,6 +312,7 @@ def create_app(
         if episodes is not None:
             episodes.preempt()
             await episodes.close()
+        await mcp.close()  # the children also die with the process (Job Object)
         await voice.close()
         if db is not None:
             db.close()  # pending writes are flushed first (FIFO on the db thread)
@@ -325,7 +364,28 @@ def create_app(
 
     @app.get("/capabilities", dependencies=auth)
     async def capabilities() -> dict[str, Any]:
-        return {"tools": registry.capabilities(), "max_rounds": settings.tools.max_rounds}
+        """What JARVIS can and can't do: built-in tools, MCP servers and their tools,
+        and the integration catalog (connected or not)."""
+        return {
+            "tools": registry.capabilities(),
+            "mcp": {"servers": toolset.capabilities(), "config_error": mcp_error},
+            "integrations": [e.as_dict() for e in catalog],
+            "max_rounds": settings.tools.max_rounds,
+            "max_exposed": settings.tools.max_exposed,
+        }
+
+    @app.post("/capabilities/servers/{name}", dependencies=auth)
+    async def toggle_server(name: str, body: ServerToggle) -> dict[str, Any]:
+        """The Capabilities panel's switch: a runtime override in
+        %LOCALAPPDATA%\\JARVIS\\capabilities.json, never the repo config. Audited."""
+        if name not in mcp.servers:
+            raise HTTPException(status_code=404, detail="no such MCP server")
+        write_override(name, body.enabled, overrides_file)
+        await mcp.set_enabled(name, body.enabled)
+        for entry in catalog:
+            entry.connected = entry.server in _connected()
+        audit.write("capabilities.toggle", server=name, enabled=body.enabled)
+        return next(s for s in toolset.capabilities() if s["name"] == name)
 
     @app.get("/api/sessions", dependencies=auth)
     async def list_sessions() -> dict[str, Any]:
@@ -589,7 +649,8 @@ def create_app(
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
         personal: str | None = None
-        if memory is not None and asks_about_user(text):
+        integration = unconnected_match(text, catalog)
+        if memory is not None and integration is None and asks_about_user(text):
             note = PERSONAL_NOTE.format(user=settings.persona.user_name or "the user")
             context = f"{context}\n{note}" if context else note
             personal = f"{context}\n{settings.persona.user_name}\nJARVIS"
@@ -627,9 +688,26 @@ def create_app(
                 group.add(t)
                 t.add_done_callback(group.discard)
 
+        # Which tools this turn gets (ADR-0011): none for an unconnected integration
+        # ("check my Gmail": a fixed note instead), else the built-ins plus MCP tools for
+        # a file question, within tools.max_exposed. Other turns never touch MCP.
+        turn_tools: list[dict[str, Any]] | None = None
+        mcp_ms = 0
+        if integration is not None:
+            context = f"{context}\n{integration.note()}" if context else integration.note()
+            audit.write("integration.missing", session_id=sid, integration=integration.key)
+        else:
+            t_mcp = time.monotonic()
+            groups = file_intent(text)
+            extra = await toolset.for_turn(groups) if groups else []
+            if extra:
+                base = registry.schemas()
+                room = max(0, settings.tools.max_exposed - len(base))
+                turn_tools = base + [tool_schema(t) for t in extra[:room]]
+            mcp_ms = int((time.monotonic() - t_mcp) * 1000)
         agent = Agent(
             provider,
-            executor if registry.enabled else None,
+            executor if (registry.enabled or turn_tools) else None,
             max_rounds=settings.tools.max_rounds,
             max_chars=settings.tools.web.max_chars,
             think_after_tools=settings.tools.think_after_tools,
@@ -638,9 +716,11 @@ def create_app(
             personal=personal,
             paused=paused,
             secret=memory is not None and is_secret_request(text),
+            tools=turn_tools,
+            integration=integration,
         )
         gen = agent.run(list(s.messages), ctx)
-        if speak and voice.filler_ready and search_intent(text):
+        if speak and voice.filler_ready and integration is None and search_intent(text):
             # Before the model's tool decision (which takes 1-3 s): one filler per turn.
             filler_used = True
             filler = asyncio.create_task(_filler(early=True))
@@ -726,6 +806,20 @@ def create_app(
                             retry_ms=g.retry_ms if g.retry else None,
                             thin=g.thin,  # None, "replaced" or "sourced"
                             dated=g.dated,  # a "latest" answer got its source's date
+                        )
+                    if integration is not None:  # counts only
+                        audit.write(
+                            "integration.claims",
+                            session_id=sid,
+                            integration=integration.key,
+                            dropped=agent.integration_dropped,
+                        )
+                    if turn_tools is not None or mcp_ms:
+                        audit.write(
+                            "mcp.turn",
+                            session_id=sid,
+                            exposed=len(turn_tools or []),
+                            select_ms=mcp_ms,
                         )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
