@@ -174,3 +174,99 @@ def test_stop_cuts_the_filler_and_cancels_the_turn(make_client) -> None:
     assert any(m["type"] == "voice.speaking" and m["active"] is False for m in msgs)
     assert msgs[-1]["stop_reason"] == "cancelled" and player.stops >= 1
     assert player.enqueued == _sizes(FILLERS[0])  # nothing after the filler
+
+
+class SlowDecision(FakeProvider):
+    """A model whose first round (the tool decision) waits until `until()` is true."""
+
+    def __init__(self, until, **kw) -> None:
+        super().__init__(**kw)
+        self.until = until
+        self.first = True
+
+    async def stream_chat(self, messages, **kw):
+        if self.first:
+            self.first = False
+            while not self.until():  # noqa: ASYNC110 - met on the audio thread
+                await asyncio.sleep(0.005)
+        async for ev in super().stream_chat(messages, **kw):
+            yield ev
+
+
+def _early_client(make_client, until, rounds=None, **cfg):
+    tts, player = FakeTTS(), FakePlayer()
+    v = make_voice(tts=tts, player=player, **cfg)
+    asyncio.run(_ready(v))
+    provider = SlowDecision(until, rounds=rounds if rounds is not None else _rounds())
+    c = make_client(provider, voice=v, tools=[GatedSearch()])
+    return c, player
+
+
+def test_a_search_question_gets_the_filler_before_the_tool_decision(make_client) -> None:
+    holder: dict = {}
+    # The model decides only once the filler has been queued: it plays before the decision.
+    c, player = _early_client(make_client, lambda: bool(holder["p"].enqueued), filler_delay_ms=0)
+    holder["p"] = player
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.mode", "mode": "voice"})
+        ws.send_json(
+            {"type": "chat.send", "session_id": sid, "text": "Who won the latest F1 race?"}
+        )
+        msgs = recv(ws, lambda m: m["type"] == "voice.speaking" and not m["active"])
+    first_audio = next(i for i, m in enumerate(msgs) if m["type"] == "voice.speaking")
+    tool = next(i for i, m in enumerate(msgs) if m["type"] == "tool_started")
+    assert first_audio < tool
+    fillers = [s for s in player.enqueued if s in _sizes(*FILLERS)]
+    assert fillers == _sizes(FILLERS[0])  # one filler only, though a web tool ran after
+    speaking = [m["active"] for m in msgs if m["type"] == "voice.speaking"]
+    assert speaking == [True, False]
+
+
+def test_an_early_filler_then_an_answer_without_a_tool(make_client) -> None:
+    holder: dict = {}
+    answer = [
+        [
+            TextDelta("It's sunny today."),
+            Done(usage=Usage(1, 1), stop_reason="end_turn", model="qwen3:8b"),
+        ]
+    ]
+    c, player = _early_client(
+        make_client, lambda: bool(holder["p"].enqueued), rounds=answer, filler_delay_ms=0
+    )
+    holder["p"] = player
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.mode", "mode": "voice"})
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": "What's the weather today?"})
+        msgs = recv(ws, lambda m: m["type"] == "voice.speaking" and not m["active"])
+    assert player.enqueued[0] == _sizes(FILLERS[0])[0] and len(player.enqueued) == 2
+    assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta") == "It's sunny today."
+
+
+def test_no_early_filler_when_the_reply_comes_first(make_client) -> None:
+    # A long delay: the reply starts before it, so the filler never plays.
+    c, player = _early_client(make_client, lambda: True, filler_delay_ms=5000)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        greet(ws)
+        ws.send_json({"type": "voice.mode", "mode": "voice"})
+        ws.send_json(
+            {"type": "chat.send", "session_id": sid, "text": "Who won the latest F1 race?"}
+        )
+        recv(ws, lambda m: m["type"] == "voice.speaking" and not m["active"])
+    assert all(size not in _sizes(*FILLERS) for size in player.enqueued)
+
+
+def test_no_early_filler_for_other_questions_or_typed_chat(make_client) -> None:
+    for mode, text in (("voice", "Tell me a joke."), ("text", "Who won the latest F1 race?")):
+        c, player = _early_client(make_client, lambda: True, filler_delay_ms=0)
+        sid = new_session(c)
+        with ws_connect(c) as ws:
+            greet(ws)
+            ws.send_json({"type": "voice.mode", "mode": mode})
+            ws.send_json({"type": "chat.send", "session_id": sid, "text": text})
+            recv(ws, lambda m: m["type"] == "chat.done")
+        assert player.enqueued[:1] != _sizes(FILLERS[0]), (mode, text)

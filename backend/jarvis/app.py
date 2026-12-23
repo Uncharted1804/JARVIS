@@ -44,6 +44,7 @@ from jarvis.sessions import Session, SessionStore
 from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
+from jarvis.tools.intent import search_intent
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
 from jarvis.voice.manager import VoiceManager, build_voice
@@ -535,14 +536,17 @@ def create_app(
         filler_fired = False
         filler_used = False
 
-        async def _filler() -> None:
+        async def _filler(early: bool = False) -> None:
             nonlocal speaking, filler_fired
             vc = voice.cfg
-            wait = max(
-                vc.filler_delay_ms / 1000,
-                received + vc.filler_min_step_ms / 1000 - time.monotonic(),
-            )
-            await asyncio.sleep(wait)
+            if early:  # a search-like question: filler_delay_ms after the turn ends
+                wait = received + vc.filler_delay_ms / 1000 - time.monotonic()
+            else:  # a web tool started: filler_delay_ms later, not within min_step_ms
+                wait = max(
+                    vc.filler_delay_ms / 1000,
+                    received + vc.filler_min_step_ms / 1000 - time.monotonic(),
+                )
+            await asyncio.sleep(max(0.0, wait))
             if parts:
                 return
             filler_fired = True
@@ -636,6 +640,10 @@ def create_app(
             secret=memory is not None and is_secret_request(text),
         )
         gen = agent.run(list(s.messages), ctx)
+        if speak and voice.filler_ready and search_intent(text):
+            # Before the model's tool decision (which takes 1-3 s): one filler per turn.
+            filler_used = True
+            filler = asyncio.create_task(_filler(early=True))
         try:
             async for ev in gen:
                 if isinstance(ev, ToolStarted):
@@ -679,6 +687,8 @@ def create_app(
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
+                        if filler is not None and not filler_fired:
+                            filler.cancel()  # the reply came first: no filler
                         if filler is not None and filler_fired:
                             await asyncio.wait({filler})  # let it finish queueing its audio
                         if speak and not speaking:
@@ -715,6 +725,7 @@ def create_app(
                             hold_ms=g.hold_ms,
                             retry_ms=g.retry_ms if g.retry else None,
                             thin=g.thin,  # None, "replaced" or "sourced"
+                            dated=g.dated,  # a "latest" answer got its source's date
                         )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
