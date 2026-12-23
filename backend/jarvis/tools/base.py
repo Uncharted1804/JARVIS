@@ -63,6 +63,10 @@ class ApprovalRequest:
     # File contents (a sandboxed MCP tool's results) are in this conversation: the card
     # says so (a web call now could send them out).
     private_data: bool = False
+    # Why a web call is asking (permissions.outbound_reason): "memory_text" (recalled
+    # memories in the query or URL) or "new_url_after_web" (a fetch after web content to
+    # a URL neither the user nor this turn's search gave). None otherwise.
+    reason: str | None = None
 
 
 # Asks the user; returns True (approve), False (deny). Timeouts/disconnects are False.
@@ -88,6 +92,11 @@ class TurnContext:
     on_private: Callable[[], None] | None = None
     # The URLs the user typed in this message: web_fetch of exactly one stays L1.
     user_urls: frozenset[str] = frozenset()
+    # Outbound checks (Phase 5a.1): the user's message, the recalled <memory> text, and
+    # the URLs of this turn's search results (normalised, exfil.same_url).
+    user_text: str = ""
+    memory_text: str = ""
+    result_urls: set[str] = field(default_factory=set)
     sources: list[Source] = field(default_factory=list)
     # Sends an event to the Face (e.g. memory.saved); None outside a live connection.
     notify: Callable[[dict[str, Any]], Awaitable[None]] | None = None

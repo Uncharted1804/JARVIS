@@ -634,7 +634,7 @@ class _Queries:
 
     async def search(self, query: str, max_results: int):
         self.queries.append(query)
-        return []
+        return [{"title": "A", "url": "https://example.com/a/", "snippet": "Dune news."}]
 
 
 async def _private_executor(box: Path, tmp_path: Path, audit=None):
@@ -716,6 +716,7 @@ async def test_a_web_only_turn_stays_l1(box: Path, tmp_path: Path) -> None:
     ctx = TurnContext("s", approve=deny)
     try:
         s = await ex.execute("web_search", {"query": "dune 3 leaks"}, ctx)
+        # a result of this turn's search (trailing slash aside): no card (Phase 5a.1)
         f = await ex.execute("web_fetch", {"url": "https://example.com/a"}, ctx)
         assert asked == [] and s.level == f.level == Level.L1
         assert search.queries == ["dune 3 leaks"] and hosts.hosts == ["example.com"]

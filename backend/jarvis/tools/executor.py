@@ -19,7 +19,14 @@ from pydantic import BaseModel, ValidationError
 
 from jarvis.audit import AuditLog
 from jarvis.tools.base import ArgumentRefused, Level, Tool, ToolResult, TurnContext
-from jarvis.tools.permissions import Decision, PermissionEngine, level_of, private_applies
+from jarvis.tools.exfil import same_url
+from jarvis.tools.permissions import (
+    Decision,
+    PermissionEngine,
+    level_of,
+    outbound_reason,
+    private_applies,
+)
 from jarvis.tools.registry import ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -127,6 +134,9 @@ class ToolExecutor:
         level = level_of(tool, ctx, args_shown)
         if private_applies(tool, ctx, args_shown):
             extra = (extra or {}) | {"private_data": True}
+        reason = outbound_reason(tool, ctx, args_shown)
+        if reason:
+            extra = (extra or {}) | {"outbound": reason}
         decision = (
             Decision(True, "allowed")
             if skip_check
@@ -187,6 +197,9 @@ class ToolExecutor:
         )
         if result.untrusted:  # an error from a server is its text too (MCP error results)
             ctx.tainted = True
+        if tool.name == "web_search" and not result.error:
+            # A later fetch of one of these is expected, not a page's instruction.
+            ctx.result_urls.update(same_url(s.url) for s in result.sources)
         self._audit(tool.name, out, ctx, parsed, decision.after_untrusted, extra)
         return out
 

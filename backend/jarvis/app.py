@@ -639,10 +639,12 @@ def create_app(
         if extracting:
             await asyncio.gather(*list(extracting), return_exceptions=True)
         context = None
+        recalled = ""  # the <memory> block, for the outbound checks on web calls
         paused = False
         if memory is not None:
             try:
                 context = (await memory.recall(text, session_id=sid)).text
+                recalled = context or ""
                 paused = await memory.store.paused()
             except Exception:
                 log.exception("memory recall failed")  # answer without it
@@ -658,6 +660,8 @@ def create_app(
             private=s.private_data,
             on_private=lambda: store.mark_private(s),
             user_urls=typed_urls(text),
+            user_text=text,
+            memory_text=recalled,
         )
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
@@ -1003,6 +1007,7 @@ class _Connection:
                     "args": req.args,
                     "after_untrusted": req.after_untrusted,
                     "private_data": req.private_data,
+                    "reason": req.reason,
                     "timeout_s": req.timeout_s,
                 }
             )

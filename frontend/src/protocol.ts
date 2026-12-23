@@ -164,6 +164,8 @@ export type ServerMessage =
       after_untrusted: boolean; // requested after web content entered the turn: warn
       // file contents are in this conversation and this call could send them out: warn
       private_data?: boolean;
+      // why a web call asks (Phase 5a.1): memories in it, or a link after web content
+      reason?: "memory_text" | "new_url_after_web" | null;
       timeout_s: number;
     }
   // Memory (Phase 4): a save during a turn (shown as a chip with Undo), deletions and
