@@ -136,6 +136,7 @@ class FakeRecorder:
         self.opens = 0  # times the (single, shared) device stream was opened
         self._recording = False
         self.sink = None  # always-listening consumer
+        self.listening = threading.Event()  # set when the wake listener is attached
 
     @property
     def level(self) -> float:
@@ -164,6 +165,7 @@ class FakeRecorder:
     def listen(self, sink) -> None:
         self._open()
         self.sink = sink
+        self.listening.set()
 
     def unlisten(self) -> None:
         self.sink = None

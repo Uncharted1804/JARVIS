@@ -249,9 +249,8 @@ def test_disconnect_while_listening_closes_the_mic(make_client) -> None:
         greet(ws)
         ws.send_json({"type": "voice.ptt_start", "session_id": sid})
         recv(ws, is_type("state"))
-    deadline = time.monotonic() + 3
-    while (rec.active or rec.stops < 1) and time.monotonic() < deadline:
-        time.sleep(0.01)
+    # Leaving the block waits for the server's disconnect cleanup, which is shielded from
+    # the test client's cancel: the mic is closed by now, with no clock involved.
     assert not rec.active and rec.stops == 1
 
 

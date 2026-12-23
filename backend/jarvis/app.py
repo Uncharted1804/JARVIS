@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -409,7 +410,10 @@ def create_app(
             conn.closed = True
             conns.discard(conn)
             conn.deny_pending()  # an open approval request on a closed socket = deny
-            await voice.disconnect(conn)  # closes the mic if it was listening for us
+            # Shielded: if the server cancels this handler (shutdown, a test client closing)
+            # while the cleanup awaits, the mic must still be closed.
+            with anyio.CancelScope(shield=True):
+                await voice.disconnect(conn)  # closes the mic if it was listening for us
             for t in conn.tasks:
                 if not t.done():
                     t.cancel()
