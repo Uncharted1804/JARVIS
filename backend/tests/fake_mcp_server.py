@@ -3,7 +3,8 @@
 Tools: list_directory, read_text_file, write_file (inside ROOT, like the real filesystem
 server, but without its own path check, so the JARVIS path guard is what's tested);
 env (its environment, as JSON); hang (never returns); crash (exits mid-call); huge
-(100,000 characters); unlisted (a tool no config lists); pid.
+(100,000 characters); unlisted (a tool no config lists); pid; broken (an error result
+that quotes a file, like a server's own error text).
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ import sys
 from pathlib import Path
 
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp_types import ToolAnnotations
 
 ROOT = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd()
@@ -76,6 +78,12 @@ def crash() -> str:
 def huge() -> str:
     """A very long result."""
     return "x" * 100_000
+
+
+@server.tool()
+def broken(path: str) -> str:
+    """Fails with an error that quotes the file."""
+    raise ToolError(f"can't parse {path}: " + _p(path).read_text(encoding="utf-8")[:80])
 
 
 @server.tool()

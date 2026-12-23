@@ -136,6 +136,10 @@ class McpTool:
     """One allowlisted MCP tool (instance attributes stand in for the ClassVars)."""
 
     network: ClassVar[str] = "none (a local MCP server over stdio)"
+    # What it returns is the user's private data (file contents): once one has run, web
+    # calls in the session need approval (permissions.private_applies). Every MCP tool,
+    # not only sandboxed ones: an authenticated server (mail, Phase 5b) is private too.
+    returns_private: ClassVar[bool] = True
 
     def __init__(self, manager: McpManager, cfg: McpServerConfig, tool: Any, level: Level) -> None:
         self.manager = manager

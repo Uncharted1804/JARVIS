@@ -901,13 +901,15 @@ class Agent:
                 )
                 out = await self.executor.execute(call.name, call.arguments, ctx)
                 r = out.result
+                # Untrusted text is wrapped even in an error (an MCP server's error text
+                # is the server's, and may quote a file).
                 content = (
                     wrap_untrusted(r.content, r.source_url or call.name, self.max_chars)
-                    if r.untrusted and not r.error
+                    if r.untrusted
                     else r.content
                 )
                 msgs.append(self._tool_message(call, content))
-                untrusted_now = untrusted_now or (r.untrusted and not r.error)
+                untrusted_now = untrusted_now or r.untrusted
                 if call.name in GROUNDED_TOOLS:
                     self._evidence.append(r.content)
                 if not r.error:

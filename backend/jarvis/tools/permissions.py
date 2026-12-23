@@ -7,6 +7,12 @@ Taint: once untrusted content (web text) has entered a turn, every later L2/L3 r
 that turn carries `after_untrusted=True`, the approval card warns about it, and no
 auto-approval rule may ever apply to it. A tool may also declare `level_when_tainted`:
 memory_save is L1, but L2 in a tainted turn (ADR-0010, the poisoning guard).
+
+Private data: once a sandboxed MCP tool has returned file contents in a session
+(`ctx.private`, kept for the whole session), a tool that declares `level_when_private`
+(web_search, web_fetch: anything that sends text off the laptop) runs at that level, so
+an injected file can't send itself out without an approval card. A tool may exempt a
+call with `private_exempt(args, ctx)` (web_fetch of a URL the user typed this message).
 """
 
 from __future__ import annotations
@@ -37,12 +43,27 @@ L3_MESSAGE = (
 )
 
 
-def level_of(tool: Tool, ctx: TurnContext) -> Level:
-    """The level this call runs at: escalated in a tainted turn if the tool says so."""
+def level_of(tool: Tool, ctx: TurnContext, args: dict[str, Any] | None = None) -> Level:
+    """The level this call runs at: escalated in a tainted turn, or in a session with
+    private data, if the tool says so."""
+    level = tool.level
     raised = getattr(tool, "level_when_tainted", None)
-    if ctx.tainted and raised is not None and _RANK[raised] > _RANK[tool.level]:
-        return raised
-    return tool.level
+    if ctx.tainted and raised is not None and _RANK[raised] > _RANK[level]:
+        level = raised
+    if private_applies(tool, ctx, args):
+        private: Level = tool.level_when_private  # type: ignore[attr-defined]
+        if _RANK[private] > _RANK[level]:
+            level = private
+    return level
+
+
+def private_applies(tool: Tool, ctx: TurnContext, args: dict[str, Any] | None) -> bool:
+    """True if private data is in the conversation and this call could send it out: it
+    runs at the tool's level_when_private, and its approval card says so."""
+    if not ctx.private or getattr(tool, "level_when_private", None) is None:
+        return False
+    exempt = getattr(tool, "private_exempt", None)
+    return not (exempt is not None and args is not None and exempt(args, ctx))
 
 
 _RANK = {Level.L1: 1, Level.L2: 2, Level.L3: 3}
@@ -60,7 +81,7 @@ class PermissionEngine:
 
     async def check(self, tool: Tool, args: dict[str, Any], ctx: TurnContext) -> Decision:
         tainted = ctx.tainted
-        level = level_of(tool, ctx)
+        level = level_of(tool, ctx, args)
         if level == Level.L1:
             return Decision(True, "allowed")
         if level == Level.L3:
@@ -75,6 +96,7 @@ class PermissionEngine:
             args=args,
             after_untrusted=tainted,
             timeout_s=self.approval_timeout_s,
+            private_data=private_applies(tool, ctx, args),
         )
         try:
             ok = await asyncio.wait_for(ctx.approve(req), timeout=self.approval_timeout_s)

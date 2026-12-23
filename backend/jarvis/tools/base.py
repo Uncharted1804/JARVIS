@@ -60,6 +60,9 @@ class ApprovalRequest:
     args: dict[str, Any]
     after_untrusted: bool
     timeout_s: float
+    # File contents (a sandboxed MCP tool's results) are in this conversation: the card
+    # says so (a web call now could send them out).
+    private_data: bool = False
 
 
 # Asks the user; returns True (approve), False (deny). Timeouts/disconnects are False.
@@ -78,6 +81,13 @@ class TurnContext:
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     approve: Approver = _deny
     tainted: bool = False  # untrusted content has entered this turn
+    # Private data (file contents from a sandboxed MCP tool) is in this conversation.
+    # Unlike `tainted` it lasts for the session (the text stays in the history); the app
+    # sets it from the session and on_private records it there.
+    private: bool = False
+    on_private: Callable[[], None] | None = None
+    # The URLs the user typed in this message: web_fetch of exactly one stays L1.
+    user_urls: frozenset[str] = frozenset()
     sources: list[Source] = field(default_factory=list)
     # Sends an event to the Face (e.g. memory.saved); None outside a live connection.
     notify: Callable[[dict[str, Any]], Awaitable[None]] | None = None

@@ -33,6 +33,7 @@ export interface Approval {
   level: ToolLevel;
   args: Record<string, unknown>;
   afterUntrusted: boolean;
+  privateData: boolean;
   timeoutS: number;
   receivedAt: number; // Date.now() when it arrived, for the countdown
 }
@@ -244,6 +245,7 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
             level: msg.level,
             args: msg.args,
             afterUntrusted: msg.after_untrusted,
+            privateData: msg.private_data ?? false,
             timeoutS: msg.timeout_s,
             receivedAt: Date.now(),
           },

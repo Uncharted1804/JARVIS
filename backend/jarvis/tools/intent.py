@@ -171,6 +171,13 @@ _FILE_WRITE = re.compile(
 
 
 _URL = re.compile(r"\b(?:https?://|www\.)\S+", re.I)
+_TYPED_URL = re.compile(r"https?://\S+", re.I)
+
+
+def typed_urls(text: str) -> frozenset[str]:
+    """The http(s) URLs in a message, as typed (trailing punctuation dropped): web_fetch
+    of exactly one of these stays L1 with private data in the session."""
+    return frozenset(u.rstrip(".,;:!?)]}>'\"") for u in _TYPED_URL.findall(text))
 
 
 def file_intent(text: str) -> list[str]:

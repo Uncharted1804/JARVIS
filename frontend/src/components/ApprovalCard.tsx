@@ -10,6 +10,8 @@ const TOOL_LABEL: Record<string, string> = {
   open_url: "Open a web page in your browser",
   memory_save: "Remember this",
   memory_forget: "Forget these memories",
+  web_search: "Search the web",
+  web_fetch: "Read a web page",
 };
 
 interface Listed {
@@ -47,6 +49,12 @@ export function ApprovalCard({ approval: a, onAnswer }: Props) {
       {a.afterUntrusted && (
         <div className="approval__warn">
           Requested after reading web content. A page may be trying to make JARVIS do this.
+        </div>
+      )}
+      {a.privateData && (
+        <div className="approval__warn">
+          File contents are in this conversation. Check the full query or address below: it
+          will leave your computer.
         </div>
       )}
       {/* Plain text only: React escapes it. */}

@@ -162,6 +162,8 @@ export type ServerMessage =
       level: ToolLevel;
       args: Record<string, unknown>;
       after_untrusted: boolean; // requested after web content entered the turn: warn
+      // file contents are in this conversation and this call could send them out: warn
+      private_data?: boolean;
       timeout_s: number;
     }
   // Memory (Phase 4): a save during a turn (shown as a chip with Undo), deletions and

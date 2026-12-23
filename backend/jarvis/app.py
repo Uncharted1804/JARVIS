@@ -49,7 +49,7 @@ from jarvis.sessions import Session, SessionStore
 from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
-from jarvis.tools.intent import search_intent
+from jarvis.tools.intent import search_intent, typed_urls
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
 from jarvis.tools.turn import plan_turn
@@ -646,7 +646,17 @@ def create_app(
                 log.exception("memory recall failed")  # answer without it
         if paused:
             context = f"{context}\n{PAUSED_NOTE}" if context else PAUSED_NOTE
-        ctx = TurnContext(session_id=sid, cancel=s.cancel, approve=approve, notify=notify)
+        # Private data (ADR-0011): once file contents are in this session, web calls need
+        # approval, except web_fetch of a URL typed in this message.
+        ctx = TurnContext(
+            session_id=sid,
+            cancel=s.cancel,
+            approve=approve,
+            notify=notify,
+            private=s.private_data,
+            on_private=lambda: store.mark_private(s),
+            user_urls=typed_urls(text),
+        )
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
         personal: str | None = None
@@ -990,6 +1000,7 @@ class _Connection:
                     "level": str(req.level),
                     "args": req.args,
                     "after_untrusted": req.after_untrusted,
+                    "private_data": req.private_data,
                     "timeout_s": req.timeout_s,
                 }
             )
