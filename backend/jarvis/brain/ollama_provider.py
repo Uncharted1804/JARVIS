@@ -204,16 +204,32 @@ class OllamaProvider:
         """Load the model and pre-fill the system prompt + examples (1 output token), so
         the first real request neither loads the model nor re-reads the fixed prefix.
         Uses the same num_ctx (and tool definitions, which are part of the prompt) as
-        chats: a different num_ctx would reload the model."""
-        await self._client.chat(
-            model=self.model,
-            messages=self._messages([{"role": "user", "content": "Hi"}], tools),
-            tools=tools or None,
-            stream=False,
-            think=self.think,
-            keep_alive=self.keep_alive,
-            options={"num_ctx": self.num_ctx, "num_predict": 1},
-        )
+        chats: a different num_ctx would reload the model. A model-load failure is retried
+        once after LOAD_RETRY_S, as in stream_chat."""
+        for attempt in (1, 2):
+            try:
+                await self._client.chat(
+                    model=self.model,
+                    messages=self._messages([{"role": "user", "content": "Hi"}], tools),
+                    tools=tools or None,
+                    stream=False,
+                    think=self.think,
+                    keep_alive=self.keep_alive,
+                    options={"num_ctx": self.num_ctx, "num_predict": 1},
+                )
+            except Exception as e:
+                if attempt == 2 or not is_load_error(e):
+                    if attempt == 2:
+                        self.load_error = LOAD_FAILED_BANNER
+                        self._audit_retry(ok=False)
+                    raise
+                log.warning("ollama warm-up: the model failed to load; retrying once")
+                await self._sleep(LOAD_RETRY_S)
+                continue
+            if attempt == 2:
+                self._audit_retry(ok=True)
+            self.load_error = None
+            return
 
     async def structured(
         self, system: str, user: str, schema: dict[str, Any], *, num_predict: int = 96

@@ -525,3 +525,19 @@ async def test_other_errors_are_not_retried() -> None:
     waits, sleep = _sleeps()
     err = await _single_error(handler, sleep=sleep)
     assert calls["n"] == 1 and waits == [] and err.code == "llm_error"
+
+
+async def test_warmup_retries_a_load_error_once() -> None:
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(500, json=CUDA)
+        return httpx.Response(200, json=_chunks([""])[-1])
+
+    waits, sleep = _sleeps()
+    audit = _Audit()
+    p = _provider(handler, sleep=sleep, audit=audit)
+    await p.warmup()
+    assert calls["n"] == 2 and waits == [2.0] and audit.events[-1][1]["ok"] is True
