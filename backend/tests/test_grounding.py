@@ -405,7 +405,8 @@ def _recent_agent(asked: str = "Who won the latest F1 race?"):
 def test_a_latest_answer_without_a_date_gets_its_sources_date() -> None:
     a = _recent_agent()
     clause = a._recency_date("Max Verstappen won the Abu Dhabi Grand Prix.")
-    assert clause == "That was on 7 December." and a.grounding.dated  # [2], not [1]
+    assert clause == "That's from a BBC Sport report on 7 December." and a.grounding.dated
+    # [2] (the answer's words), not the top result [1]
 
 
 def test_no_date_clause_when_the_answer_has_one_or_found_nothing() -> None:
@@ -419,4 +420,18 @@ def test_no_date_clause_when_the_answer_has_one_or_found_nothing() -> None:
 
 def test_the_date_clause_falls_back_to_the_top_source() -> None:
     a = _recent_agent()
-    assert a._recency_date("Formula One had a big year.") == "That was on 9 December."
+    assert a._recency_date("Formula One had a big year.") == (
+        "That's from a Sporting News report on 9 December."
+    )
+
+
+def test_the_date_clause_without_a_site_name() -> None:
+    a = _recent_agent()
+    a._evidence = [
+        'Web results for "latest F1 race winner". Newest first.\n'
+        "[1] , 2026-12-07: Verstappen wins Abu Dhabi Grand Prix\n"
+        "    https://example.test/f1\n"
+    ]
+    assert a._recency_date("Verstappen won the Abu Dhabi Grand Prix.") == (
+        "That's from a report on 7 December."
+    )

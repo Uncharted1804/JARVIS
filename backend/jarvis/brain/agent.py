@@ -253,8 +253,10 @@ def top_source(results: list[str]) -> tuple[str, str, str] | None:
 
 
 # Recency (ADR-0009 addendum): an answer to a "latest" question that gives no date gets
-# the date of the source it used: RECENCY_DATE.
-RECENCY_DATE = "That was on {when}."
+# the date of the source it used: RECENCY_DATE. It names the report's date, which isn't
+# always the event's (a race on 6 December, reported on 22 December).
+RECENCY_DATE = "That's from a {site} report on {when}."
+RECENCY_DATE_NO_SITE = "That's from a report on {when}."
 _WHEN_WORDS = re.compile(
     r"\b(?:today|yesterday|tonight|this (?:week|month|morning|evening)|last (?:week|month|"
     r"night)|(?:jan|febr)uary|march|april|may|june|july|august|september|october|november|"
@@ -659,10 +661,13 @@ class Agent:
             return None
         used = source_used(self._evidence, answer)
         when = _when(used[1]) if used else ""
-        if not when:
+        if not used or not when:
             return None
         self.grounding.dated = True
-        return RECENCY_DATE.format(when=when)
+        site = _headline(used[0])
+        if not site:
+            return RECENCY_DATE_NO_SITE.format(when=when)
+        return RECENCY_DATE.format(site=site, when=when)
 
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
         """The turn, with a web answer held back until it has THIN_WORDS content words; a
