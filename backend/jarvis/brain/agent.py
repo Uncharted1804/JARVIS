@@ -698,6 +698,8 @@ class Agent:
         did this turn ("Backed up notes.txt …") is replaced before it is shown or spoken
         (ActionClaims). The other guards run inside (_run_guarded)."""
         claims = self.action_claims
+        asked = next((m["content"] for m in reversed(history) if m.get("role") == "user"), "")
+        claims.user_text = asked if isinstance(asked, str) else ""
         split = SentenceSplitter()
 
         def checked(sentence: str, after: str = "") -> TextDelta | None:

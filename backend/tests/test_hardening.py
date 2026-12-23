@@ -494,3 +494,120 @@ def test_an_empty_reply_is_re_prompted_once_then_a_fixed_line(make_client) -> No
     assert any(m.get("content") == NO_SUCH_TOOL_REPROMPT for m in p.calls[-1])
     _, _, _, said = _say(make_client, [[_done()], [_done()]], "Delete budget.csv from my files.")
     assert said == NO_SUCH_TOOL_FAILED
+
+
+# (kind, a false claim) from the review: each is caught when no matching tool worked
+MORE_CLAIMS = [
+    ("add", "I've added milk to todo.md."),
+    ("add", 'Added "call the plumber" to notes.txt.'),
+    ("update", "I've updated notes.txt."),
+    ("rename", "I renamed notes.txt to old.txt."),
+    ("copy", "I copied notes.txt to backup.txt."),
+    ("send", "Email sent."),
+    ("send", "Your email to Priya has been sent."),
+    ("send", "I replied to Priya."),
+    ("remind", "I've set a reminder for 5 pm."),
+    ("remind", "Reminder set for 5 pm."),
+    ("put", "I've put that in todo.md."),
+    ("backup", "The backup is complete."),
+]
+
+
+@pytest.mark.parametrize(("kind", "claim"), MORE_CLAIMS)
+def test_more_claims_are_caught(kind: str, claim: str) -> None:
+    from jarvis.brain.action_claims import ActionClaims, claim_kind
+
+    assert claim_kind(claim) == kind
+    out = ActionClaims().check(claim)
+    assert out is not None and out.startswith("I didn't do that:")
+
+
+@pytest.mark.parametrize(
+    "fine",
+    [
+        "Put it in todo.md.",  # advice
+        "Set a reminder on your phone.",
+        "You can add milk to todo.md.",
+        "The deadline changed to 9 January.",
+        "It needs to be updated.",
+        "I'd copy it first.",
+        "The server responded with an error.",
+    ],
+)
+def test_more_not_claims(fine: str) -> None:
+    from jarvis.brain.action_claims import claim_kind
+
+    assert claim_kind(fine) is None
+
+
+# (tool that worked, the claim it makes true)
+@pytest.mark.parametrize(
+    ("tool", "claim"),
+    [
+        ("mcp_files_append_file", "I've added milk to todo.md."),
+        ("mcp_files_edit_file", 'Added "call the plumber" to notes.txt.'),
+        ("mcp_files_write_file", "I've added milk to todo.md."),
+        ("mcp_files_edit_file", "I've updated notes.txt."),
+        ("mcp_files_move_file", "I renamed notes.txt to old.txt."),
+        ("mcp_files_write_file", "I copied notes.txt to backup.txt."),
+        ("mcp_files_append_file", "I've put that in todo.md."),
+        ("mcp_files_write_file", "The backup is complete."),
+    ],
+)
+def test_the_matching_tool_makes_a_claim_true(tool: str, claim: str) -> None:
+    from jarvis.brain.action_claims import ActionClaims
+
+    c = ActionClaims()
+    c.tool_finished(tool, "approved", False)
+    assert c.check(claim) is None
+
+
+def test_the_wrong_tool_doesnt_make_a_claim_true() -> None:
+    from jarvis.brain.action_claims import ActionClaims
+
+    c = ActionClaims()
+    c.tool_finished("mcp_files_create_directory", "approved", False)
+    assert c.check("I renamed notes.txt to old.txt.") is not None
+    c = ActionClaims()
+    c.tool_finished("mcp_files_read_text_file", "allowed", False)
+    assert c.check("Your email to Priya has been sent.") is not None  # a claim, not a state
+
+
+def test_states_from_a_file_or_the_user_pass() -> None:
+    from jarvis.brain.action_claims import ActionClaims
+
+    state = "The meeting is scheduled for 3 pm."
+    assert ActionClaims().check(state) is not None  # nothing read, nothing said: flagged
+    c = ActionClaims()
+    c.tool_finished("mcp_files_read_text_file", "allowed", False)  # after reading meeting.md
+    assert c.check(state) is None
+    c = ActionClaims()
+    c.tool_finished("mcp_files_get_file_info", "allowed", False)
+    assert c.check("The file was created on 3 March.") is None
+    c = ActionClaims(user_text="My meeting is scheduled for 3 pm, what should I prepare?")
+    assert c.check(state) is None  # the user's own words
+    c = ActionClaims()
+    c.tool_finished("mcp_files_read_text_file", "denied", False)  # a denied read reads nothing
+    assert c.check(state) is not None
+
+
+def test_a_state_after_reading_meeting_md_passes_unchanged(make_client, box: Path) -> None:  # noqa: F811
+    (box / "meeting.md").write_text("Sync: the meeting is scheduled for 3 pm.", encoding="utf-8")
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("c1", "mcp_files_read_text_file", {"path": "meeting.md"}), _done("tool_use")],
+            [TextDelta("The meeting is scheduled for 3 pm."), _done()],
+        ],
+        structured=lambda *a: {"save": False},
+    )
+    c = make_client(p, tools=[], mcp_config=_cfg(box))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json(
+            {"type": "chat.send", "session_id": sid, "text": "When is the meeting in meeting.md?"}
+        )
+        msgs = recv_until(ws, lambda m: m["type"] == "chat.done")
+    assert "".join(m["text"] for m in msgs if m["type"] == "chat.delta") == (
+        "The meeting is scheduled for 3 pm."
+    )
