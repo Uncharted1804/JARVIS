@@ -3,6 +3,19 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 5a MCP foundation (ADR-0011):
+  - MCP servers as JARVIS tools over stdio (`mcp==2.4.1`). The official filesystem server `@modelcontextprotocol/server-filesystem` 2.5.0 is pinned and installed by `scripts\install-mcp.ps1` into `%LOCALAPPDATA%\JARVIS\mcp\node` (`--save-exact`, lockfile in `config/mcp`). The Bridge runs `node <entry>`: no npx, no runtime download. `check-env.ps1` reports the install.
+  - `config/mcp.toml`: per-tool levels, an allowlist (unlisted tools are hidden, logged once), server annotations shown but never lowering a level, secrets only by Credential Manager name (the loader refuses token-shaped values). The sandbox is `%USERPROFILE%\JARVIS-Files`, created on first use.
+  - `jarvis/mcp/manager.py`: lazy start, one session per server, health ping, restart backoff (3 in 5 min, then `failed`), a child-env allowlist, cwd = sandbox, stderr to `logs\mcp-<server>.log`, children killed with the Bridge (Job Object).
+  - `jarvis/mcp/bridge.py`: `mcp_<server>_<tool>` names, sanitised 300-character descriptions, server schemas checked before the call, results flattened to text, capped at 8000 characters, always untrusted.
+  - A path guard in the executor, before approval and before the server: `..`, symlinks, junctions, 8.3 names, UNC, device paths, streams and other drives. Refusals are audited as `refused_args`, and only sandbox-relative paths are logged.
+  - `tools.max_exposed` (12): built-ins always, MCP tools only for file questions (`file_intent`), picked by `jarvis.tools.turn.plan_turn`; audited as `mcp.turn`.
+  - `config/integrations_catalog.toml` (Gmail, Google Calendar, Google Drive, GitHub, Spotify, WhatsApp): a message about one that isn't connected gets no tools. The reply is held, claims of its data are dropped for "<Service> isn't connected yet, so I can't see that.", and code adds what's missing (not connected, what it needs, a to-do offer). Audited as `integration.missing` and `integration.claims`.
+  - `GET /capabilities` adds MCP servers (status, pinned version, PID, restarts, tools with level, annotations and exposed/hidden) and the catalog. `POST /capabilities/servers/{name}` switches a server (`capabilities.json`, audited as `capabilities.toggle`).
+  - Face: a Capabilities panel with a confirmed per-server switch.
+  - `scripts/capabilities.py --markdown` regenerates the table in `docs/INTEGRATIONS.md`.
+  - `scripts/tool_eval.py`: 12 file prompts (a throwaway sandbox) and 4 integration prompts, with their gates; the MCP selection time on non-file turns is reported.
+  - Fixes found by the eval: a web address is no longer a file question; a sentence the model repeats in an integration reply is sent once.
 - Phase 3a.1 search polish (ADR-0009 addendum):
   - Needs-data questions (weather, prices and rates, scores, clock times, counts; a keyword classifier in `tools/intent.py`): when no page, title or snippet holds that kind of figure near a subject word of the question, `web_search` reads up to 2 more results (3 s, inside an 8 s cap), data-rich sites first. A web search limited to those sites (`tools.web.data_domains`) runs in parallel; its results are used only when the figure is missing, only if they name the subject, and shown only if their page was read. The results say when the figure is still missing.
   - "Latest" questions: ddgs news limited to the last month, results newest first, older than 30 days dropped when 2 newer exist, each source with its date (a read page's own date when the result has none). An answer that gives no date ends with "That's from a <site> report on <date>." (`tool.grounding dated`).
