@@ -160,10 +160,13 @@ class ActionClaims:
 
     earlier: set[str] = field(default_factory=set)
     done: set[str] = field(default_factory=set)
+    failed: set[str] = field(default_factory=set)  # tried this turn and denied or failed
     replaced: list[str] = field(default_factory=list)  # the claim kinds replaced
 
     def tool_finished(self, name: str, decision: str, error: bool) -> None:
-        if decision in ("allowed", "approved") and not error:
+        if decision not in ("allowed", "approved") or error:
+            self.failed |= tool_kinds(name)
+        else:
             self.done |= tool_kinds(name)
             if name in ("web_search", "web_fetch"):
                 self.done.add("web")  # not a claim kind: marks a web answer
@@ -177,7 +180,10 @@ class ActionClaims:
         kind = claim_kind(sentence, first_person_only=self.web_answer)
         if kind is None or kind in self.done:
             return None
-        if kind in self.earlier and _EARLIER.search(sentence):
+        # Done earlier in the session ("What did you do?" "I created the folder"), and not
+        # tried and failed this turn. Limit: a false claim of a kind of action that really
+        # happened earlier in the session isn't caught.
+        if kind in self.earlier and (kind not in self.failed or _EARLIER.search(sentence)):
             return None
         self.replaced.append(kind)
         if len(self.replaced) > 1:

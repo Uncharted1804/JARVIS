@@ -67,6 +67,13 @@ REPROMPT = "Call the tool or say you can't."
 # reply is a fixed line.
 TOOL_TEXT_REPROMPT = "Call the tool properly or answer without it."
 TOOL_TEXT_FAILED = "Sorry, I tripped over that. Could you ask again?"
+# An empty reply: the model called a tool it wasn't offered (qwen3 tries "copy_file" or
+# "delete_file"; Ollama drops the call, so nothing arrives). One re-prompt, then this line.
+NO_SUCH_TOOL_REPROMPT = (
+    "That tool doesn't exist. Use only the tools you were given, or say plainly that you "
+    "can't do it."
+)
+NO_SUCH_TOOL_FAILED = "I can't do that with the tools I have."
 _QUOTES = "`\"'*"
 
 
@@ -906,6 +913,15 @@ class Agent:
                 return
             usage = _sum(usage, done.usage)
             said = "".join(text)
+            if not calls and not said.strip() and not "".join(shown).strip():
+                if not tool_text_reprompted:
+                    tool_text_reprompted = self.tool_text_reprompted = True
+                    msgs.append({"role": "system", "content": NO_SUCH_TOOL_REPROMPT})
+                    continue
+                self.tool_text_failed = self._fixed_end = True
+                yield TextDelta(NO_SUCH_TOOL_FAILED)
+                yield Done(usage=usage, stop_reason="end_turn", model=done.model, content=[])
+                return
             if not calls and not reprompted and not acted and BROKEN_PROMISE.search(said):
                 reprompted = separate = True
                 msgs.append({"role": "assistant", "content": said})

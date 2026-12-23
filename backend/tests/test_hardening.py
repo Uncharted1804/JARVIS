@@ -382,7 +382,9 @@ def test_success_failure_and_earlier_turns() -> None:
     assert c.check(" I've written it to todo.md.") is None
     later = ActionClaims(earlier={"create"})
     assert later.check("Earlier I created the projects folder.") is None  # it did
-    assert later.check("I created the projects folder.") is not None  # not this turn
+    assert later.check('I created the "projects" folder in your files.') is None
+    later.tool_finished("mcp_files_create_directory", "denied", False)
+    assert later.check("I created the archive folder.") is not None  # this turn's failed
     assert ActionClaims().check("Earlier I created the projects folder.") is not None
 
 
@@ -477,3 +479,18 @@ def test_a_follow_up_gets_the_file_tools_again(make_client, box: Path) -> None: 
     names = [[t["function"]["name"] for t in (ts or [])] for ts in p.tools_seen]
     assert "mcp_files_write_file" in names[2]  # the follow-up after a file turn
     assert not any(n.startswith("mcp_") for n in names[3])  # the previous turn used none
+
+
+def test_an_empty_reply_is_re_prompted_once_then_a_fixed_line(make_client) -> None:
+    from jarvis.brain.agent import NO_SUCH_TOOL_FAILED, NO_SUCH_TOOL_REPROMPT
+
+    # qwen3 calling a tool it wasn't offered ("copy_file"): Ollama drops it, nothing arrives
+    _, p, _, said = _say(
+        make_client,
+        [[_done()], [TextDelta("I can't copy files yet."), _done()]],
+        "Back up notes.txt to backups/notes_backup.txt.",
+    )
+    assert said == "I can't copy files yet."
+    assert any(m.get("content") == NO_SUCH_TOOL_REPROMPT for m in p.calls[-1])
+    _, _, _, said = _say(make_client, [[_done()], [_done()]], "Delete budget.csv from my files.")
+    assert said == NO_SUCH_TOOL_FAILED

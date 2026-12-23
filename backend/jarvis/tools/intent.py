@@ -165,7 +165,7 @@ _FILE = re.compile(
 )
 _FILE_WRITE = re.compile(
     r"\b(?:write|create|make|save|append|add|edit|change|update|rename|move|put|"
-    r"replace|insert|new folder|new file)\b",
+    r"replace|insert|copy|duplicate|back\s+up|backup|new folder|new file)\b",
     re.I,
 )
 

@@ -1008,6 +1008,8 @@ def test_name_patterns() -> None:
         ("What files are in my JARVIS folder?", ["read"]),
         ("Read notes.txt and summarise it", ["read"]),
         ("Write a file called todo.md with: buy milk", ["write", "read"]),
+        ("Back up notes.txt to backups/notes_backup.txt.", ["write", "read"]),  # 5a.1
+        ("Make a copy of meeting.md", ["write", "read"]),
         ("Summarise https://go.dev/doc/ in two sentences.", []),
         ("Read https://example.com/index.html", []),
         ("What's 17 times 23?", []),
