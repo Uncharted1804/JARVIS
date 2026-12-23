@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from jarvis.clock import format_now, local_now
 from jarvis.tools.base import Level, Source, ToolResult, TurnContext
-from jarvis.tools.intent import has_figure, is_recent, needs_data
+from jarvis.tools.intent import has_figure, is_recent, mentions, needs_data, subject_words
 from jarvis.tools.netguard import (
     BlockedURL,
     GuardedBackend,
@@ -509,9 +509,12 @@ class WebSearchTool:
         ranked = [r["url"] for r in rows if r["url"] in pages]
         spare = {u: pages.pop(u) for u in ranked[self.read_pages :]}
 
+        subjects = subject_words(args.query)
+
         def has(intent: str) -> bool:
-            return any(has_figure(p.text, intent) for p in pages.values()) or any(
-                has_figure(f"{r.get('title', '')}. {r.get('snippet', '')}", intent) for r in rows
+            return any(has_figure(p.text, intent, subjects) for p in pages.values()) or any(
+                has_figure(f"{r.get('title', '')}. {r.get('snippet', '')}", intent, subjects)
+                for r in rows
             )
 
         missing = False
@@ -524,7 +527,14 @@ class WebSearchTool:
                     # results go first among the extra reads (they're data-rich sites).
                     more = await self._site_rows(sites, budget)
                     seen = {r["url"] for r in rows}
-                    rows = [r for r in more if r["url"] not in seen] + rows
+                    # Only site results about the subject (no crypto prices for a PS5).
+                    more = [
+                        r
+                        for r in more
+                        if r["url"] not in seen
+                        and mentions(f"{r.get('title', '')} {r.get('url', '')}", subjects)
+                    ]
+                    rows = more + rows
                     budget -= self._now() - t1
                 if budget > 0:
                     await self._read_more(rows, pages, spare, failed, intent, budget, timing)
@@ -536,7 +546,7 @@ class WebSearchTool:
         # were read, so the total stays about the same.
         read = [r for r in rows if r["url"] in pages][: self.read_pages + self.extra_reads]
         if intent is not None:
-            read.sort(key=lambda r: not has_figure(pages[r["url"]].text, intent))
+            read.sort(key=lambda r: not has_figure(pages[r["url"]].text, intent, subjects))
         rest = [r for r in rows if r not in read]
         shown = read + rest[: max(0, args.max_results - len(read))]
         n_read = len(read)

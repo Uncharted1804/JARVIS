@@ -319,3 +319,38 @@ async def test_the_site_search_is_unused_when_the_figure_is_already_there() -> N
     tool = WebSearchTool(search, reader=reader, read_pages=2, data_domains={"price": ["xe.com"]})
     r = await tool.run(tool.params(query="USD to INR exchange rate"), TurnContext("s"))
     assert "xe.com" not in r.content and "xe.com/usd-inr" not in reader.asked
+
+
+def test_subject_words_drop_the_generic_ones() -> None:
+    from jarvis.tools.intent import subject_words
+
+    assert subject_words("What's the price of Ethereum right now?") == ("ethereum",)
+    assert subject_words("latest India vs Australia cricket match score") == (
+        "india",
+        "australia",
+        "cricket",
+    )
+
+
+def test_a_figure_counts_only_near_a_subject_word() -> None:
+    from jarvis.tools.intent import has_figure
+
+    far = "Ethereum channels ranked. " + "x " * 300 + "Bitcoin is at $94,210."
+    assert has_figure(far, "price") and not has_figure(far, "price", ("ethereum",))
+    assert has_figure("Ethereum trades at $3,120 today.", "price", ("ethereum",))
+    # "/" and "per" no longer make a price
+    assert not has_figure("Open 24/7, 5 per cent off.", "price")
+
+
+async def test_site_results_about_something_else_are_dropped() -> None:
+    rows = [{"title": "PS5 Pro review", "url": "https://s1.test/1", "snippet": "A console."}]
+    cmc = {"title": "BTC to INR", "url": "https://coinmarketcap.com/btc-inr", "snippet": ""}
+    reader = FakeReader(
+        {"https://s1.test/1": "A console.", "https://coinmarketcap.com/btc-inr": "₹8,000,000"}
+    )
+    search = SiteSearch(rows, [cmc])
+    tool = WebSearchTool(
+        search, reader=reader, read_pages=2, data_domains={"price": ["coinmarketcap.com"]}
+    )
+    r = await tool.run(tool.params(query="PlayStation 5 Pro price in India"), TurnContext("s"))
+    assert "coinmarketcap" not in r.content and "gives the figure" in r.content

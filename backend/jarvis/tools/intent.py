@@ -64,7 +64,7 @@ _FIGURE = {
     "weather": re.compile(r"-?\d+(?:\.\d+)?\s*(?:°|º|degrees?\b|deg\b|[CF]\b)", re.I),
     "price": re.compile(
         r"(?:[$€£₹¥]|\b(?:rs\.?|inr|usd|eur|gbp|jpy)\s?)\s?\d|\d[\d,.]*\s*"
-        r"(?:dollars|rupees|euros|pounds|yen|usd|inr|eur|gbp|per\s|/)",
+        r"(?:dollars|rupees|euros|pounds|yen|usd|inr|eur|gbp)\b",
         re.I,
     ),
     "score": re.compile(
@@ -97,9 +97,49 @@ def needs_data(query: str) -> str | None:
     return None
 
 
-def has_figure(text: str, intent: str) -> bool:
-    """Does the text hold the kind of figure that intent asks for?"""
-    return bool(_FIGURE.get(intent, _FIGURE["count"]).search(text))
+# Words that say what kind of figure, or when, but not what it's about.
+_GENERIC = frozenset(
+    """what whats what's when where which who how much many does do did is are was were the
+    a an of in on at for to from and or vs versus me my it its this that these those now
+    right today tonight current currently latest last most recent newest new next live
+    this week month year yesterday tomorrow like about leave leaves left there here
+    please tell show find get check much cost costs price prices rate rates exchange
+    worth value score scores result results match game weather temperature forecast
+    time date schedule timetable departure arrival departs arrives how""".split()
+)
+_WORD = re.compile(r"[a-z][a-z0-9]+")
+NEAR = 200  # characters either side of a figure in which a subject word must appear
+
+
+def subject_words(query: str) -> tuple[str, ...]:
+    """What a needs-data query is about ("ethereum", "pune", "india", "australia"):
+    its words minus the generic ones. Matched as word prefixes ("india" matches
+    "Indian")."""
+    seen: list[str] = []
+    for w in _WORD.findall(query.lower()):
+        if w not in _GENERIC and len(w) > 2 and w not in seen:
+            seen.append(w)
+    return tuple(seen)
+
+
+def has_figure(text: str, intent: str, subjects: tuple[str, ...] = ()) -> bool:
+    """Does the text hold the kind of figure that intent asks for? With subjects, the
+    figure must have one of them within NEAR characters (a page that lists other
+    prices, or other matches' scores, doesn't count)."""
+    pat = _FIGURE.get(intent, _FIGURE["count"])
+    if not subjects:
+        return bool(pat.search(text))
+    near = re.compile(r"\b(?:" + "|".join(re.escape(w) for w in subjects) + ")", re.I)
+    return any(
+        near.search(text, max(0, m.start() - NEAR), m.end() + NEAR) for m in pat.finditer(text)
+    )
+
+
+def mentions(text: str, subjects: tuple[str, ...]) -> bool:
+    """Does the text name any of the subject words (as a word prefix)?"""
+    if not subjects:
+        return True
+    return bool(re.search(r"\b(?:" + "|".join(re.escape(w) for w in subjects) + ")", text, re.I))
 
 
 def is_recent(query: str) -> bool:
