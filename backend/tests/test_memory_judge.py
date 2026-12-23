@@ -119,3 +119,56 @@ async def test_coffee_forget_returns_validated_live_ids(db) -> None:
         coffee.id,
         asha.id,
     }  # nothing is deleted until the user approves
+
+
+# ---- form of address (Phase 3a.1) ---------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("reply", "why"),
+    [
+        (_save("Wants to be called Shaurya"), "replaces_id left null"),
+        (_save("Wants to be called Shaurya", rid=1), "replaces_id named, no shared word"),
+        (_save("Wants to be called Shaurya", kind="fact"), "filed as a fact"),
+        (_save("Prefers Shaurya over sir"), "the message says call me"),
+    ],
+)
+async def test_a_new_form_of_address_replaces_the_old_one(db, reply, why) -> None:
+    j, llm = _judge(db, _save("Likes to be called sir"))
+    sir = (await j.extract("Call me sir.")).saved.memory
+    assert sir.id == 1
+    llm.reply = reply
+    out = await j.extract("Actually, call me Shaurya, not sir.")
+    assert out.decision == "saved", why
+    assert out.saved.memory.kind == "preference" and out.saved.superseded == [sir.id], why
+    live = await j.memory.store.live(("preference",))
+    assert [m.text for m in live] == [reply["text"]], why
+
+
+async def test_address_rule_leaves_other_preferences_and_people_alone(db) -> None:
+    j, llm = _judge(db, _save("Likes to be called sir"))
+    await j.extract("Call me sir.")
+    llm.reply = _save("Prefers Celsius")
+    await j.extract("I prefer Celsius.")
+    llm.reply = _save("Sister is called Asha", kind="person")
+    await j.extract("My sister is called Asha.")
+    llm.reply = _save("Prefers Fahrenheit")  # not about the form of address
+    out = await j.extract("I prefer Fahrenheit now.")
+    assert out.saved.superseded == []
+    texts = {m.text for m in await j.memory.store.live(("preference", "person"))}
+    assert texts == {
+        "Likes to be called sir",
+        "Prefers Celsius",
+        "Prefers Fahrenheit",
+        "Sister is called Asha",
+    }
+
+
+async def test_store_accepts_a_named_address_replacement_without_a_shared_word(db) -> None:
+    store = MemoryStore(db)
+    old = (await store.save("Likes to be called sir", "preference")).memory
+    new = await store.save("Goes by Shaurya", "preference", replaces=(old.id,))
+    assert new.superseded == [old.id]
+    other = (await store.save("Prefers tea", "preference")).memory
+    unrelated = await store.save("Wants to be called boss", "preference", replaces=(other.id,))
+    assert unrelated.superseded == []  # a named id with no shared word, not an address form

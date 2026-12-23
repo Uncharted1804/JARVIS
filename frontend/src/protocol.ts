@@ -63,6 +63,8 @@ export interface LlmHealth {
   reachable: boolean | null;
   model_present: boolean | null;
   credential_present?: boolean;
+  /** Set when Ollama failed to load the model twice in a row; cleared when a chat works. */
+  load_error?: string;
 }
 
 /** GET /health → voice.hotkeys (system-wide keys, Phase 2b). */

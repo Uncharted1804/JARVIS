@@ -365,8 +365,10 @@ def test_closing_the_face_closes_the_mic(make_client, settings) -> None:
     with ws_connect(c) as ws:
         greet(ws)
         _listen_on(ws, sid)
-        _wait(lambda: rec.active)
-    _wait(lambda: not rec.active)
+        assert rec.listening.wait(60)  # an event, not a deadline: returns once it's open
+        assert rec.active
+    # The disconnect cleanup (shielded) has finished when the block exits.
+    assert not rec.active
     assert v.always_on is True  # the switch stays on; it listens again when a Face returns
 
 

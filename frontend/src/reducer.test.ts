@@ -98,6 +98,12 @@ describe("reducer (Ollama, free provider)", () => {
 });
 
 describe("llmBannerFor", () => {
+  it("shows a model-load failure until a chat works again", () => {
+    const failed = "Ollama couldn't load the model on the GPU. Try again; if it keeps happening, restart Ollama.";
+    expect(
+      llmBannerFor({ provider: "ollama", model: "qwen3:8b", reachable: true, model_present: true, load_error: failed }),
+    ).toBe(failed);
+  });
   it("covers Ollama down, model missing, ready, and Claude credential", () => {
     expect(
       llmBannerFor({ provider: "ollama", model: "qwen3:8b", reachable: false, model_present: null }),

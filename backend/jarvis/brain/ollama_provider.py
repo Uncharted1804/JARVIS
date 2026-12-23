@@ -11,8 +11,9 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import re
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
 
 import httpx
@@ -42,6 +43,24 @@ _UNAVAILABLE_MSG = "Ollama isn't running. Start the Ollama app and try again."
 
 # Ollama's done_reason -> the Claude-style stop_reason the Bridge/UI already speak.
 _STOP_REASON = {"stop": "end_turn", "length": "max_tokens"}
+
+
+# Ollama failing to load the model onto the GPU (seen once: "CUDA error: shared object
+# initialization failed"). A chat that fails this way before any token is retried once.
+_LOAD_ERROR = re.compile(
+    r"cuda error|shared object initiali[sz]ation failed|failed to load model|unable to load"
+    r"|error loading model|model failed to load|llama runner process (?:has )?(?:terminated|"
+    r"exited)|runner process (?:has )?(?:terminated|exited)",
+    re.IGNORECASE,
+)
+LOAD_RETRY_S = 2.0
+LOAD_FAILED_BANNER = (
+    "Ollama couldn't load the model on the GPU. Try again; if it keeps happening, restart Ollama."
+)
+
+
+def is_load_error(e: BaseException) -> bool:
+    return isinstance(e, ollama.ResponseError) and bool(_LOAD_ERROR.search(str(e.error)))
 
 
 def model_missing_message(model: str) -> str:
@@ -117,12 +136,19 @@ class OllamaProvider:
         client: ollama.AsyncClient | None = None,
         health_client: ollama.AsyncClient | None = None,
         now: Callable[[], dt.datetime] = local_now,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        audit: Any = None,
     ) -> None:
         self.model = model
         self.system_prompt = system_prompt
         # Style examples: sent after the system prompt on every request, never trimmed.
         self.examples = list(examples or [])
         self._now = now
+        self._sleep = sleep
+        self.audit = audit  # brain.load_retry (counts only); the app sets it
+        # Set when a chat failed to load the model twice; /health shows it as a banner
+        # until a chat works again.
+        self.load_error: str | None = None
         self.base_url = base_url
         self.think = think
         self.num_ctx = num_ctx
@@ -178,16 +204,32 @@ class OllamaProvider:
         """Load the model and pre-fill the system prompt + examples (1 output token), so
         the first real request neither loads the model nor re-reads the fixed prefix.
         Uses the same num_ctx (and tool definitions, which are part of the prompt) as
-        chats: a different num_ctx would reload the model."""
-        await self._client.chat(
-            model=self.model,
-            messages=self._messages([{"role": "user", "content": "Hi"}], tools),
-            tools=tools or None,
-            stream=False,
-            think=self.think,
-            keep_alive=self.keep_alive,
-            options={"num_ctx": self.num_ctx, "num_predict": 1},
-        )
+        chats: a different num_ctx would reload the model. A model-load failure is retried
+        once after LOAD_RETRY_S, as in stream_chat."""
+        for attempt in (1, 2):
+            try:
+                await self._client.chat(
+                    model=self.model,
+                    messages=self._messages([{"role": "user", "content": "Hi"}], tools),
+                    tools=tools or None,
+                    stream=False,
+                    think=self.think,
+                    keep_alive=self.keep_alive,
+                    options={"num_ctx": self.num_ctx, "num_predict": 1},
+                )
+            except Exception as e:
+                if attempt == 2 or not is_load_error(e):
+                    if attempt == 2:
+                        self.load_error = LOAD_FAILED_BANNER
+                        self._audit_retry(ok=False)
+                    raise
+                log.warning("ollama warm-up: the model failed to load; retrying once")
+                await self._sleep(LOAD_RETRY_S)
+                continue
+            if attempt == 2:
+                self._audit_retry(ok=True)
+            self.load_error = None
+            return
 
     async def structured(
         self, system: str, user: str, schema: dict[str, Any], *, num_predict: int = 96
@@ -222,7 +264,19 @@ class OllamaProvider:
             return ProviderHealth(self.name, self.model, reachable=False, model_present=None)
         names = {_with_tag(m.model or m.name or "") for m in listing.models}
         present = _with_tag(self.model) in names
-        return ProviderHealth(self.name, self.model, reachable=True, model_present=present)
+        return ProviderHealth(
+            self.name, self.model, reachable=True, model_present=present, load_error=self.load_error
+        )
+
+    def _audit_retry(self, ok: bool) -> None:
+        if self.audit is not None:
+            self.audit.write(
+                "brain.load_retry",
+                model=self.model,
+                attempts=2,
+                ok=ok,
+                wait_ms=int(LOAD_RETRY_S * 1000),
+            )
 
     async def stream_chat(
         self,
@@ -233,53 +287,76 @@ class OllamaProvider:
         think: bool | None = None,
         context: str | None = None,
     ) -> AsyncIterator[BrainEvent]:
-        stream: AsyncIterator[ollama.ChatResponse] | None = None
         final: ollama.ChatResponse | None = None
         calls: list[ToolCall] = []
-        try:
-            stream = await self._client.chat(
-                model=self.model,
-                messages=self._messages(messages, tools, context),
-                tools=tools or None,
-                stream=True,
-                think=self.think if think is None else think,
-                keep_alive=self.keep_alive,
-                options={"num_ctx": self.num_ctx},
-            )
-            async for part in stream:
-                if cancel.is_set():
+        retried = False
+        while True:
+            stream: AsyncIterator[ollama.ChatResponse] | None = None
+            sent = False  # a token or tool call went out: never retry after that
+            retry = False
+            try:
+                stream = await self._client.chat(
+                    model=self.model,
+                    messages=self._messages(messages, tools, context),
+                    tools=tools or None,
+                    stream=True,
+                    think=self.think if think is None else think,
+                    keep_alive=self.keep_alive,
+                    options={"num_ctx": self.num_ctx},
+                )
+                async for part in stream:
+                    if cancel.is_set():
+                        return
+                    # Thinking arrives in message.thinking (think=true) and is dropped here:
+                    # never shown, spoken or stored.
+                    text = part.message.content if part.message else None
+                    if text:
+                        sent = True
+                        yield TextDelta(text)
+                    for tc in (part.message.tool_calls if part.message else None) or []:
+                        call = ToolCall(
+                            id=f"call_{uuid.uuid4().hex[:12]}",
+                            name=tc.function.name,
+                            arguments=dict(tc.function.arguments or {}),
+                        )
+                        calls.append(call)
+                        sent = True
+                        yield call
+                    if part.done:
+                        final = part
+                        break
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                if is_load_error(e) and not sent and not retried and not cancel.is_set():
+                    retry = True
+                    log.warning("ollama: the model failed to load; retrying once")
+                else:
+                    err = map_exception(e, self.model)
+                    log.warning("ollama request failed: %s (%s)", err.code, type(e).__name__)
+                    if is_load_error(e) and retried:
+                        self.load_error = LOAD_FAILED_BANNER
+                        self._audit_retry(ok=False)
+                    yield err
                     return
-                # Thinking arrives in message.thinking (think=true) and is dropped here:
-                # never shown, spoken or stored.
-                text = part.message.content if part.message else None
-                if text:
-                    yield TextDelta(text)
-                for tc in (part.message.tool_calls if part.message else None) or []:
-                    call = ToolCall(
-                        id=f"call_{uuid.uuid4().hex[:12]}",
-                        name=tc.function.name,
-                        arguments=dict(tc.function.arguments or {}),
-                    )
-                    calls.append(call)
-                    yield call
-                if part.done:
-                    final = part
-                    break
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            err = map_exception(e, self.model)
-            log.warning("ollama request failed: %s (%s)", err.code, type(e).__name__)
-            yield err
-            return
-        finally:
-            # Close the HTTP response now (not at GC) so Ollama stops generating.
-            aclose = getattr(stream, "aclose", None)
-            if aclose is not None:
-                try:
-                    await aclose()
-                except Exception:
-                    log.debug("ollama stream close failed", exc_info=True)
+            finally:
+                # Close the HTTP response now (not at GC) so Ollama stops generating.
+                aclose = getattr(stream, "aclose", None)
+                if aclose is not None:
+                    try:
+                        await aclose()
+                    except Exception:
+                        log.debug("ollama stream close failed", exc_info=True)
+            if not retry:
+                break
+            retried = True
+            await self._sleep(LOAD_RETRY_S)
+            if cancel.is_set():
+                return
+        if retried and final is not None:
+            self._audit_retry(ok=True)
+        if final is not None:
+            self.load_error = None
 
         if final is None:
             if cancel.is_set():

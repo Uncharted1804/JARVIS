@@ -1,11 +1,13 @@
 # Project Status
 
-_Last updated: 2026-12-22_
+_Last updated: 2026-12-23_
 
 ## Current phase
-Phase 4 (persistent memory, ADR-0010) is **in progress** on branch
-`feat/phase4-memory` (pushed, no PR). It moved ahead of 3b because 3b needs hands-on
-testing.
+Phase 3a.1 (search polish, ADR-0009 addendum) is **built** on branch
+`feat/phase3a1-search-polish` (pushed, no PR). It is based on `feat/phase4-memory`,
+because neither PR #6 (3a) nor Phase 4 is in `main` yet.
+- Phase 4 (persistent memory, ADR-0010) is **built** on `feat/phase4-memory` (pushed,
+  no PR). It moved ahead of 3b because 3b needs hands-on testing.
 - The branch was cut from `feat/phase3a-tools-web`, because PR #6 (Phase 3a) isn't
   merged yet: merge PR #6 first, then this branch's PR shows only Phase 4.
 - Phase 3a is **built** on `feat/phase3a-tools-web` (PR #6, not merged).
@@ -117,6 +119,28 @@ testing.
   - 449 backend tests (15 skipped: live), ruff clean; 41 Vitest tests, tsc, lint and
     the build clean.
 
+- Phase 3a.1 (2026-12-23), ADR-0009 addendum, built without owner testing:
+  - Needs-data questions read up to 2 more pages (data-rich sites first, a parallel
+    site-limited search), 3 s extra inside an 8 s cap; "latest" questions use
+    month-limited news, newest first, and an answer with no date gets "That's from a
+    <site> report on <date>."; thin answers become the top source's headline; a
+    spoken filler in voice mode; one retry when Ollama fails to load the model; a new
+    form of address supersedes the old one.
+  - Tool eval, final two runs (42 prompts): decisions 41/42 and 42/42, 0 crashes, 0/15
+    ungrounded, 0 misattributions, median 5.8 / 6.6 s, 0 thin answers; needs-data 5/6
+    and 5/6 by manual read (the misses are accepted known limits); supported-number
+    rate 0/6 and 4/6 (information); recency 5/6 and 5/6 fresh or honest, 0 stale
+    presented as current.
+  - Voice (real Bridge, voice mode), send → first audio on search turns: median 8.97 s
+    without the filler, 1.04 / 0.99 s with the early filler (gate ≤ 1.5 s).
+  - memory_eval twice: all Phase 4 gates, supersede 3/3 both times.
+  - The three timing-flaky tests are event-driven or on a frozen clock; 30/30 each
+    under 16 busy-loop processes (the SSRF test failed 30/30 there before). The mic
+    race behind the other two didn't reproduce under load; a regression test fails
+    without the fix and passes with it.
+  - 536 backend tests (15 skipped: live), ruff clean; 42 Vitest tests, tsc, lint and
+    the build clean.
+
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
   the full-precision model, models fetched only by an explicit, hash-checked script.
@@ -126,25 +150,23 @@ testing.
   taint after web content, deny by default).
 - ADR-0009: ddgs search that reads the top pages itself, the SSRF-guarded fetch, the
   grounding guard, and qwen3:8b with thinking off (the bake-off).
+- ADR-0009 addendum (3a.1): needs-data reads and figure patterns in code, recency
+  sorting and a date clause, the spoken filler (early for search-like questions), the
+  thin-answer fallback, the model-load retry.
 - ADR-0010: memory in SQLite + FTS5 (no embeddings until the live notes exceed the
   recall budget); every live note recalled; saving and forgetting by a focused
   extractor after the reply instead of chat tool calls; reply guards in code.
 
 ## Next step
-Review and merge PR #6 (Phase 3a), then review `feat/phase4-memory` and open its PR.
-Do the spoken pass of the Phase 3a acceptance when you can.
+Review and merge PR #6 (Phase 3a), then review `feat/phase4-memory` and open its PR,
+then `feat/phase3a1-search-polish`. Do the spoken pass of the Phase 3a acceptance when
+you can. After that: try SearXNG (SUGGESTIONS S19), measured on the 12 new tool_eval
+prompts, because the needs-data supported-number rate (0/6 and 4/6) is limited by what
+ddgs returns.
 
-### 3a follow-ups (found during Phase 4)
-- **Pune page-read:** when the snippets lack the numbers the user asked for and no
-  page was read, read the top page before answering. Live, "What's the weather usually
-  like in Pune in January?" answered without temperatures.
-- **"sir" supersede in the eval:** "Actually, call me Shaurya, not sir" misses in
-  every eval run (the extractor saves the new note without `replaces_id`, and the word
-  overlap is too low). It worked live.
-- **Timing-flake tests:** `test_search_reads_through_the_ssrf_guard` (3.3–3.5 s
-  against a 4 s budget), `test_disconnect_while_listening_closes_the_mic` (3 s
-  deadline) and once `test_closing_the_face_closes_the_mic` fail now and then under
-  concurrent load (the first two on `main`'s code too); they pass when run alone. Widen the budgets or make them event-driven.
+The 3a follow-ups found during Phase 4 are closed in 3a.1: the Pune page-read
+(needs-data reads), the "sir" supersede (3/3 in memory_eval) and the three timing-flaky
+tests.
 
 ## Needs from you
 - **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
@@ -166,15 +188,25 @@ Do the spoken pass of the Phase 3a acceptance when you can.
   pass the grounding guard, but:
   - a claim that reuses words from the results while contradicting them gets
     through (the "iPhone 18" answer);
-  - answers can be grounded but stale when the results are old (the Qatar GP as
-    "the last race");
-  - when the guard drops the key sentence the answer can be thin ("I couldn't
-    confirm the rest.").
+  - answers can be grounded but stale when the results are old (a July train
+    cancellation given as current);
+  - it misreads results: a PS5 Pro listing answered as "isn't available in India",
+    a league-phase match winner or "Man Utd Champions League winner Teddy Sheringham"
+    given as the Champions League winner (ADR-0009 addendum, Known limits);
+  - when the guard drops the key sentence the answer can still be odd ("However, keep
+    in mind that schedules can change… I couldn't confirm the rest."); a thin one is
+    replaced by the top source's headline.
+- Needs-data answers get a supported number in 0/6 to 4/6 eval runs: ddgs often
+  returns no source with the figure, and the results change from run to run. The
+  reason to try SearXNG (S19).
+- The early spoken filler can play before an answer that needs no tool ("What time is
+  it?").
 - Some sites refuse `User-Agent: JARVIS/0.1` (Wikipedia, AP, Reuters, Ars
   Technica); `web_search` reads the next result instead. Yahoo search sometimes
   returns 429.
-- Ollama's GPU runner crashed once at model load ("CUDA error: shared object
-  initialization failed"); the retry worked.
+- Ollama's GPU runner sometimes crashes at model load ("CUDA error: shared object
+  initialization failed"; seen again at warm-up in 3a.1). The Bridge now retries once
+  after 2 s and shows a banner if that fails too.
 - Memory (ADR-0010, "Known limits"): answers about you can add details that were
   never saved (job descriptions, adjectives); the personal guard only checks names,
   places, numbers and dates. `memory.db` isn't encrypted at rest (SUGGESTIONS S20).
@@ -199,3 +231,5 @@ Do the spoken pass of the Phase 3a acceptance when you can.
   and #5).
 - `feat/phase3a-tools-web` is pushed (2026-12-18), PR #6 open, not merged.
 - `feat/phase4-memory` is pushed (2026-12-22), with no PR.
+- `feat/phase3a1-search-polish` is pushed (2026-12-23), with no PR; based on
+  `feat/phase4-memory`.

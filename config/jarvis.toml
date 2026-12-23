@@ -47,6 +47,20 @@ read_pages = 2              # web_search reads the top results itself; falls thr
 read_chars = 2500           # text kept per page read that way
 read_budget_s = 4           # time for those reads; they start as soon as results arrive
 read_skip_domains = ["msn.com"]  # sites a plain fetch can't read: listed, never read
+# Questions after a figure (weather, price, score, a time): if no page or snippet has
+# one, read up to extra_reads more results, these domains first, within extra_budget_s
+# and with the whole search under step_cap_s. These sites are also searched in parallel
+# for such questions; listed are ones a plain fetch (User-Agent JARVIS/0.1) can read.
+extra_reads = 2
+extra_budget_s = 3
+step_cap_s = 8
+recent_days = 30            # "latest ..." questions: news from the last month, newest first
+
+[tools.web.data_domains]
+weather = ["holiday-weather.com", "accuweather.com"]
+price = ["xe.com", "coinmarketcap.com"]
+score = ["espn.in", "espn.com", "bbc.com"]
+time = ["railyatri.in"]
 
 [memory]
 # Sessions and long-term memory in %LOCALAPPDATA%\JARVIS\memory.db (ADR-0010).
@@ -76,6 +90,9 @@ input_device = ""           # name substring from `uv run python -m sounddevice`
 output_device = ""
 warmup = true               # load STT + TTS in the background at startup
 models_dir = "models"
+search_filler = true        # say "One sec." (etc.) while a web search runs and nothing's been said yet
+filler_delay_ms = 300       # ...this long after the search starts, and
+filler_min_step_ms = 700    # ...never sooner than this after your message; a quick search gets none
 
 [voice.stt]
 model = "small"             # base | small | medium (faster-whisper, CTranslate2)

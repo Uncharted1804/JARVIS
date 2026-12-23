@@ -11,6 +11,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 
+import anyio
 from fastapi import Depends, FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError
@@ -43,6 +44,7 @@ from jarvis.sessions import Session, SessionStore
 from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
+from jarvis.tools.intent import search_intent
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
 from jarvis.voice.manager import VoiceManager, build_voice
@@ -151,6 +153,8 @@ def create_app(
         provider = make_provider(settings)
     paid = provider.paid  # cost meter + daily cap only for a paid provider (ADR-0005)
     audit = AuditLog(settings.audit.dir, log_content=settings.audit.log_content)
+    if getattr(provider, "name", "") == "ollama" and hasattr(provider, "audit"):
+        provider.audit = audit  # brain.load_retry (counts only)
     # Sessions and memories on disk (ADR-0010); off: in-memory sessions, no memory.
     mcfg = settings.memory
     db = Database(mcfg.resolved_db_path()) if mcfg.enabled else None
@@ -409,7 +413,10 @@ def create_app(
             conn.closed = True
             conns.discard(conn)
             conn.deny_pending()  # an open approval request on a closed socket = deny
-            await voice.disconnect(conn)  # closes the mic if it was listening for us
+            # Shielded: if the server cancels this handler (shutdown, a test client closing)
+            # while the cleanup awaits, the mic must still be closed.
+            with anyio.CancelScope(shield=True):
+                await voice.disconnect(conn)  # closes the mic if it was listening for us
             for t in conn.tasks:
                 if not t.done():
                     t.cancel()
@@ -518,11 +525,36 @@ def create_app(
         conn: _Connection, s: Session, text: str, mark: float | None, hands_free: bool = False
     ) -> None:
         sid = s.id
+        received = time.monotonic()
         parts: list[str] = []
         finished = False
         # Voice mode: speak the reply as it streams (sentence by sentence).
         speak = (conn.voice_mode == "voice" or hands_free) and voice.enabled
         speaking = False
+        # Search filler ("One sec."): a task waiting to speak while a web tool runs.
+        filler: asyncio.Task[None] | None = None
+        filler_fired = False
+        filler_used = False
+
+        async def _filler(early: bool = False) -> None:
+            nonlocal speaking, filler_fired
+            vc = voice.cfg
+            if early:  # a search-like question: filler_delay_ms after the turn ends
+                wait = received + vc.filler_delay_ms / 1000 - time.monotonic()
+            else:  # a web tool started: filler_delay_ms later, not within min_step_ms
+                wait = max(
+                    vc.filler_delay_ms / 1000,
+                    received + vc.filler_min_step_ms / 1000 - time.monotonic(),
+                )
+            await asyncio.sleep(max(0.0, wait))
+            if parts:
+                return
+            filler_fired = True
+            if not speaking:
+                speaking = await voice.speak_begin(conn, conn.send, sid, mark)
+            if speaking and voice.speaker.owner is conn:
+                await voice.speak_filler(voice.next_filler())
+
         store.add_user(s, text)
         audit.write(
             "chat.request",
@@ -608,9 +640,22 @@ def create_app(
             secret=memory is not None and is_secret_request(text),
         )
         gen = agent.run(list(s.messages), ctx)
+        if speak and voice.filler_ready and search_intent(text):
+            # Before the model's tool decision (which takes 1-3 s): one filler per turn.
+            filler_used = True
+            filler = asyncio.create_task(_filler(early=True))
         try:
             async for ev in gen:
                 if isinstance(ev, ToolStarted):
+                    if (
+                        speak
+                        and not parts
+                        and not filler_used
+                        and ev.name in ("web_search", "web_fetch")
+                        and voice.filler_ready
+                    ):
+                        filler_used = True
+                        filler = asyncio.create_task(_filler())
                     await conn.send(
                         {
                             "type": "tool_started",
@@ -623,6 +668,8 @@ def create_app(
                     await conn.send({"type": "state", "state": "executing", "session_id": sid})
                     continue
                 if isinstance(ev, ToolFinished):
+                    if filler is not None and not filler_fired:
+                        filler.cancel()  # the tool finished first: no filler
                     await conn.send(
                         {
                             "type": "tool_finished",
@@ -640,7 +687,11 @@ def create_app(
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
-                        if speak:
+                        if filler is not None and not filler_fired:
+                            filler.cancel()  # the reply came first: no filler
+                        if filler is not None and filler_fired:
+                            await asyncio.wait({filler})  # let it finish queueing its audio
+                        if speak and not speaking:
                             speaking = await voice.speak_begin(conn, conn.send, sid, mark)
                     parts.append(ev.text)
                     await conn.send({"type": "chat.delta", "session_id": sid, "text": ev.text})
@@ -673,6 +724,8 @@ def create_app(
                             dropped_count=g.dropped,
                             hold_ms=g.hold_ms,
                             retry_ms=g.retry_ms if g.retry else None,
+                            thin=g.thin,  # None, "replaced" or "sourced"
+                            dated=g.dated,  # a "latest" answer got its source's date
                         )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
@@ -706,6 +759,8 @@ def create_app(
         except asyncio.CancelledError:
             pass
         finally:
+            if filler is not None and not filler.done():
+                filler.cancel()
             # Close the provider stream now (not at GC) so generation stops promptly.
             with contextlib.suppress(Exception):
                 await gen.aclose()  # type: ignore[attr-defined]

@@ -3,6 +3,13 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 3a.1 search polish (ADR-0009 addendum):
+  - Needs-data questions (weather, prices and rates, scores, clock times, counts; a keyword classifier in `tools/intent.py`): when no page, title or snippet holds that kind of figure near a subject word of the question, `web_search` reads up to 2 more results (3 s, inside an 8 s cap), data-rich sites first. A web search limited to those sites (`tools.web.data_domains`) runs in parallel; its results are used only when the figure is missing, only if they name the subject, and shown only if their page was read. The results say when the figure is still missing.
+  - "Latest" questions: ddgs news limited to the last month, results newest first, older than 30 days dropped when 2 newer exist, each source with its date (a read page's own date when the result has none). An answer that gives no date ends with "That's from a <site> report on <date>." (`tool.grounding dated`).
+  - Spoken filler in voice replies ("Let me check.", "One sec.", "Looking that up.", "Give me a moment."), cached at startup, one per turn: for a search-like question 300 ms after the turn if no reply text has come (before the model's tool decision); otherwise 300 ms after a web tool starts, never within 700 ms of the message; `voice.search_filler`. Search turns: first audio median 8.97 s → ~1.0 s.
+  - Thin web answers (under 8 content words) become "The latest I found is from <site> on <date>: <headline>. I couldn't confirm more than that." (headline and date only); a thin answer with a verified figure gets "That's from <site> on <date>." instead.
+  - A chat or warm-up that fails to load the model (CUDA initialisation) is retried once after 2 s, never mid-stream; a second failure sets a `/health` `load_error` banner. Audited as `brain.load_retry`.
+  - `scripts/tool_eval.py`: 6 needs-data and 6 recency prompts and their gates (needs-data: a supported number or a plain "couldn't find it", 0 invented; the supported-number rate is reported).
 - Phase 4 persistent memory (ADR-0010):
   - `memory.db` (SQLite, WAL, foreign keys, `PRAGMA user_version` migrations) in `%LOCALAPPDATA%\JARVIS`; FTS5 with a LIKE fallback; every query on one worker thread.
   - Sessions and messages survive a restart; rename (`PATCH /api/sessions/{id}`), stored transcripts (`GET /api/sessions/{id}/messages`); deleting a chat keeps its episode; `memory.history_days` retention.
@@ -105,6 +112,9 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 - Persona: a conversational system prompt (short, spoken-style, honest about having no tools), the owner's name from `persona.user_name`, and six style examples in `config/persona_examples.toml` sent before every chat (never trimmed; old turns are trimmed to fit `num_ctx`).
 - Voice latency: release to first audio ~1.5 s → ~0.95 s (LLM warm-up with a pre-filled prompt, GPU kept clocked up while listening, Whisper without timestamps, shorter first spoken chunk); speech speed 1.15; per-reply timing in `voice.spoken`.
 ### Fixed
+- A new form of address ("call me Shaurya, not sir") now replaces the old one: the two notes share no content word ("call" is a stopword), so the store refused the replacement, and the extractor often left `replaces_id` empty.
+- The WebSocket disconnect cleanup is shielded from cancellation, so the mic is always closed; the three timing-sensitive tests are event-driven or on a frozen clock (30/30 each under full CPU load).
+- `scripts/tool_eval.py` stopped since Phase 4 on `memory_search` (no memory in the eval); its needs-data scoring no longer reads dates as the figure or as invented numbers.
 - Phase 3a live acceptance:
   - "open youtube.com" reached the approval card only after two fixes: a prompt line (a website isn't an app) and accepting a bare domain.
   - After a denial, qwen3:8b claimed YouTube was open; the turn now ends with "Okay, I've left it."

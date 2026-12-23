@@ -829,7 +829,9 @@ async def test_search_reads_through_the_ssrf_guard(server) -> None:
         {"title": "news", "url": f"http://news.test:{server}/page", "snippet": "x"},
         {"title": "plain", "url": f"http://news.test:{server}/plain", "snippet": "x"},
     ]
-    tool = WebSearchTool(FakeSearch(rows), reader=_fetch_tool(), read_pages=2)
+    # A frozen clock: the read budget never runs out, so a slow page read under load
+    # (real HTTP and text extraction) ends the reads, not the wall clock.
+    tool = WebSearchTool(FakeSearch(rows), reader=_fetch_tool(), read_pages=2, clock=lambda: 0.0)
     r = await tool.run(tool.params(query="q"), TurnContext("s"))
     assert [s.url for s in r.sources][:2] == [rows[2]["url"], rows[3]["url"]]
     assert "Spice harvest" in r.content and r.content.count("Page text:") == 2
@@ -843,7 +845,7 @@ def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
     tools = {t.name: t for t in build_tools(ToolsConfig())}
     search = tools["web_search"]
     assert search.reader is tools["web_fetch"] and search.read_pages == 2
-    assert search.timeout_s == 5 + 2 + 4 + 1  # search + margin + reads + margin
+    assert search.timeout_s == 5 + 2 + 4 + 1 + 3  # search, margin, reads, margin, extra reads
 
 
 # ---- broken promises ---------------------------------------------------------------------
