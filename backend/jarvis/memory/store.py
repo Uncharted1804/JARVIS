@@ -53,6 +53,22 @@ def overlap(a: str, b: str) -> float:
     return len(x & y) / len(x | y) if x and y else 0.0
 
 
+# A note about how the user wants to be addressed ("Wants to be called Shaurya", "Likes
+# to be called sir", "Goes by Sam"). Two such notes share no content word ("call" is a
+# stopword), yet the newer one replaces the older (ADR-0010 addendum).
+ADDRESS_NOTE = re.compile(
+    r"^\s*(?:(?:likes|wants|prefers|asks|asked|would like|wishes|doesn['\u2019]t want|"
+    r"does not want|no longer wants)\s+(?:to\s+)?(?:be\s+)?(?:called|addressed(?:\s+as)?|"
+    r"known\s+as|referred\s+to\s+as)|goes\s+by|prefers\s+the\s+name|"
+    r"(?:call|address)\s+(?:them|him|her)\b)",
+    re.IGNORECASE,
+)
+
+
+def is_address_note(text: str) -> bool:
+    return bool(ADDRESS_NOTE.search(text))
+
+
 def _fts_query(text: str) -> str | None:
     words = sorted(content_words(text))
     if not words:
@@ -179,7 +195,10 @@ class MemoryStore:
                     m is not None
                     and m.kind == kind
                     and m.superseded_by is None
-                    and overlap(m.text, text) > 0
+                    and (
+                        overlap(m.text, text) > 0
+                        or (is_address_note(m.text) and is_address_note(text))
+                    )
                 ):
                     old.add(m.id)
             cur = con.execute(

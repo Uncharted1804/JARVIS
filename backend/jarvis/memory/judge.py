@@ -21,7 +21,7 @@ from typing import Any, Protocol
 
 from jarvis.memory.secrets import secret_reason
 from jarvis.memory.service import MemoryService, Refused
-from jarvis.memory.store import SAVE_KINDS, Memory, Saved, overlap
+from jarvis.memory.store import SAVE_KINDS, Memory, Saved, is_address_note, overlap
 
 
 class StructuredLLM(Protocol):
@@ -72,6 +72,11 @@ REMEMBER_RE = re.compile(
     re.IGNORECASE,
 )
 FORGET_MAX = 10
+# The user changing how they want to be addressed ("call me Shaurya, not sir").
+ADDRESS_ASK = re.compile(
+    r"\b(?:call me|address me as|don['\u2019]t call me|stop calling me|i go by|refer to me as)\b",
+    re.IGNORECASE,
+)
 
 # "me" alone is left out: "tell me a joke" is not about the user.
 _FIRST_PERSON = re.compile(r"\b(?:i|i['\u2019](?:m|ve|d)|my|mine|myself)\b", re.I)
@@ -175,9 +180,24 @@ class MemoryJudge:
         kind = r.get("kind")
         if not r.get("save") or len(text) < 2 or kind not in SAVE_KINDS:
             return done("none")
+        # A form of address is a preference, and a new one replaces the old ones: the
+        # extractor sometimes leaves replaces_id null or files it as a fact.
+        address = is_address_note(text) or (
+            bool(ADDRESS_ASK.search(message)) and kind == "preference"
+        )
+        if address and is_address_note(text):
+            kind = "preference"
         rid = r.get("replaces_id")
         # replaces_id counts only for an existing, live memory of the same kind.
-        replaces = (rid,) if isinstance(rid, int) and rid in live and live[rid].kind == kind else ()
+        replaces: tuple[int, ...] = (
+            (rid,) if isinstance(rid, int) and rid in live and live[rid].kind == kind else ()
+        )
+        if address:
+            replaces += tuple(
+                m.id
+                for m in notes
+                if m.kind == "preference" and is_address_note(m.text) and m.id not in replaces
+            )
         if not replaces and any(m.kind == kind and overlap(m.text, text) >= 0.8 for m in notes):
             return done("duplicate")
         try:
