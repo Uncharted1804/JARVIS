@@ -1,0 +1,110 @@
+"""Cheap query classifiers for web_search (no model call; ADR-0009 addendum).
+
+- needs_data: the query asks for a figure (a temperature, price, rate, score, date or
+  time). If no page read or snippet has one, web_search reads more pages.
+- is_recent: the query asks for the latest or most recent something. Then the news search
+  is limited to the last month and the results are sorted newest first.
+"""
+
+from __future__ import annotations
+
+import re
+
+# intent -> words that mark it (whole words, case ignored). Checked in this order.
+_DATA_WORDS: dict[str, tuple[str, ...]] = {
+    "weather": (
+        "weather",
+        "temperature",
+        "temperatures",
+        "forecast",
+        "climate",
+        "rain",
+        "humidity",
+        "degrees",
+    ),
+    "price": (
+        "price",
+        "prices",
+        "cost",
+        "costs",
+        "rate",
+        "rates",
+        "exchange",
+        "worth",
+        "how much",
+        "fare",
+        "fares",
+        "stock",
+        "share price",
+        "market cap",
+    ),
+    "score": ("score", "scores", "scoreline", "result", "results", "won by", "standings"),
+    "time": (
+        "when",
+        "what time",
+        "date",
+        "schedule",
+        "timetable",
+        "departure",
+        "arrival",
+        "departs",
+        "arrives",
+        "flight",
+        "train",
+    ),
+    "count": ("how many", "number of", "population"),
+}
+_DATA_RE = {
+    intent: re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")\b", re.I)
+    for intent, words in _DATA_WORDS.items()
+}
+
+# What counts as "the figure" for each intent, in a page or snippet.
+_FIGURE = {
+    "weather": re.compile(r"-?\d+(?:\.\d+)?\s*(?:°|º|degrees?\b|deg\b|[CF]\b)", re.I),
+    "price": re.compile(
+        r"(?:[$€£₹¥]|\b(?:rs\.?|inr|usd|eur|gbp|jpy)\s?)\s?\d|\d[\d,.]*\s*"
+        r"(?:dollars|rupees|euros|pounds|yen|usd|inr|eur|gbp|per\s|/)",
+        re.I,
+    ),
+    "score": re.compile(
+        r"\b\d{1,3}\s?[-\u2013/]\s?\d{1,3}\b|\b\d+\s+(?:runs|wickets|goals|points)\b"
+    ),
+    "time": re.compile(
+        r"\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm)\b|\b\d{4}-\d{2}-\d{2}\b"
+        r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
+        r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b",
+        re.I,
+    ),
+    "count": re.compile(r"\d"),
+}
+
+_RECENT = re.compile(
+    r"\b(?:latest|most recent|last|newest|today|tonight|this week|yesterday|current|"
+    r"currently|right now|this month|recent|just released)\b",
+    re.I,
+)
+_WHO_WON_OR_SCORE = re.compile(r"\b(?:who won|winner|score|scores|result)\b", re.I)
+_YEAR = re.compile(r"\b(?:19|20)\d{2}\b")
+
+
+def needs_data(query: str) -> str | None:
+    """The kind of figure the query asks for (weather, price, score, time, count), or
+    None."""
+    for intent, pat in _DATA_RE.items():
+        if pat.search(query):
+            return intent
+    return None
+
+
+def has_figure(text: str, intent: str) -> bool:
+    """Does the text hold the kind of figure that intent asks for?"""
+    return bool(_FIGURE.get(intent, _FIGURE["count"]).search(text))
+
+
+def is_recent(query: str) -> bool:
+    """Recency intent: latest, most recent, today, this week...; or "who won" / "score"
+    without a year."""
+    if _RECENT.search(query):
+        return True
+    return bool(_WHO_WON_OR_SCORE.search(query) and not _YEAR.search(query))

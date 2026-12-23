@@ -843,7 +843,7 @@ def test_factory_wires_the_fetch_tool_as_the_search_reader() -> None:
     tools = {t.name: t for t in build_tools(ToolsConfig())}
     search = tools["web_search"]
     assert search.reader is tools["web_fetch"] and search.read_pages == 2
-    assert search.timeout_s == 5 + 2 + 4 + 1  # search + margin + reads + margin
+    assert search.timeout_s == 5 + 2 + 4 + 1 + 3  # search, margin, reads, margin, extra reads
 
 
 # ---- broken promises ---------------------------------------------------------------------

@@ -226,6 +226,24 @@ class WebToolsConfig(BaseModel):
     # Sites whose pages give no readable text to a plain fetch (domain or its subdomains):
     # listed as snippets, never read.
     read_skip_domains: list[str] = Field(default_factory=lambda: ["msn.com"])
+    # Needs-data queries (a temperature, price, score, date or time): when no page read
+    # and no snippet holds that kind of figure, read up to extra_reads more results within
+    # extra_budget_s, as long as the whole search stays under step_cap_s. Results on
+    # data_domains for that kind of query are read first.
+    extra_reads: int = Field(default=2, ge=0, le=4)
+    extra_budget_s: float = Field(default=3.0, gt=0, le=30)
+    step_cap_s: float = Field(default=8.0, gt=0, le=60)
+    data_domains: dict[str, list[str]] = Field(
+        default_factory=lambda: {
+            "weather": ["weather.com", "accuweather.com", "timeanddate.com", "climate-data.org"],
+            "price": ["xe.com", "x-rates.com", "coindesk.com", "coinmarketcap.com"],
+            "score": ["espncricinfo.com", "espn.com", "bbc.com", "cricbuzz.com"],
+            "time": ["timeanddate.com", "flightaware.com", "indianrail.gov.in"],
+        }
+    )
+    # "Latest" queries: news from the last month, newest first; results older than this
+    # are dropped when at least 2 newer ones exist.
+    recent_days: int = Field(default=30, ge=1, le=365)
 
     @field_validator("read_skip_domains")
     @classmethod
@@ -233,6 +251,15 @@ class WebToolsConfig(BaseModel):
         out = [d.strip().lower().removeprefix("www.") for d in v]
         if any(not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d) for d in out):
             raise ValueError("tools.web.read_skip_domains must be plain domains like msn.com")
+        return out
+
+    @field_validator("data_domains")
+    @classmethod
+    def _data_domains(cls, v: dict[str, list[str]]) -> dict[str, list[str]]:
+        out = {k: [d.strip().lower().removeprefix("www.") for d in ds] for k, ds in v.items()}
+        for ds in out.values():
+            if any(not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", d) for d in ds):
+                raise ValueError("tools.web.data_domains must list plain domains like xe.com")
         return out
 
 
