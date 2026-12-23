@@ -957,6 +957,50 @@ async def test_live_the_real_filesystem_server(box: Path, tmp_path: Path) -> Non
         await m.close()
 
 
+@pytest.mark.live
+@pytest.mark.skipif(not ENTRY.exists(), reason="run scripts\\install-mcp.ps1 first")
+async def test_live_search_files_finds_nested_names(box: Path, tmp_path: Path) -> None:
+    (box / "recipes").mkdir()
+    (box / "recipes" / "pasta.txt").write_text("Boil water.", encoding="utf-8")
+    (box / "recipes" / "Pasta-Bake.md").write_text("Oven.", encoding="utf-8")
+    (box / "budget.csv").write_text("a,b", encoding="utf-8")
+    (box / "recipes" / "old.csv").write_text("a,b", encoding="utf-8")
+    (box / "soup.txt").write_text("pasta is mentioned inside", encoding="utf-8")
+    cfg = load_mcp_config(REPO / "config" / "mcp.toml", overrides={})
+    files = cfg.servers["files"].model_copy(update={"sandbox": str(box)})
+    m = McpManager(McpConfig(servers={"files": files}), log_dir=tmp_path / "logs")
+    toolset = McpToolset(m)
+    try:
+        tools = {t.remote: t for t in await toolset.for_turn(["read"])}
+        search = tools["search_files"]
+
+        async def found(pattern: str) -> str:
+            args, _ = search.guard(search.params.model_validate({"path": ".", "pattern": pattern}))
+            r = await search.run(args, TurnContext("s"))
+            assert not r.error, r.content
+            return r.content
+
+        out = await found("pasta")
+        assert "pasta.txt" in out and "Pasta-Bake.md" in out  # nested, any case
+        assert "soup.txt" not in out  # names, not contents ...
+        assert "not what's inside" in out  # ... and the result says so
+        csv = await found("*.csv")
+        assert "budget.csv" in csv and "old.csv" in csv
+        assert "pasta.txt" in await found("recipes/*.txt")  # a path pattern as written
+    finally:
+        await m.close()
+
+
+def test_name_patterns() -> None:
+    from jarvis.mcp.bridge import name_pattern
+
+    assert name_pattern("pasta") == "**/*[pP][aA][sS][tT][aA]*"
+    assert name_pattern("*.csv") == "**/*.csv"
+    assert name_pattern("**/*.csv") == "**/*.csv"
+    assert name_pattern("recipes/*.txt") == "recipes/*.txt"
+    assert name_pattern("recipes\\*.txt") == "recipes/*.txt"
+
+
 @pytest.mark.parametrize(
     ("text", "groups"),
     [

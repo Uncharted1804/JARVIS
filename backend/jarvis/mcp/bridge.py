@@ -94,6 +94,34 @@ def make_params(schema: dict[str, Any], name: str) -> type[BaseModel]:
     return McpArgs
 
 
+_GLOB = re.compile(r"[*?\[\]{}]")
+
+# search_files matches names only (server-filesystem 2.5.0: a case-sensitive minimatch
+# glob against each entry's path relative to the search folder). The result says so, so
+# JARVIS doesn't say no file mentions something when no file NAME matched.
+NAMES_ONLY_NOTE = (
+    "(search_files matched file and folder names against {pattern!r}, not what's inside "
+    "the files. If nothing matched, say no file name matched; don't say no file mentions "
+    "it. Read a likely file to check its contents.)"
+)
+
+
+def name_pattern(pattern: str) -> str:
+    """The pattern a search_files call means. The server reads it as a glob against the
+    whole relative path, so a bare word ("pasta") matches only an entry named exactly
+    that at the top, and "*.csv" only the top folder. A bare word becomes "name contains
+    it, at any depth, any case"; a pattern with no folder part is matched at any depth."""
+    p = pattern.strip().replace("\\", "/")
+    if not p:
+        return pattern
+    if not _GLOB.search(p) and "/" not in p:
+        letters = "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in p)
+        return f"**/*{letters}*"
+    if "/" not in p and not p.startswith("**"):
+        return f"**/{p}"
+    return p
+
+
 def flatten(result: Any, limit: int) -> str:
     """CallToolResult content as text for the model: text as is, other blocks as a note."""
     parts: list[str] = []
@@ -166,6 +194,9 @@ class McpTool:
         show on the approval card (sandbox-relative)."""
         box = self.cfg.resolved_sandbox()
         data = args.model_dump()
+        if self.remote == "search_files" and isinstance(data.get("pattern"), str):
+            data["pattern"] = name_pattern(data["pattern"])
+            args = self.params.model_validate(data)
         if box is None:
             return args, data
         sent, shown = dict(data), dict(data)
@@ -217,6 +248,9 @@ class McpTool:
                 summary,
             )
         text = flatten(result, self.cfg.max_result_chars)
+        if self.remote == "search_files":
+            pattern = args.model_dump().get("pattern", "")
+            text = f"{text}\n{NAMES_ONLY_NOTE.format(pattern=pattern)}"
         source = f"mcp:{self.server}/{self.remote}"
         if getattr(result, "is_error", False):
             return ToolResult(
