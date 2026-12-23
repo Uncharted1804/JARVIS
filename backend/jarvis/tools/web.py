@@ -254,6 +254,8 @@ class WebSearchTool:
     )
     params: ClassVar[type[BaseModel]] = SearchArgs
     level: ClassVar[Level] = Level.L1
+    # The query leaves the laptop: L2 once file contents are in the conversation.
+    level_when_private: ClassVar[Level] = Level.L2
     network: ClassVar[str] = "public search engines via ddgs; the top result pages (SSRF-guarded)"
     data_sent: ClassVar[str] = (
         "the search query; GET requests for the top result pages, User-Agent JARVIS/0.1, no cookies"
@@ -639,6 +641,14 @@ class WebFetchTool:
     )
     params: ClassVar[type[BaseModel]] = FetchArgs
     level: ClassVar[Level] = Level.L1
+    # The URL leaves the laptop: L2 once file contents are in the conversation, unless
+    # it is exactly a URL the user typed in this message.
+    level_when_private: ClassVar[Level] = Level.L2
+
+    @staticmethod
+    def private_exempt(args: dict[str, Any], ctx: TurnContext) -> bool:
+        return str(args.get("url", "")) in ctx.user_urls
+
     network: ClassVar[str] = "the requested public web page (SSRF-guarded)"
     data_sent: ClassVar[str] = "a GET request for the URL, User-Agent JARVIS/0.1, no cookies"
 
@@ -807,6 +817,8 @@ class OpenUrlTool:
     )
     params: ClassVar[type[BaseModel]] = OpenUrlArgs
     level: ClassVar[Level] = Level.L2
+    # Already L2; with file contents in the conversation its card says so too.
+    level_when_private: ClassVar[Level] = Level.L2
     network: ClassVar[str] = "the browser opens the URL"
     data_sent: ClassVar[str] = "whatever the browser sends to that site"
     timeout_s = 10.0

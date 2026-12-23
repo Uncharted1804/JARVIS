@@ -405,6 +405,42 @@ one InputStream ──► wake thread: 80 ms int16 frames ──► openWakeWord
 - The Memory panel (Face) is the user's view of all of it: search, kind filter, add,
   edit, pin, delete, export, pause.
 
+## 7c. MCP servers and integrations (Phase 5a as built, ADR-0011)
+
+```
+ user turn ──► plan_turn (tools/turn.py, code only, < 2 ms)
+                 │ unconnected integration ("check my Gmail")? → no tools + a fixed note;
+                 │     reply held, claims dropped, missing parts added in code
+                 │ file_intent? → built-ins + MCP group tools (≤ tools.max_exposed = 12),
+                 │     a note that paths are relative to the sandbox
+                 │ else → built-ins only (MCP untouched)
+                 ▼
+ Agent ── ToolCall(mcp_files_read_text_file) ──► executor
+     validate (server's JSON schema) → path guard (sandbox, before approval)
+       → permission engine (level from config/mcp.toml) → McpManager.call
+                                                            │ stdio, one session
+                                                            ▼
+               node …\server-filesystem\dist\index.js <sandbox>  (Job Object child,
+               env allowlist, cwd = sandbox, stderr → logs\mcp-files.log)
+     ◄── text, capped at 8000 chars, untrusted (taints the turn)
+```
+
+- `jarvis/mcp/config.py`: loads `config/mcp.toml` and refuses secrets. Unlisted
+  tools are hidden. `capabilities.json` holds the panel's on/off overrides.
+- `jarvis/mcp/manager.py`: lazy start, health ping, restart backoff (3 in 5 min, then
+  `failed`), env allowlist, rotating stderr log, clean close.
+- `jarvis/mcp/bridge.py`: `McpTool` (name, sanitised description, schema, guard,
+  flattening) and `McpToolset` (per-turn groups, the registry view).
+- `jarvis/mcp/pathguard.py`: resolves a path and keeps it inside the sandbox.
+- `jarvis/integrations.py`: the catalog, whole-phrase matching, the note, the claim
+  guard and `complete()`.
+- HTTP:
+  - `GET /capabilities` gains `mcp.servers[]` and `integrations[]`, and each built-in
+    gains `uses_network`;
+  - `POST /capabilities/servers/{name}` `{enabled}` is new.
+- The Face has a Capabilities panel (header button) with a confirmed switch per
+  server.
+
 ## 7b. Computer control (Phase 3, preview)
 
 Prefer structured APIs over GUI scripting, in this order: Python stdlib/

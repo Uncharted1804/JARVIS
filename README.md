@@ -4,9 +4,10 @@ A personal, voice-first AI operating system for a Windows 11 laptop, powered by
 a local LLM (Ollama) with an optional Claude upgrade path. It understands instructions, plans, asks for approval when needed,
 acts through permissioned tools, verifies results, and reports honestly.
 
-> Status: Phases 1 and 2a done (local text chat on Ollama, push-to-talk voice).
-> Phase 2b ("Hey JARVIS", voice barge-in, global hotkeys; ADR-0007) is built and
-> in review. No tools or memory yet.
+> Status: Phases 0–4 and 3a.1 are in `main` (local chat on Ollama, voice with
+> "Hey JARVIS", web tools behind a permission engine, persistent memory). Phase 5a
+> (MCP: files in a sandbox folder, honest replies for unconnected services) is built
+> and in review.
 > See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs

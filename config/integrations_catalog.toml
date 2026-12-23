@@ -1,0 +1,104 @@
+# Integrations JARVIS knows about but may not have (Phase 5a, ADR-0011). When a message
+# matches an entry that isn't connected, JARVIS says plainly it isn't connected and what
+# connecting it would involve: no tool call, nothing made up. An entry is connected when
+# the MCP server named in `server` is configured and switched on in config/mcp.toml.
+#
+# keywords: whole phrases, case ignored ("mail" alone is not a keyword).
+# claims:   regexes for a reply that pretends to have the service's data; such sentences
+#           are dropped and replaced by "<name> isn't connected yet, so I can't see that."
+# setup_url: checked 2026-12-23 (HTTP 200); `url_verified = false` would mark one not
+#           checked.
+
+[integrations.gmail]
+name = "Gmail"
+server = "gmail"
+keywords = ["gmail", "my email", "my emails", "my e-mail", "my inbox", "new emails", "unread emails", "unread email", "check my mail", "any emails", "any new mail", "send an email", "send email", "email to", "reply to the email"]
+can = ["read and search your email", "draft replies for you to send"]
+needs = ["a Google account sign-in (OAuth) with Gmail access", "a Google Cloud project with the Gmail API turned on"]
+setup_url = "https://developers.google.com/workspace/gmail/api/quickstart/python"
+url_verified = true
+levels = { read = "L1", draft = "L2", send = "L3" }
+claims = [
+  '\b\d+\s+(?:new\s+|unread\s+)*(?:e-?mails?|messages)\b',
+  '\byou(?:\Wve| have)\s+(?:got\s+)?(?:a\s+|an\s+|one\s+|some\s+|no\s+|\d+\s+)(?:new\s+|unread\s+)*(?:e-?mails?|messages)\b',
+  '\b(?:your\s+)?inbox\s+(?:has|shows|is)\b',
+  '\b(?:latest|last|newest|top)\s+(?:e-?mail|message)\s+(?:is|was)\s+from\b',
+]
+
+[integrations.calendar]
+name = "Google Calendar"
+server = "calendar"
+keywords = ["google calendar", "my calendar", "my schedule", "my meetings", "my appointments", "on my agenda", "calendar today", "calendar tomorrow"]
+can = ["see your events and free time", "add or move events, with your approval"]
+needs = ["a Google account sign-in (OAuth) with Calendar access", "a Google Cloud project with the Calendar API turned on"]
+setup_url = "https://developers.google.com/workspace/calendar/api/quickstart/python"
+url_verified = true
+levels = { read = "L1", create = "L2", delete = "L3" }
+claims = [
+  '\byou(?:\Wve| have)\s+(?:a\s+|an\s+|one\s+|two\s+|three\s+|no\s+|\d+\s+)?(?:meetings?|events?|appointments?|calls?)\b',
+  '\b(?:meeting|event|appointment|call)\s+(?:at|from)\s+\d{1,2}(?::\d{2})?\s*(?:am|pm)?\b',
+  '\byour\s+(?:calendar|schedule)\s+(?:has|shows|is)\b',
+  '\b(?:next|first)\s+(?:meeting|event|appointment)\s+is\b',
+]
+
+[integrations.drive]
+name = "Google Drive"
+server = "drive"
+keywords = ["google drive", "my drive", "google docs", "google doc", "google sheets", "my google files"]
+can = ["find and read your Drive files", "save files to Drive, with your approval"]
+needs = ["a Google account sign-in (OAuth) with Drive access", "a Google Cloud project with the Drive API turned on"]
+setup_url = "https://developers.google.com/workspace/drive/api/quickstart/python"
+url_verified = true
+levels = { read = "L1", write = "L2", delete = "L3" }
+claims = [
+  '\b(?:your\s+)?drive\s+(?:has|shows|contains)\b',
+  '\byou(?:\Wve| have)\s+\d+\s+(?:files|docs|documents|sheets)\b',
+  '\bi\s+found\s+(?:a\s+|the\s+|\d+\s+)?(?:file|doc|document|sheet)s?\s+(?:called|named|in your drive)\b',
+]
+
+[integrations.github]
+name = "GitHub"
+server = "github"
+keywords = ["github", "my repos", "my repositories", "my pull requests", "my prs", "pull requests", "my github issues"]
+can = ["see your repositories, issues and pull requests", "comment or open issues, with your approval"]
+needs = ["a GitHub fine-grained personal access token, kept in Windows Credential Manager", "the GitHub MCP server installed and pinned"]
+setup_url = "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens"
+url_verified = true
+server_url = "https://github.com/github/github-mcp-server"
+levels = { read = "L1", comment = "L2", merge = "L3" }
+claims = [
+  '\b\d+\s+(?:open\s+|new\s+)*(?:pull\s+requests?|prs?|issues|notifications|repos|repositories)\b',
+  '\byou(?:\Wve| have)\s+(?:a\s+|an\s+|one\s+|no\s+|\d+\s+)(?:open\s+|new\s+)*(?:pull\s+requests?|prs?|issues|notifications)\b',
+  '\byour\s+(?:latest|last)\s+(?:commit|push|pull\s+request)\b',
+]
+
+[integrations.spotify]
+name = "Spotify"
+server = "spotify"
+keywords = ["spotify", "my playlist", "my playlists", "play some music", "play music", "play my", "liked songs", "what's playing"]
+can = ["play, pause and skip music", "see and add to your playlists"]
+needs = ["a Spotify account sign-in (OAuth)", "a Spotify developer app (client ID)", "Spotify Premium for playback control"]
+setup_url = "https://developer.spotify.com/documentation/web-api/tutorials/getting-started"
+url_verified = true
+levels = { read = "L1", play = "L1", playlist_edit = "L2" }
+claims = [
+  '\b(?:now\s+)?playing\b.*\bon\s+spotify\b',
+  '\bi(?:\Wve| have)\s+(?:started|queued|put on|played|paused|skipped)\b',
+  '\b(?:started|queued|playing)\s+(?:your\s+)?(?:playlist|liked songs|music)\b',
+  '\byour\s+(?:playlist|liked songs)\s+(?:has|have|contains)\b',
+]
+
+[integrations.whatsapp]
+name = "WhatsApp"
+server = "whatsapp"
+keywords = ["whatsapp", "whats app"]
+can = ["read and send WhatsApp messages (a business number only)"]
+needs = ["a WhatsApp Business account and a Meta developer app", "personal WhatsApp has no official API (SUGGESTIONS S17)"]
+setup_url = "https://developers.facebook.com/documentation/business-messaging/whatsapp/get-started"
+url_verified = true
+levels = { read = "L1", send = "L2" }
+claims = [
+  '\b\d+\s+(?:new\s+|unread\s+)*(?:whatsapp\s+)?(?:messages|chats)\b',
+  '\byou(?:\Wve| have)\s+(?:a\s+|an\s+|one\s+|no\s+|\d+\s+)(?:new\s+|unread\s+)*(?:whatsapp\s+)?(?:messages?|chats?)\b',
+  '\bi(?:\Wve| have)\s+sent\b',
+]

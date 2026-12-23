@@ -13,6 +13,7 @@ from fastapi.testclient import TestClient
 from jarvis.app import create_app
 from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
 from jarvis.config import AuditConfig, MemoryConfig, Settings, VoiceConfig
+from jarvis.mcp.config import McpConfig
 from jarvis.voice.audio_io import MicUnavailable
 from jarvis.voice.manager import VoiceManager
 from jarvis.voice.stt import STTError, Transcript
@@ -371,6 +372,8 @@ def make_client(settings: Settings):
         voice: VoiceManager | None = None,
         tools: list | None = None,
         memory_tools: bool | None = None,
+        mcp_config=None,
+        catalog=None,
         **overrides,
     ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
@@ -382,6 +385,11 @@ def make_client(settings: Settings):
             voice=voice,
             tools=tools,
             memory_tools=memory_tools,
+            # Tests never start the real MCP servers or read the real catalog.
+            mcp_config=mcp_config if mcp_config is not None else McpConfig(),
+            catalog=catalog if catalog is not None else [],
+            # Never the real %LOCALAPPDATA%\JARVIS\capabilities.json.
+            overrides_file=settings.audit.dir.parent / "capabilities.json",
         )
         c = TestClient(app)
         c.__enter__()

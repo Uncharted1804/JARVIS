@@ -1,0 +1,46 @@
+# MCP servers JARVIS runs as tool providers (ADR-0011). No secrets in this file, ever:
+# a server that needs a token names a Windows Credential Manager entry under
+# [servers.<name>.secret_env] (a literal token here is refused at load).
+# Install the servers first: powershell -ExecutionPolicy Bypass -File scripts\install-mcp.ps1
+# (pinned version, lockfile in config\mcp; JARVIS runs `node <entry>`, never npx).
+
+[servers.files]
+enabled = true
+transport = "stdio"
+package = "@modelcontextprotocol/server-filesystem"
+version = "2.5.0"
+command = "node"   # resolved on PATH at startup
+args = [
+  "%LOCALAPPDATA%\\JARVIS\\mcp\\node\\node_modules\\@modelcontextprotocol\\server-filesystem\\dist\\index.js",
+  "{sandbox}",
+]
+# The one folder it may touch. Every path argument is checked against it before the
+# server sees the call; the server's own check is the second layer.
+sandbox = "%USERPROFILE%\\JARVIS-Files"
+default_level = "L2"   # for a tool below given as "default"
+call_timeout_s = 15
+max_result_chars = 8000
+
+# Allowlist: exact names from the server's tools/list (2.5.0). A tool not listed is hidden
+# from the model (and logged once). Annotations (readOnlyHint ...) are shown in the
+# Capabilities panel but never lower these levels.
+[servers.files.tools]
+list_directory = "L1"
+directory_tree = "L1"
+search_files = "L1"
+get_file_info = "L1"
+read_text_file = "L1"
+write_file = "L2"
+edit_file = "L2"
+append_file = "L2"
+create_directory = "L2"
+move_file = "L2"
+# Hidden: read_file (deprecated), read_media_file, read_multiple_files,
+# list_directory_with_sizes, copy_file,
+# delete_file, delete_directory, list_allowed_directories.
+
+# Which tools a turn gets (the per-turn tool budget, tools.max_exposed): a file question
+# gets "read"; one that also asks to write, create, edit or move gets "write" first.
+[servers.files.groups]
+read = ["list_directory", "read_text_file", "search_files", "directory_tree", "get_file_info"]
+write = ["write_file", "edit_file", "append_file", "create_directory", "move_file", "read_text_file", "list_directory"]

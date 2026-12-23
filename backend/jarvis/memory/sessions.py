@@ -24,6 +24,7 @@ class StoredSession:
     summarized_turns: int
     user_turns: int
     messages: list[dict[str, Any]]
+    private_data: bool = False
 
 
 def _content(raw: str) -> Any:
@@ -77,6 +78,11 @@ class SessionRepo:
             )
         )
 
+    def set_private(self, sid: str) -> None:
+        self.db.submit(
+            lambda c: c.execute("UPDATE sessions SET private_data = 1 WHERE id = ?", (sid,))
+        )
+
     def _messages(self, con: sqlite3.Connection, sid: str, limit: int | None) -> list[dict]:
         sql = "SELECT role, content_json FROM messages WHERE session_id = ? ORDER BY id DESC"
         args: tuple[Any, ...] = (sid,)
@@ -93,6 +99,7 @@ class SessionRepo:
         def go(con: sqlite3.Connection) -> list[StoredSession]:
             rows = con.execute(
                 "SELECT s.id, s.title, s.created_at, s.updated_at, s.summarized_turns,"
+                " s.private_data,"
                 " (SELECT count(*) FROM messages m WHERE m.session_id = s.id"
                 "  AND m.role = 'user') AS user_turns"
                 " FROM sessions s WHERE s.archived = 0 ORDER BY s.created_at"
@@ -106,6 +113,7 @@ class SessionRepo:
                     r["summarized_turns"],
                     r["user_turns"],
                     self._messages(con, r["id"], max_messages),
+                    bool(r["private_data"]),
                 )
                 for r in rows
             ]

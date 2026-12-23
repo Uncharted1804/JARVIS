@@ -162,6 +162,8 @@ export type ServerMessage =
       level: ToolLevel;
       args: Record<string, unknown>;
       after_untrusted: boolean; // requested after web content entered the turn: warn
+      // file contents are in this conversation and this call could send them out: warn
+      private_data?: boolean;
       timeout_s: number;
     }
   // Memory (Phase 4): a save during a turn (shown as a chip with Undo), deletions and
@@ -258,4 +260,66 @@ export function parseServerMessage(raw: string): ServerMessage | null {
   const m = data as { v?: unknown; type?: unknown };
   if (m.v !== 1 || typeof m.type !== "string" || !SERVER_TYPES.has(m.type)) return null;
   return data as ServerMessage;
+}
+
+// ---- capabilities (Phase 5a, GET /capabilities) ---------------------------------------
+
+export type Level = "L1" | "L2" | "L3";
+
+export interface BuiltinTool {
+  name: string;
+  description: string;
+  level: Level;
+  enabled: boolean;
+  network: string;
+  uses_network: boolean;
+  data_sent: string;
+}
+
+export interface McpToolInfo {
+  name: string;
+  jarvis_name: string;
+  level: Level | null; // null: not in the allowlist (hidden from the model)
+  exposed: boolean;
+  annotations: Record<string, unknown>;
+  listed?: boolean; // false: in the config, not seen from the server yet
+}
+
+export type McpStatus = "stopped" | "starting" | "running" | "restarting" | "failed" | "disabled";
+
+export interface McpServerInfo {
+  name: string;
+  status: McpStatus;
+  enabled: boolean;
+  transport: string;
+  package: string;
+  version: string;
+  server_version: string | null;
+  pid: number | null;
+  restarts: number;
+  last_error: string | null;
+  sandbox: string | null;
+  tools: McpToolInfo[];
+}
+
+export interface IntegrationInfo {
+  key: string;
+  name: string;
+  server: string;
+  can: string[];
+  needs: string[];
+  setup_url: string;
+  url_verified: boolean;
+  server_url: string;
+  levels: Record<string, string>;
+  connected: boolean;
+  keywords: string[];
+}
+
+export interface Capabilities {
+  tools: BuiltinTool[];
+  mcp: { servers: McpServerInfo[]; config_error: string | null };
+  integrations: IntegrationInfo[];
+  max_rounds: number;
+  max_exposed: number;
 }

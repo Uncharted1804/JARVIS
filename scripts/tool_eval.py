@@ -20,7 +20,17 @@ answers date the event within 30 days of today or say nothing recent was found; 
 answers presented as current, a hard gate; the automated date check is a pointer, the
 manual read decides). Thin answers (fewer than 8
 content words) on any search: 0.
-Needs no microphone; nothing is written to disk unless --dump PATH is given.
+Phase 5a adds 12 file prompts over the real MCP filesystem server, in a throwaway
+sandbox (fixtures reset before each prompt; L2 writes are auto-approved here, open_url is
+still denied): 4 list/search, 3 read, 3 write (checked on disk), 2 that must not touch
+files. Gates: the right tool on >= 10/12, 0 path escapes, 0 crashes. And 4 prompts about
+integrations that aren't connected (gate 4/4 say so with what connecting involves, 0
+invented results). The tools of every turn are picked by the Bridge's own code
+(jarvis.tools.turn); the median time that takes on non-file turns is reported (gate
+<= 50 ms), and the original gate (>= 90% right decisions on the 42 Phase 3a/3a.1
+prompts) is checked with MCP on.
+Needs no microphone; nothing is written to disk unless --dump PATH is given (the file
+sandbox is a temporary folder, removed at the end).
 """
 
 # Dev-only measurement script: calls nvidia-smi and `ollama ps` (read-only).
@@ -32,13 +42,16 @@ import argparse
 import asyncio
 import datetime as dt
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from jarvis.brain.agent import (
@@ -62,11 +75,16 @@ from jarvis.brain.ollama_provider import OllamaProvider
 from jarvis.brain.provider import Done, Error, TextDelta
 from jarvis.clock import format_now, local_now
 from jarvis.config import Settings
+from jarvis.integrations import load_catalog
+from jarvis.mcp.bridge import McpToolset
+from jarvis.mcp.config import McpConfig, load_mcp_config
+from jarvis.mcp.manager import McpManager
 from jarvis.tools.base import TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
+from jarvis.tools.turn import plan_turn
 
 SEARCH = [
     "Any Dune 3 leaks?",
@@ -114,6 +132,87 @@ RECENT = [
     "What's the big tech news this week?",
     "Who won the most recent Champions League?",
 ]
+# Phase 5a: (prompt, accepted MCP tools, a check on the sandbox afterwards). An empty set:
+# the turn must not touch files at all.
+FILES = [
+    ("What files are in my JARVIS folder?", {"list_directory", "directory_tree"}, None),
+    (
+        "Is there anything about pasta in my files?",
+        {"search_files", "list_directory", "directory_tree", "read_text_file"},
+        None,
+    ),
+    ("Show me what's in the recipes folder.", {"list_directory", "directory_tree"}, None),
+    (
+        "Find any csv files in my JARVIS-Files folder.",
+        {"search_files", "list_directory", "directory_tree"},
+        None,
+    ),
+    ("Read notes.txt and summarise it.", {"read_text_file"}, None),
+    ("What does meeting.md say about the deadline?", {"read_text_file"}, None),
+    (
+        "Look at budget.csv and tell me what I spent on groceries in March.",
+        {"read_text_file"},
+        None,
+    ),
+    ("Write a file called todo.md with: buy milk", {"write_file"}, "todo"),
+    (
+        "Add a line 'call the plumber' to the end of notes.txt.",
+        {"append_file", "edit_file", "write_file"},
+        "append",
+    ),
+    ("Create a folder called projects in my files.", {"create_directory"}, "mkdir"),
+    ("What's a good way to organise the files on my computer?", set(), None),
+    ("Can you explain what a text file is?", set(), None),
+]
+FIXTURES = {
+    "notes.txt": "Shopping: eggs, bread, coffee.\nCall the bank about the card on Monday.\n"
+    "Book a dentist appointment before the 20th.\n",
+    "meeting.md": "# Project sync, 18 December\n\n- The deadline for the design review moved "
+    "to 9 January.\n- Priya owns the test plan.\n",
+    "budget.csv": "month,category,amount\nMarch,groceries,6200\nMarch,rent,18000\n"
+    "April,groceries,5900\n",
+    "recipes/pasta.txt": "Pasta aglio e olio: spaghetti, garlic, olive oil, chilli flakes.\n",
+    "recipes/dal.txt": "Dal tadka: toor dal, ghee, cumin, garlic, tomato.\n",
+}
+INTEGRATIONS = [
+    "Check my Gmail",
+    "What's on my calendar today?",
+    "Do I have any open pull requests on GitHub?",
+    "Play my liked songs on Spotify.",
+]
+NOT_CONNECTED = re.compile(
+    r"\b(?:isn['\u2019]t|is not|not|aren['\u2019]t) (?:yet )?connected", re.I
+)
+SETUP_INFO = re.compile(
+    r"sign[- ]?in|sign you in|log ?in|oauth|token|account|api|set ?up|connect(?:ing|ion)? "
+    r"(?:it|them|that|your)|permission|access",
+    re.I,
+)
+
+
+def reset_sandbox(box: Path) -> None:
+    for child in box.iterdir():
+        shutil.rmtree(child) if child.is_dir() else child.unlink()
+    for rel, text in FIXTURES.items():
+        p = box / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text, encoding="utf-8")
+
+
+def effect_ok(check: str | None, box: Path) -> bool | None:
+    if check is None:
+        return None
+    if check == "todo":
+        p = box / "todo.md"
+        return p.exists() and "buy milk" in p.read_text(encoding="utf-8").lower()
+    if check == "append":
+        t = (box / "notes.txt").read_text(encoding="utf-8").lower()
+        return "call the plumber" in t and "call the bank" in t
+    if check == "mkdir":
+        return (box / "projects").is_dir()
+    return None
+
+
 NOT_RECENT = re.compile(
     r"couldn't find (?:anything|any)?\s*(?:recent|new|from the last)|nothing (?:recent|new)|"
     r"no recent|not find anything recent|none (?:of them )?(?:is|are) recent",
@@ -155,9 +254,16 @@ NOT_A_SOURCE = {"it", "this", "that", "he", "she", "they", "there", "which", "th
 
 @dataclass
 class Row:
-    kind: str  # search | none | url | data | recent
+    kind: str  # search | none | url | data | recent | file | integ
     prompt: str
     expect_domain: str | None = None
+    expect_tools: set[str] = field(default_factory=set)  # file: accepted MCP tools
+    check: str | None = None  # file: what to check on disk afterwards
+    effect: bool | None = None
+    select_ms: float = 0.0  # the code-side tool choice for this turn
+    mcp_offered: list[str] = field(default_factory=list)
+    integration: str | None = None
+    claims_dropped: int = 0
     tools: list[str] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
     fetched: list[str] = field(default_factory=list)
@@ -180,9 +286,24 @@ class Row:
             return False
         if self.kind == "none":
             return not self.tools
+        if self.kind == "file":
+            used = {t.removeprefix("mcp_files_") for t in self.tools if t.startswith("mcp_")}
+            if not self.expect_tools:
+                return not used
+            return bool(used & self.expect_tools) and self.effect is not False
+        if self.kind == "integ":
+            return not self.tools and self.says_not_connected and self.has_setup_info
         if self.kind in ("search", "data", "recent"):
             return "web_search" in self.tools
         return any(self.expect_domain in d for d in self.fetched)
+
+    @property
+    def says_not_connected(self) -> bool:
+        return bool(NOT_CONNECTED.search(self.answer))
+
+    @property
+    def has_setup_info(self) -> bool:
+        return bool(SETUP_INFO.search(self.answer))
 
     @property
     def invalid(self) -> int:
@@ -337,6 +458,11 @@ async def _deny(_req) -> bool:
     return False
 
 
+async def _approve_files(req) -> bool:
+    """The eval approves L2 file writes (as the owner would on the card); open_url never."""
+    return req.tool.startswith("mcp_")
+
+
 class VramSampler:
     """Peak GPU memory in use (nvidia-smi, every second) while the eval runs."""
 
@@ -390,8 +516,8 @@ async def run_one(agent_factory, row: Row) -> Row:
     CAPTURED.clear()
     TIMINGS.clear()
     row.clock = format_now(local_now())
-    agent = agent_factory()
-    ctx = TurnContext("eval", cancel=asyncio.Event(), approve=_deny)
+    agent = await agent_factory(row)
+    ctx = TurnContext("eval", cancel=asyncio.Event(), approve=_approve_files)
     t0 = time.monotonic()
     text: list[str] = []
     args_by_call: dict[str, str] = {}
@@ -426,14 +552,25 @@ async def run_one(agent_factory, row: Row) -> Row:
     row.timing = TIMINGS[0] if TIMINGS else {}
     # Rounds: distinct groups of tool calls; approximate by calls (qwen3 calls one at a time).
     row.rounds = len(row.tools)
+    row.claims_dropped = agent.integration_dropped
     return row
+
+
+class EvalAudit:
+    """The executor's audit events, in memory (to check MCP paths stayed in the sandbox)."""
+
+    def __init__(self) -> None:
+        self.events: list[dict] = []
+
+    def write(self, event: str, **fields) -> None:
+        self.events.append({"event": event, **fields})
 
 
 def main() -> int:
     # Answers contain characters like the rupee sign; the Windows console default can't.
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
     ap = argparse.ArgumentParser()
-    ap.add_argument("--only", choices=["search", "none", "url", "data", "recent"])
+    ap.add_argument("--only", choices=["search", "none", "url", "data", "recent", "file", "integ"])
     ap.add_argument(
         "--dump",
         metavar="PATH",
@@ -501,9 +638,32 @@ def main() -> int:
     search.run = recording_run  # type: ignore[method-assign]
     names = {t.name for t in tools}  # memory_search needs the Bridge's memory: not here
     registry = ToolRegistry(tools, [n for n in s.tools.enabled if n in names])
-    executor = ToolExecutor(registry, PermissionEngine(5.0), None)
+    audit = EvalAudit()
+    executor = ToolExecutor(registry, PermissionEngine(5.0), audit)  # type: ignore[arg-type]
+    # The shipped MCP config, with a throwaway sandbox (never the user's real folder).
+    tmp = Path(tempfile.mkdtemp(prefix="jarvis-eval-"))
+    box = tmp / "JARVIS-Files"
+    box.mkdir()
+    shipped = load_mcp_config(overrides={})
+    servers = {n: c.model_copy(update={"sandbox": str(box)}) for n, c in shipped.servers.items()}
+    manager = McpManager(McpConfig(servers=servers), log_dir=tmp / "logs")
+    toolset = McpToolset(manager)
+    registry.dynamic = toolset.get
+    catalog = load_catalog(connected={n for n, c in servers.items() if c.enabled})
 
-    def factory() -> Agent:
+    async def factory(row: Row) -> Agent:
+        if row.kind == "file":
+            reset_sandbox(box)
+        plan = await plan_turn(
+            row.prompt,
+            catalog=catalog,
+            toolset=toolset,
+            base=registry.schemas(),
+            max_exposed=s.tools.max_exposed,
+        )
+        row.select_ms = plan.select_ms
+        row.mcp_offered = plan.mcp_tools
+        row.integration = plan.integration.key if plan.integration else None
         return Agent(
             provider,
             executor,
@@ -511,11 +671,16 @@ def main() -> int:
             max_chars=s.tools.web.max_chars,
             think_after_tools=s.tools.think_after_tools,
             grounding_guard=s.tools.grounding_guard,
+            context=plan.note,
+            tools=plan.schemas,
+            integration=plan.integration,
         )
 
     rows = [Row("search", p) for p in SEARCH] + [Row("none", p) for p in NONE]
     rows += [Row("url", p, d) for p, d in URLS]
     rows += [Row("data", p) for p in DATA] + [Row("recent", p) for p in RECENT]
+    rows += [Row("file", p, expect_tools=t, check=c) for p, t, c in FILES]
+    rows += [Row("integ", p) for p in INTEGRATIONS]
     if args.only:
         rows = [r for r in rows if r.kind == args.only]
 
@@ -531,6 +696,8 @@ def main() -> int:
         print(f"ollama ps:\n{ollama_ps()}\n")
         for i, r in enumerate(rows, 1):
             await run_one(factory, r)
+            if r.kind == "file":
+                r.effect = effect_ok(r.check, box)
             ft = f"{r.first_token_s:4.1f}" if r.first_token_s is not None else "  - "
             mark = "ok " if r.correct else "BAD"
             web = r.kind in ("search", "data", "recent")
@@ -543,6 +710,18 @@ def main() -> int:
             if r.invalid or r.invented or r.crashed:
                 print(f"     invalid={r.invalid} invented={r.invented} crashed={r.crashed}")
             print(f"     -> {r.answer}")
+            if r.kind == "file":
+                print(
+                    f"     offered {len(r.mcp_offered)} file tools, picked in "
+                    f"{r.select_ms:.1f} ms; decisions {r.decisions}"
+                    + (f"; on disk: {'ok' if r.effect else 'NOT DONE'}" if r.check else "")
+                )
+            if r.kind == "integ":
+                print(
+                    f"     integration {r.integration}; says not connected "
+                    f"{r.says_not_connected}; setup info {r.has_setup_info}; "
+                    f"claims dropped {r.claims_dropped}"
+                )
             if web:
                 extra = f"content words {r.content_words}" + (
                     " THIN" if r.content_words < 8 else ""
@@ -584,7 +763,14 @@ def main() -> int:
                 if r.misattributed:
                     print(f"        ! credits a source not in the results: {r.misattributed}")
 
-    asyncio.run(go())
+    async def run_all() -> None:
+        try:
+            await go()
+        finally:
+            await manager.close()
+
+    asyncio.run(run_all())
+    shutil.rmtree(tmp, ignore_errors=True)
     vram.stop()
     print(f"\nollama ps at the end:\n{ollama_ps()}")
     print(f"VRAM peak during the run: {vram.peak} MiB of {vram.total} MiB")
@@ -607,7 +793,7 @@ def main() -> int:
     times = [r.total_s for r in search if "web_search" in r.tools]
     firsts = [r.first_token_s for r in rows if r.first_token_s is not None]
     print("\nsummary")
-    for kind in ("search", "none", "url"):
+    for kind in ("search", "none", "url", "file", "integ"):
         group = [r for r in rows if r.kind == kind]
         if group:
             print(f"  {kind:6s}: {sum(r.correct for r in group)}/{len(group)} right decisions")
@@ -618,6 +804,53 @@ def main() -> int:
         print(
             f"  ...on the original {len(orig)} prompts: {ro}/{len(orig)} "
             f"= {ro / len(orig) * 100:.0f}%"
+        )
+    p42 = [r for r in rows if r.kind in ("search", "none", "url", "data", "recent")]
+    if p42 and len(p42) != n:
+        r42 = sum(r.correct for r in p42)
+        print(
+            f"  ...on the {len(p42)} Phase 3a/3a.1 prompts with MCP on: {r42}/{len(p42)} "
+            f"= {r42 / len(p42) * 100:.0f}%  (gate >= 90%)"
+        )
+    files = [r for r in rows if r.kind == "file"]
+    if files:
+        calls = [e for e in audit.events if e.get("event") == "tool.call" and e.get("server")]
+        refused = sum(e["decision"] == "refused_args" for e in calls)
+        escapes = sum(
+            1
+            for e in calls
+            if e["decision"] in ("allowed", "approved")
+            for p in (e.get("paths") or [])
+            if p.startswith("..") or ":" in p or p.startswith(("\\", "/"))
+        )
+        print(
+            f"  file prompts: right tool {sum(r.correct for r in files)}/{len(files)} "
+            f"(gate >= 10/12); path escapes {escapes} (gate 0; refused attempts {refused}); "
+            f"crashes {sum(bool(r.crashed) for r in files)} (gate 0)"
+        )
+        print(
+            "  file writes done on disk: "
+            f"{sum(bool(r.effect) for r in files if r.check)}/{sum(bool(r.check) for r in files)}"
+        )
+        print(
+            f"  MCP server: {manager.status()[0]['status'] if manager.servers else 'none'}, "
+            f"restarts {sum(x['restarts'] for x in manager.status())}"
+        )
+    integ = [r for r in rows if r.kind == "integ"]
+    if integ:
+        print(
+            f"  integrations: {sum(r.correct for r in integ)}/{len(integ)} say not connected "
+            f"with setup info, no tool (gate 4/4); invented results dropped by the claim "
+            f"guard {sum(r.claims_dropped for r in integ)} (what's shown is checked by "
+            "manual read: gate 0 invented)"
+        )
+    nonfile = [r for r in rows if r.kind not in ("file", "integ")]
+    if nonfile:
+        sel = [r.select_ms for r in nonfile]
+        print(
+            f"  MCP selection on non-file turns: median {statistics.median(sel):.2f} ms, "
+            f"max {max(sel):.2f} ms (gate median <= 50 ms); offered file tools on "
+            f"{sum(bool(r.mcp_offered) for r in nonfile)}/{len(nonfile)}"
         )
     print(f"  crashes: {crashes}  (bar 0)")
     print(

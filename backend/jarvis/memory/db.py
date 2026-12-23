@@ -78,8 +78,14 @@ def _v1(fts: bool) -> str:
     return _V1 + (_V1_FTS if fts else "")
 
 
+def _v2(fts: bool) -> str:
+    # A session that has had file contents in it (ADR-0011, private data): its web calls
+    # need approval for the rest of the session, across restarts.
+    return "ALTER TABLE sessions ADD COLUMN private_data INTEGER NOT NULL DEFAULT 0;"
+
+
 # MIGRATIONS[i](fts) is the SQL that takes the schema from version i to i+1.
-MIGRATIONS: list[Callable[[bool], str]] = [_v1]
+MIGRATIONS: list[Callable[[bool], str]] = [_v1, _v2]
 SCHEMA_VERSION = len(MIGRATIONS)
 
 

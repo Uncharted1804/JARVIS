@@ -86,6 +86,9 @@ class Session:
     updated_at: float = 0.0  # last finished turn (epoch seconds)
     user_turns: int = 0  # finished user turns, over the whole session
     summarized_turns: int = 0  # user turns covered by its newest episode summary
+    # File contents (an MCP tool's results) have been in this session: its web calls need
+    # approval until a new session (ADR-0011). Stored, so it survives a restart.
+    private_data: bool = False
     busy: bool = False
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[Any] | None = None
@@ -120,6 +123,7 @@ class SessionStore:
                 updated_at=st.updated_at,
                 user_turns=st.user_turns,
                 summarized_turns=st.summarized_turns,
+                private_data=st.private_data,
             )
         return len(self._sessions)
 
@@ -157,6 +161,12 @@ class SessionStore:
         if self.repo is not None:
             self.repo.rename(sid, title)
         return s
+
+    def mark_private(self, s: Session) -> None:
+        if not s.private_data:
+            s.private_data = True
+            if self.repo is not None:
+                self.repo.set_private(s.id)
 
     def forget_loaded(self, sid: str) -> None:
         """Drop a session the database already deleted (retention prune)."""

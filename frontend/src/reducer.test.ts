@@ -362,7 +362,11 @@ describe("tools (Phase 3a)", () => {
   it("holds an approval card until answered, finished, or disconnected", () => {
     let s = server(withSession(), approval);
     expect(s.approvals).toHaveLength(1);
-    expect(s.approvals[0]).toMatchObject({ id: "a1", afterUntrusted: true, timeoutS: 60 });
+    expect(s.approvals[0]).toMatchObject({
+      id: "a1", afterUntrusted: true, privateData: false, timeoutS: 60,
+    });
+    const priv = server(withSession(), { ...approval, id: "a2", private_data: true });
+    expect(priv.approvals[0]).toMatchObject({ id: "a2", privateData: true });
     expect(s.activity.s1).toBe("Waiting for your approval…");
     expect(reducer(s, { kind: "approvalAnswered", id: "a1" }).approvals).toHaveLength(0);
     const denied = server(s, { ...finished, tool: "open_url", decision: "timeout", error: true });
@@ -402,7 +406,7 @@ describe("source links", () => {
     const { secondsLeft } = await import("./components/ApprovalCard");
     const a = {
       id: "a", sessionId: "s1", tool: "open_url", level: "L2" as const, args: {},
-      afterUntrusted: false, timeoutS: 60, receivedAt: 1_000,
+      afterUntrusted: false, privateData: false, timeoutS: 60, receivedAt: 1_000,
     };
     expect(secondsLeft(a, 1_000)).toBe(60);
     expect(secondsLeft(a, 31_500)).toBe(30);

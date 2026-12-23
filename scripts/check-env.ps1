@@ -110,3 +110,17 @@ foreach ($line in $voiceLines) {
 if (($voiceLines -join "`n") -match '(voice|wake)_models=missing') {
     Write-Host 'Run: powershell -ExecutionPolicy Bypass -File scripts\fetch-voice-models.ps1' -ForegroundColor Yellow
 }
+
+# MCP (Phase 5a): the pinned filesystem server, installed by scripts\install-mcp.ps1.
+# Checks files only; nothing is started or downloaded here.
+$mcpPkg = Join-Path $env:LOCALAPPDATA 'JARVIS\mcp\node\node_modules\@modelcontextprotocol\server-filesystem\package.json'
+$mcpWant = '2.5.0'
+if (Test-Path $mcpPkg) {
+    $mcpHave = (Get-Content $mcpPkg -Raw | ConvertFrom-Json).version
+    if ($mcpHave -eq $mcpWant) { Show-Line 'MCP files server' "installed ($mcpHave)" }
+    else { Show-Line 'MCP files server' "version $mcpHave, want $mcpWant - run: powershell -ExecutionPolicy Bypass -File scripts\install-mcp.ps1" }
+} else {
+    Show-Line 'MCP files server' 'not installed - run: powershell -ExecutionPolicy Bypass -File scripts\install-mcp.ps1'
+}
+$mcpBox = Join-Path $env:USERPROFILE 'JARVIS-Files'
+Show-Line 'MCP files folder' $(if (Test-Path $mcpBox) { "$mcpBox (exists)" } else { "$mcpBox (created on first use)" })

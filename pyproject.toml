@@ -8,7 +8,9 @@ dependencies = [
     "ddgs>=9.16",
     "fastapi>=0.168.1",
     "faster-whisper>=1.2.1",
+    "keyring>=25",
     "kokoro-onnx>=0.6.1",
+    "mcp==2.4.1",
     "ollama>=0.6.5",
     "openwakeword>=0.6.0",
     "pydantic>=2.14.4",
@@ -49,7 +51,7 @@ asyncio_mode = "auto"
 filterwarnings = ["ignore:SOCKS support in urllib3:urllib3.exceptions.DependencyWarning"]
 asyncio_default_fixture_loop_scope = "function"
 markers = [
-    "live: calls the real Claude API (costs money); run with JARVIS_LIVE_TESTS=1",
+    "live: a real external service: the Claude API (costs money; JARVIS_LIVE_TESTS=1) or the installed MCP filesystem server (local, free; skipped if not installed)",
 ]
 
 [tool.ruff]

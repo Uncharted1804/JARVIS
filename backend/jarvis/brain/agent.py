@@ -35,6 +35,7 @@ from jarvis.brain.provider import (
     Usage,
 )
 from jarvis.clock import format_now, local_now
+from jarvis.integrations import ClaimGuard, Integration
 from jarvis.tools.base import Source, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.intent import is_recent
@@ -387,8 +388,17 @@ class Agent:
         personal: str | None = None,
         paused: bool = False,
         secret: bool = False,
+        tools: list[dict[str, Any]] | None = None,
+        integration: Integration | None = None,
     ) -> None:
         self.provider = provider
+        # The tool definitions this turn offers (the built-ins plus MCP tools picked for
+        # it, ADR-0011); None: every enabled tool.
+        self.tools = tools
+        # A message about an unconnected integration ("check my Gmail"): no tools, and a
+        # sentence claiming its data is replaced by a fixed line (jarvis.integrations).
+        self.integration = integration
+        self.integration_dropped = 0
         self.executor = executor
         self.max_rounds = max_rounds
         self.max_chars = max_chars
@@ -670,6 +680,39 @@ class Agent:
         return RECENCY_DATE.format(site=site, when=when)
 
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
+        """The turn. On an unconnected-integration turn the (short) reply is held to its
+        end: sentences claiming the service's data are dropped (ClaimGuard), and code adds
+        whatever it left out of: not connected, what connecting needs, a to-do offer."""
+        if self.integration is None:
+            async for ev in self._run_web(history, ctx):
+                yield ev
+            return
+        guard = ClaimGuard(self.integration)
+        split = SentenceSplitter()
+        kept: list[str] = []
+
+        def take(sentence: str) -> None:
+            # After one made-up claim the rest elaborates on it: drop it all.
+            if self.integration_dropped or guard.claims(sentence):
+                self.integration_dropped += 1
+            elif sentence.strip() in (k.strip() for k in kept):
+                pass  # the model said it twice (seen in the Phase 5a eval)
+            else:
+                kept.append(sentence)
+
+        async for ev in self._run_web(history, ctx):
+            if isinstance(ev, TextDelta):
+                for sentence in split.feed(ev.text):
+                    take(sentence)
+                continue
+            if isinstance(ev, Done):
+                rest = split.flush()
+                if rest:
+                    take(rest)
+                yield TextDelta(self.integration.complete(kept, bool(self.integration_dropped)))
+            yield ev
+
+    async def _run_web(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
         """The turn, with a web answer held back until it has THIN_WORDS content words; a
         thinner one is replaced or sourced at the end (THIN_FALLBACK). A "latest" answer
         with no date gets its source's (RECENCY_DATE)."""
@@ -720,7 +763,12 @@ class Agent:
             yield TextDelta(NO_SECRETS_REPLY)
             yield Done(usage=Usage(), stop_reason="end_turn", model=self.provider.model, content=[])
             return
-        schemas = self.executor.registry.schemas() if self.executor else []
+        if self.integration is not None:
+            schemas: list[dict[str, Any]] = []  # nothing can reach an unconnected service
+        elif self.tools is not None:
+            schemas = list(self.tools)
+        else:
+            schemas = self.executor.registry.schemas() if self.executor else []
         msgs: list[Message] = list(history)
         usage = Usage()
         rounds = 0
@@ -853,13 +901,15 @@ class Agent:
                 )
                 out = await self.executor.execute(call.name, call.arguments, ctx)
                 r = out.result
+                # Untrusted text is wrapped even in an error (an MCP server's error text
+                # is the server's, and may quote a file).
                 content = (
                     wrap_untrusted(r.content, r.source_url or call.name, self.max_chars)
-                    if r.untrusted and not r.error
+                    if r.untrusted
                     else r.content
                 )
                 msgs.append(self._tool_message(call, content))
-                untrusted_now = untrusted_now or (r.untrusted and not r.error)
+                untrusted_now = untrusted_now or r.untrusted
                 if call.name in GROUNDED_TOOLS:
                     self._evidence.append(r.content)
                 if not r.error:

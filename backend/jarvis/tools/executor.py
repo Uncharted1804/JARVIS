@@ -18,8 +18,8 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ValidationError
 
 from jarvis.audit import AuditLog
-from jarvis.tools.base import Level, Tool, ToolResult, TurnContext
-from jarvis.tools.permissions import Decision, PermissionEngine, level_of
+from jarvis.tools.base import ArgumentRefused, Level, Tool, ToolResult, TurnContext
+from jarvis.tools.permissions import Decision, PermissionEngine, level_of, private_applies
 from jarvis.tools.registry import ToolRegistry
 
 log = logging.getLogger(__name__)
@@ -87,11 +87,34 @@ class ToolExecutor:
             self._audit(name, out, ctx, None)
             return out
         label = self.describe(name, arguments)
+        # A tool with guard() checks its arguments before anything else (the MCP path
+        # guard: a path outside the sandbox is refused before approval and before the
+        # server sees the call). It returns the arguments to run with and to show.
+        guard = getattr(tool, "guard", None)
+        shown: dict[str, Any] | None = None
+        if guard is not None:
+            try:
+                parsed, shown = guard(parsed)
+            except ArgumentRefused as e:
+                out = Outcome(
+                    ToolResult.fail(
+                        f"Refused: {e}. Nothing was done. Tell the user it isn't allowed.",
+                        summary=f"{tool.name}: refused",
+                    ),
+                    "refused_args",
+                    tool.level,
+                    int((time.monotonic() - t0) * 1000),
+                    None,
+                    label,
+                )
+                self._audit(tool.name, out, ctx, None, extra={"reason": "outside_sandbox"})
+                return out
         # A tool with plan() shows exactly what it will do on the approval card, and run()
         # does exactly that (ctx.plan). No plan (None) = nothing to do, nothing to approve.
         plan_fn = getattr(tool, "plan", None)
         ctx.plan = None
-        args_shown = parsed.model_dump()
+        args_shown = shown if shown is not None else parsed.model_dump()
+        extra = tool.audit_fields(args_shown) if hasattr(tool, "audit_fields") else None
         skip_check = False
         if plan_fn is not None:
             ctx.plan = await plan_fn(parsed)
@@ -99,7 +122,11 @@ class ToolExecutor:
                 skip_check = True
             else:
                 args_shown |= ctx.plan
-        level = level_of(tool, ctx)  # the level this call runs at (escalated if tainted)
+        # The level this call runs at: escalated if tainted, or for a web call in a session
+        # with private data (file contents), which the audit records.
+        level = level_of(tool, ctx, args_shown)
+        if private_applies(tool, ctx, args_shown):
+            extra = (extra or {}) | {"private_data": True}
         decision = (
             Decision(True, "allowed")
             if skip_check
@@ -114,12 +141,16 @@ class ToolExecutor:
                 parsed,
                 label,
             )
-            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted, extra)
             blocked = getattr(tool, "blocked_event", None)
             if blocked and self.audit is not None and level != tool.level:
                 # An escalated call (memory_save after web content) that didn't go ahead.
                 self.audit.write(blocked, session_id=ctx.session_id, decision=decision.outcome)
             return out
+        if getattr(tool, "returns_private", False):
+            # A sandboxed MCP tool is about to return file contents (or an error that may
+            # quote them): from here on the session holds private data.
+            mark_private(ctx)
         try:
             result = await asyncio.wait_for(tool.run(parsed, ctx), timeout=tool.timeout_s)
             outcome = decision.outcome
@@ -132,7 +163,7 @@ class ToolExecutor:
                 parsed,
                 label,
             )
-            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+            self._audit(tool.name, out, ctx, parsed, decision.after_untrusted, extra)
             raise
         except TimeoutError:
             result = ToolResult.fail(
@@ -154,9 +185,9 @@ class ToolExecutor:
             parsed,
             label,
         )
-        if result.untrusted and not result.error:
+        if result.untrusted:  # an error from a server is its text too (MCP error results)
             ctx.tainted = True
-        self._audit(tool.name, out, ctx, parsed, decision.after_untrusted)
+        self._audit(tool.name, out, ctx, parsed, decision.after_untrusted, extra)
         return out
 
     def _audit(
@@ -166,6 +197,7 @@ class ToolExecutor:
         ctx: TurnContext,
         args: BaseModel | None,
         after_untrusted: bool = False,
+        extra: dict[str, Any] | None = None,
     ) -> None:
         if self.audit is None:
             return
@@ -183,4 +215,13 @@ class ToolExecutor:
             untrusted=out.result.untrusted or None,
             after_untrusted=after_untrusted or None,
             domain=domain,
+            **(extra or {}),
         )
+
+
+def mark_private(ctx: TurnContext) -> None:
+    """Private data entered the conversation: for this turn and (on_private) the session."""
+    if not ctx.private:
+        ctx.private = True
+        if ctx.on_private is not None:
+            ctx.on_private()
