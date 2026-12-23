@@ -138,9 +138,11 @@ async def test_grounded_answer_streams_unchanged() -> None:
     agent, evs, text = await _ask(p, BITCOIN, "Bitcoin price?")
     assert text == "".join(answer)
     # Released in whole sentences, never a partial one; the first is held until the
-    # answer has 8 content words (the thin-answer check).
+    # answer has 8 content words (the thin-answer check), and each is then checked for an
+    # action claim (Phase 5a.1).
     assert [e.text for e in evs if isinstance(e, TextDelta)] == [
-        "CoinDesk had Bitcoin at $60,784 on Dec 3. It's down 22% in a month.",
+        "CoinDesk had Bitcoin at $60,784 on Dec 3. ",
+        "It's down 22% in a month.",
     ]
     g = agent.grounding
     assert g.active and not g.triggered and not g.retry and g.dropped == 0
@@ -235,7 +237,8 @@ async def test_nothing_confirmed_says_so() -> None:
 async def test_no_web_results_no_guard() -> None:
     p = FakeProvider(rounds=[[*_deltas("17 times 23 ", "is 391."), _done()]])
     agent, evs, _text = await _ask(p, BITCOIN, "What's 17 times 23?")
-    assert [e.text for e in evs if isinstance(e, TextDelta)] == ["17 times 23 ", "is 391."]
+    # whole sentences (the action-claim guard, Phase 5a.1), text unchanged
+    assert [e.text for e in evs if isinstance(e, TextDelta)] == ["17 times 23 is 391."]
     assert not agent.grounding.active
 
 
@@ -320,7 +323,12 @@ async def test_the_exact_thin_gold_answer_becomes_the_source_line() -> None:
     )
     assert "real-time" not in text and "https" not in text and "**" not in text
     assert agent.grounding.thin == "replaced"
-    assert [e.text for e in evs if isinstance(e, TextDelta)] == [text]  # nothing leaked first
+    # nothing leaked first: the fallback's two sentences, each whole
+    assert [e.text for e in evs if isinstance(e, TextDelta)] == [
+        "The latest I found is from Economic Times on 22 December: Gold price today: "
+        "yellow metal steady. ",
+        "I couldn't confirm more than that.",
+    ]
 
 
 def test_thin_answer_counts() -> None:

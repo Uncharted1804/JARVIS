@@ -206,3 +206,15 @@ class SentenceSplitter:
     def flush(self) -> str:
         rest, self._buf = self._buf, ""
         return rest
+
+    @property
+    def pending(self) -> str:
+        """The unfinished sentence held so far."""
+        return self._buf
+
+    def take_space(self) -> str:
+        """The whitespace that starts the held text, removed from it: sent with the
+        sentence before, so a reader downstream (speech) sees that sentence has ended."""
+        rest = self._buf.lstrip()
+        space, self._buf = self._buf[: len(self._buf) - len(rest)], rest
+        return space

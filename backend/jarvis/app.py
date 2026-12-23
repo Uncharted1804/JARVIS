@@ -675,6 +675,7 @@ def create_app(
             toolset=toolset,
             base=registry.schemas(),
             max_exposed=settings.tools.max_exposed,
+            after_files=s.last_turn_files,
         )
         integration = plan.integration
         turn_tools = plan.schemas
@@ -733,7 +734,9 @@ def create_app(
             secret=memory is not None and is_secret_request(text),
             tools=turn_tools,
             integration=integration,
+            earlier_actions=s.actions_done,
         )
+        used_files = False
         gen = agent.run(list(s.messages), ctx)
         if speak and voice.filler_ready and integration is None and search_intent(text):
             # Before the model's tool decision (which takes 1-3 s): one filler per turn.
@@ -742,6 +745,7 @@ def create_app(
         try:
             async for ev in gen:
                 if isinstance(ev, ToolStarted):
+                    used_files = used_files or ev.name.startswith("mcp_")
                     if (
                         speak
                         and not parts
@@ -837,6 +841,14 @@ def create_app(
                             tools=plan.mcp_tools,
                             select_ms=round(plan.select_ms, 1),
                         )
+                    ac = agent.action_claims
+                    if ac.replaced:  # kinds only, never the text
+                        audit.write(
+                            "reply.action_claim",
+                            session_id=sid,
+                            replaced=len(ac.replaced),
+                            kinds=sorted(set(ac.replaced)),
+                        )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
                             "chat.tool_text",
@@ -879,6 +891,9 @@ def create_app(
                 if speaking and voice.speaker.owner is conn:
                     await voice.stop_speaking(reason="cancel")
                 await _cancelled(conn, s, "".join(parts))
+            # For the next turn (Phase 5a.1): what really worked, and whether files were used.
+            s.actions_done |= agent.action_claims.done - {"web"}
+            s.last_turn_files = used_files
             s.busy = False
             s.task = None
 

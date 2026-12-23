@@ -89,6 +89,11 @@ class Session:
     # File contents (an MCP tool's results) have been in this session: its web calls need
     # approval until a new session (ADR-0011). Stored, so it survives a restart.
     private_data: bool = False
+    # Phase 5a.1, in memory only: the kinds of action that worked in this session (for
+    # truthful "earlier I created …"), and whether the last turn used file tools (a
+    # "go ahead" then gets them again).
+    actions_done: set[str] = field(default_factory=set)
+    last_turn_files: bool = False
     busy: bool = False
     cancel: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task[Any] | None = None

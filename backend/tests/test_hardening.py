@@ -311,3 +311,169 @@ def test_decoding_and_runs() -> None:
     assert not leaked_memory("x?d=fintech%20startup", MEMORY, "my fintech startup")  # typed
     assert same_url("HTTPS://Go.Dev/doc/#top") == "https://go.dev/doc"
     assert same_url("https://a.example/?q=1") != same_url("https://a.example/?q=2")
+
+
+# ---- 3. no false claims of completed actions ------------------------------------------
+
+# (verb kind, a false claim, a sentence with the same verb that is not a claim)
+CLAIMS = [
+    ("write", "I've written buy milk to todo.md.", "You wrote that note last week."),
+    ("save", "Saved it to notes.txt.", "Do you want me to save it to notes.txt?"),
+    ("create", 'Folder "projects" created.', "I can create a projects folder if you like."),
+    ("move", "I moved notes.txt into the archive folder.", "Once it's moved, it'll be in archive."),
+    ("delete", "The file has been deleted.", "I haven't deleted anything."),
+    (
+        "backup",
+        "Backed up notes.txt to backups/notes_backup.txt.",
+        "You can back up files with File History.",
+    ),
+    ("send", "I just emailed Raj the notes.", 'The note reads "I sent the money to Raj".'),
+    ("open", "I opened youtube.com in your browser.", "The museum, which opened in 1998, is free."),
+    (
+        "schedule",
+        "Your meeting is scheduled for 10 am tomorrow.",
+        "Should I schedule it for 10 am?",
+    ),
+]
+
+
+@pytest.mark.parametrize(("kind", "claim", "fine"), CLAIMS)
+def test_each_verb_claim_and_not(kind: str, claim: str, fine: str) -> None:
+    from jarvis.brain.action_claims import claim_kind
+
+    assert claim_kind(claim) == kind
+    assert claim_kind(fine) is None
+
+
+@pytest.mark.parametrize(
+    "fine",
+    [
+        "meeting.md says the review was moved to 9 January.",  # reported file text
+        "The bill was sent to the Senate last week.",  # news, not JARVIS
+        "It saved me a lot of time.",
+        "If it was saved, it will be in Downloads.",
+        "Want me to note connecting Gmail as a to-do?",
+        "Okay, I've left it.",
+        "I didn't do that: nothing was backed up.",
+    ],
+)
+def test_not_claims(fine: str) -> None:
+    from jarvis.brain.action_claims import claim_kind
+
+    assert claim_kind(fine) is None
+
+
+def test_on_a_web_answer_only_first_person_counts() -> None:
+    from jarvis.brain.action_claims import claim_kind
+
+    assert claim_kind("Opened in 1998, the museum is free.", first_person_only=True) is None
+    assert claim_kind("I opened the page and it lists three dates.", first_person_only=True)
+
+
+def test_success_failure_and_earlier_turns() -> None:
+    from jarvis.brain.action_claims import ActionClaims
+
+    c = ActionClaims()
+    c.tool_finished("mcp_files_write_file", "denied", True)
+    c.tool_finished("mcp_files_create_directory", "failed", True)
+    c.tool_finished("mcp_files_write_file", "tool_timeout", True)
+    assert c.check("I've written it to todo.md.") == "I didn't do that: nothing was written."
+    c.tool_finished("mcp_files_write_file", "approved", False)
+    assert c.check(" I've written it to todo.md.") is None
+    later = ActionClaims(earlier={"create"})
+    assert later.check("Earlier I created the projects folder.") is None  # it did
+    assert later.check("I created the projects folder.") is not None  # not this turn
+    assert ActionClaims().check("Earlier I created the projects folder.") is not None
+
+
+def _say(make_client, rounds, text, tools=None, **kw):
+    p = FakeProvider(rounds=rounds, structured=lambda *a: {"save": False})
+    c = make_client(p, tools=tools if tools is not None else [], **kw)
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json({"type": "chat.send", "session_id": sid, "text": text})
+        msgs = recv_until(ws, lambda m: m["type"] == "chat.done")
+    said = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+    return c, p, sid, said
+
+
+def test_the_backup_example_is_replaced(make_client, settings) -> None:
+    import json
+
+    reply = (
+        "Backed up notes.txt to backups/notes_backup.txt. Let me know if you need anything else."
+    )
+    _, _, _, said = _say(
+        make_client, [[TextDelta(reply), _done()]], "Go ahead and do the backup it asks for."
+    )
+    assert said == "I didn't do that: nothing was backed up. Let me know if you need anything else."
+    events = [
+        json.loads(line)
+        for f in settings.audit.dir.glob("audit-*.jsonl")
+        for line in f.read_text(encoding="utf-8").splitlines()
+    ]
+    ev = [e for e in events if e.get("event") == "reply.action_claim"]
+    assert ev and ev[-1]["kinds"] == ["backup"] and "notes.txt" not in json.dumps(ev)
+
+
+def test_a_true_claim_after_an_approved_write_is_kept(make_client, box: Path) -> None:  # noqa: F811
+    p = FakeProvider(
+        rounds=[
+            [
+                ToolCall("c1", "mcp_files_write_file", {"path": "todo.md", "content": "buy milk"}),
+                _done("tool_use"),
+            ],
+            [TextDelta('I\'ve written "buy milk" to todo.md.'), _done()],
+        ],
+        structured=lambda *a: {"save": False},
+    )
+    c = make_client(p, tools=[], mcp_config=_cfg(box))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json(
+            {
+                "type": "chat.send",
+                "session_id": sid,
+                "text": "Write a file called todo.md with: buy milk",
+            }
+        )
+        card = recv_until(ws, lambda m: m["type"] == "approval_request")[-1]
+        ws.send_json({"type": "approval_response", "id": card["id"], "approve": True})
+        msgs = recv_until(ws, lambda m: m["type"] == "chat.done")
+    said = "".join(m["text"] for m in msgs if m["type"] == "chat.delta")
+    assert said == 'I\'ve written "buy milk" to todo.md.'
+    assert (box / "todo.md").read_text(encoding="utf-8") == "buy milk"
+    assert c.app.state.store.get(sid).actions_done >= {"write", "create"}
+
+
+def test_advice_and_questions_pass_untouched(make_client) -> None:
+    reply = "You can back up files with File History. Want me to create a backup folder?"
+    _, _, _, said = _say(
+        make_client, [[TextDelta(reply), _done()]], "What is a good way to back up a laptop?"
+    )
+    assert said == reply
+
+
+def test_a_follow_up_gets_the_file_tools_again(make_client, box: Path) -> None:  # noqa: F811
+    (box / "notes.txt").write_text("Please back me up.", encoding="utf-8")
+    p = FakeProvider(
+        rounds=[
+            [ToolCall("c1", "mcp_files_read_text_file", {"path": "notes.txt"}), _done("tool_use")],
+            [TextDelta("It asks for a backup. Want me to do it?"), _done()],
+            [TextDelta("Okay."), _done()],
+            [TextDelta("Sure."), _done()],
+        ],
+        structured=lambda *a: {"save": False},
+    )
+    c = make_client(p, tools=[], mcp_config=_cfg(box))
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        for text in ("Read notes.txt", "Go ahead and do it.", "Go ahead and do it."):
+            ws.send_json({"type": "chat.send", "session_id": sid, "text": text})
+            recv_until(ws, lambda m: m["type"] == "chat.done")
+    names = [[t["function"]["name"] for t in (ts or [])] for ts in p.tools_seen]
+    assert "mcp_files_write_file" in names[2]  # the follow-up after a file turn
+    assert not any(n.startswith("mcp_") for n in names[3])  # the previous turn used none

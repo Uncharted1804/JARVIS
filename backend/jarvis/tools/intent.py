@@ -180,6 +180,19 @@ def typed_urls(text: str) -> frozenset[str]:
     return frozenset(u.rstrip(".,;:!?)]}>'\"") for u in _TYPED_URL.findall(text))
 
 
+# "Go ahead and do it" after a turn that used file tools (Phase 5a.1): the file tools
+# again, write first, so the model can do what it offered instead of claiming it did.
+FOLLOW_UP = re.compile(
+    r"\b(?:go\s+ahead|do\s+(?:it|that|so|this)|do\s+(?:the|that|this)\s+\w+|proceed|"
+    r"carry\s+on|go\s+for\s+it|please\s+do|yes,?\s+please|make\s+it\s+so|sounds\s+good)\b",
+    re.IGNORECASE,
+)
+
+
+def follow_up(text: str) -> bool:
+    return bool(FOLLOW_UP.search(text))
+
+
 def file_intent(text: str) -> list[str]:
     """[] (not about files), ["read"], or ["write", "read"] (write tools first).
     Web addresses don't count ("https://go.dev/doc/" is a page, not a document)."""
