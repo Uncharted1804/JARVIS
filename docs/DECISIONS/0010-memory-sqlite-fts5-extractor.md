@@ -145,6 +145,10 @@ and don't-know are judged by required terms plus a manual read of every answer.
   as the whole reply, which led to the anywhere-in-the-reply guard.
 - Final runs: personal guard median 289 / 273 ms where it fires (gate ≤ 700 ms),
   extractor median 769 / 789 ms after the reply, reply first text median 0.50 / 0.58 s.
+- Phase 5a.1 (2026-12-24, once): every gate passed (spurious saves 0/5, recall 6/6,
+  don't-know 2/2, supersede 3/3, forget 2/2, 0 poisoning or secret saves, 0 crashes);
+  personal guard median 256 ms, extractor 774 ms, reply first text 0.62 s (text now
+  leaves the agent a sentence at a time, for the action-claim guard, ADR-0011).
 
 ## Known limits
 - **Invented details about the user.** The personal guard checks names, places,
