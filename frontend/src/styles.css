@@ -266,3 +266,9 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .memchip--undone .memchip__text { text-decoration: line-through; }
 .approval__memories { margin: 0; padding: 6px 8px 6px 24px; font-size: 13px; background: rgba(0, 0, 0, 0.25); border-radius: 6px; display: flex; flex-direction: column; gap: 4px; }
 .sessions__rename { flex: 1; min-width: 0; font: inherit; font-size: 13px; color: var(--text); background: var(--bg); border: 1px solid var(--cyan-dim); border-radius: 6px; padding: 6px 8px; }
+.caps__body { overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 8px; }
+.caps__body h3 { margin: 6px 0 0; font-size: 13px; font-weight: 600; color: var(--muted); }
+.caps__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; font-size: 13px; }
+.caps__list code { font-size: 12px; }
+.caps__hidden { opacity: 0.5; }
+.caps__ann { font-size: 11px; color: var(--muted); }

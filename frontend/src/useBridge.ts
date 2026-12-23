@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
 import { BRIDGE_HTTP, BRIDGE_WS, TOKEN } from "./config";
+import type { CapabilitiesApi } from "./components/CapabilitiesPanel";
 import type {
+  Capabilities,
   ClientMessage,
   Health,
   MemoryItem,
@@ -254,6 +256,20 @@ export function useBridge() {
     [],
   );
 
+  // ---- capabilities (Phase 5a) ---------------------------------------------------------
+  const capabilities: CapabilitiesApi = useMemo(
+    () => ({
+      load: () => api<Capabilities>("/capabilities"),
+      setServer: async (name, enabled) => {
+        await api(`/capabilities/servers/${encodeURIComponent(name)}`, {
+          method: "POST",
+          body: JSON.stringify({ enabled }),
+        });
+      },
+    }),
+    [],
+  );
+
   // ---- voice ----------------------------------------------------------------------------
   const pttStart = useCallback(() => {
     if (state.activeId) sendRaw({ type: "voice.ptt_start", session_id: state.activeId });
@@ -313,6 +329,7 @@ export function useBridge() {
     renameSession,
     select,
     memory,
+    capabilities,
     pttStart,
     pttStop,
     stopSpeaking,

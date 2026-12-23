@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { ApprovalCard } from "./components/ApprovalCard";
 import { Chat } from "./components/Chat";
+import { CapabilitiesPanel } from "./components/CapabilitiesPanel";
 import { MemoryPanel } from "./components/MemoryPanel";
 import { Reactor } from "./components/Reactor";
 import { SessionList } from "./components/SessionList";
@@ -25,6 +26,7 @@ export function App() {
     renameSession,
     select,
     memory,
+    capabilities,
     pttStart,
     pttStop,
     stopSpeaking,
@@ -34,6 +36,7 @@ export function App() {
     hasToken,
   } = useBridge();
   const [memoryOpen, setMemoryOpen] = useState(false);
+  const [capsOpen, setCapsOpen] = useState(false);
   const active = state.activeId;
   const messages = active ? (state.transcripts[active] ?? []) : [];
   const busy = active ? Boolean(state.busy[active]) : false;
@@ -74,13 +77,28 @@ export function App() {
           </button>
         )}
         <div className="header__right">
+          <button
+            type="button"
+            className="pill pill--button"
+            aria-pressed={capsOpen}
+            title="What JARVIS can and can't use"
+            onClick={() => {
+              setCapsOpen((o) => !o);
+              setMemoryOpen(false);
+            }}
+          >
+            Capabilities
+          </button>
           {state.memoryEnabled && (
             <button
               type="button"
               className="pill pill--button"
               aria-pressed={memoryOpen}
               title="What JARVIS remembers about you"
-              onClick={() => setMemoryOpen((o) => !o)}
+              onClick={() => {
+                setMemoryOpen((o) => !o);
+                setCapsOpen(false);
+              }}
             >
               Memory
             </button>
@@ -174,6 +192,7 @@ export function App() {
           onStop={stop}
           onUndoMemory={(id) => void memory.remove(id).catch(() => undefined)}
         />
+        {capsOpen && <CapabilitiesPanel api={capabilities} onClose={() => setCapsOpen(false)} />}
         {memoryOpen && state.memoryEnabled && (
           <MemoryPanel
             api={memory}
