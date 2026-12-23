@@ -91,8 +91,9 @@ request tools; the engine decides.
   bearer headers), other key formats (GitHub PATs, AWS keys, private keys, JWTs), long
   random tokens, passwords, PINs, OTPs, card numbers (Luhn) and account or ID numbers
   is never saved, from chat or the Memory panel. A "remember …" request holding one
-  gets "I don't store passwords, PINs or account numbers." and a "Not saved" chip, and
-  the reply's save claims are dropped.
+  never reaches the chat model: it gets a fixed reply ("I won't keep that. I don't
+  store passwords, PINs or account numbers. A password manager is the safe place for
+  it.") and a "Not saved" chip.
 - **Episode summaries are untrusted:** they are written by the model from chats that
   may have contained web text, so recall wraps them in `<untrusted_content>` and a
   `memory_search` result that includes one taints the turn.

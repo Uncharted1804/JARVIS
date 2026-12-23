@@ -84,12 +84,16 @@ qwen3:8b ignored prompt notes often enough that each of these is enforced in cod
   "tool"}`, `tool(…)`, or the bare name with arguments): text streams until a call
   could start, the rest is held, the turn is re-prompted once, and a second miss
   becomes "Sorry, I tripped over that. Could you ask again?" (`chat.tool_text`).
-- **Save claims** on turns that can't save (memory paused, web content in the turn,
-  or a "remember …" request holding a password, PIN or account number): the reply
-  goes out a sentence at a time and a sentence claiming a save is dropped, as is a
-  leading "Got it." on a remember request or a web turn. Paused turns that asked to
-  remember end with "Memory is paused, so I won't keep that."; secret requests end
-  with "I don't store passwords, PINs or account numbers."
+- **Save claims** on turns that can't save (memory paused, or web content in the
+  turn): the reply goes out a sentence at a time and a sentence claiming a save is
+  dropped, as is a leading "Got it." on a remember request or a web turn. Paused turns
+  that asked to remember end with "Memory is paused, so I won't keep that."
+- **Secret requests:** a "remember …" request matching the secret patterns (checked
+  on the user's message, before any reply) skips the model entirely and gets the
+  fixed reply "I won't keep that. I don't store passwords, PINs or account numbers. A
+  password manager is the safe place for it." The extractor still runs, so the Face
+  shows "Not saved". Letting the model reply with the claims filtered still produced
+  misleading lines ("your PIN is safe with me").
 - **Latency ruling:** memory on must not be slower than paused by more than 150 ms.
   Paused turns may be slower, because the save-claim filter holds each sentence.
 
@@ -135,8 +139,7 @@ and don't-know are judged by required terms plus a manual read of every answer.
   eval run: the extractor saved the new note but gave no `replaces_id`, and the word
   overlap was too low. It worked live when the old note existed ("sir" was
   superseded).
-- The model's wording can still mislead without claiming a save ("your PIN is safe
-  with me").
+- On other turns the model's wording can still mislead without claiming a save.
 - Recall puts every live note in every prompt, about 600 tokens at most.
 - No encryption at rest (SECURITY.md; SUGGESTIONS S20).
 

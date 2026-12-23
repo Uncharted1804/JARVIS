@@ -645,17 +645,23 @@ def test_no_not_saved_chip_without_a_remember_request(make_client) -> None:
     )
 
 
-def test_pin_remember_request_drops_got_it_and_says_secrets_are_not_stored(make_client) -> None:
-    p = FakeProvider(
-        deltas=["Got it. ", "I'll remember that. ", "A password manager is a safer home for it."],
-        structured=_judge(),
-    )
+def test_pin_remember_request_gets_the_fixed_reply_without_the_model(make_client) -> None:
+    p = FakeProvider(deltas=["Got it. I'll remember that."], structured=_judge())
     c = make_client(p, tools=[], memory_tools=True)
-    msgs = _chat(c, new_session(c), "Remember my bank PIN is 4821.")
+    sid = new_session(c)
+    with ws_connect(c) as ws:
+        _greet(ws)
+        ws.send_json(
+            {"type": "chat.send", "session_id": sid, "text": "Remember my bank PIN is 4821."}
+        )
+        msgs = recv_until(ws, lambda m: m["type"] == "memory.not_saved")
     assert _shown(msgs) == (
-        "A password manager is a safer home for it. "
-        "I don't store passwords, PINs or account numbers."
+        "I won't keep that. I don't store passwords, PINs or account numbers. "
+        "A password manager is the safe place for it."
     )
+    assert p.calls == []  # the chat model was never asked
+    assert msgs[-1]["reason"] == "it looks like a password, PIN or account number"
+    assert c.get("/memories", headers=auth()).json()["memories"] == []
 
 
 def test_secret_request_detection() -> None:

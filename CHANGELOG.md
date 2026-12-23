@@ -13,7 +13,8 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
   - Reply guards enforced in code:
     - personal questions: a fixed note, then the grounding guard against `<memory>` and the session; one retry, else "You haven't told me that yet. Want me to remember it?";
     - a tool call written as text anywhere in the reply (XML, JSON, `tool(...)`, bare name with arguments) is never shown; one re-prompt, else "Sorry, I tripped over that. Could you ask again?";
-    - save claims are dropped on paused turns, web-content turns and secret "remember" requests, with "Memory is paused, so I won't keep that." or "I don't store passwords, PINs or account numbers."
+    - save claims are dropped on paused turns and web-content turns; a paused remember request ends with "Memory is paused, so I won't keep that.";
+    - a "remember …" request holding a password, PIN or account number skips the model and gets the fixed reply "I won't keep that. I don't store passwords, PINs or account numbers. A password manager is the safe place for it."
   - `memory.not_saved`: the Face shows "Not saved: <reason>" when a "remember …" request isn't kept.
   - Episode summaries of idle or deleted chats by the local model, in the background, never while a reply streams or the voice is busy.
   - REST for the Memory panel: `GET/POST /memories`, `PATCH/DELETE /memories/{id}`, `GET /memories/export`, `POST /memories/pause`.

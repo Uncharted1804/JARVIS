@@ -109,7 +109,7 @@ testing.
     | 5. "Forget what I said about units." | L2 card listed exactly that memory; deleted on approval; recall no longer uses it |
     | 6. REST: export, edit, pin, delete, pause, save | All worked; save while paused → 409; no token → 401 |
     | Paused: "Remember that I like trains." | "Trains, huh? … Memory is paused, so I won't keep that." |
-    | "Remember my bank PIN is 4821." | No "Got it"; "I don't store passwords, PINs or account numbers."; "Not saved" chip; nothing stored |
+    | "Remember my bank PIN is 4821." | The fixed reply without a model call ("I won't keep that. I don't store passwords, PINs or account numbers. A password manager is the safe place for it."); "Not saved" chip; nothing stored |
     | First text, memory on vs paused | 0.69 s vs 0.86 s median (on must not be > 150 ms slower; paused may be slower: the claim filter) |
 
     Informational: "What's the weather usually like in Pune in January?" searched and

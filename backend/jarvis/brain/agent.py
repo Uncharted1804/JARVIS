@@ -169,7 +169,12 @@ REMEMBER_ASK = re.compile(
     re.IGNORECASE,
 )
 PAUSED_LINE = "Memory is paused, so I won't keep that."
-NO_SECRETS_LINE = "I don't store passwords, PINs or account numbers."
+# A "remember ..." request holding a password, PIN or account number gets this fixed
+# reply; the model isn't asked at all (ADR-0010).
+NO_SECRETS_REPLY = (
+    "I won't keep that. I don't store passwords, PINs or account numbers. "
+    "A password manager is the safe place for it."
+)
 PERSONAL_FALLBACK = "You haven't told me that yet. Want me to remember it?"
 
 
@@ -275,7 +280,7 @@ class Agent:
         self.personal_stats = GroundingStats()
         self.paused = paused  # memory is paused: save claims are dropped (ADR-0010)
         # A "remember ..." request holding a password, PIN or account number (found in the
-        # user's message before the reply): save claims dropped, then the fixed line.
+        # user's message before the reply): the fixed reply, no model call.
         self.secret = secret
         self._web_turn = False  # untrusted web content entered this turn
         self._remember_ask = False  # the user's message asks to remember something
@@ -389,7 +394,7 @@ class Agent:
         )
 
     def _claims_on(self) -> bool:
-        return self.paused or self._web_turn or self.secret
+        return self.paused or self._web_turn
 
     def _keep(self, sentence: str) -> bool:
         """False for a sentence claiming a save on a turn where nothing can be saved."""
@@ -427,10 +432,7 @@ class Agent:
                 if isinstance(ev, Done):
                     if (d := out(split.flush())) is not None:
                         yield d
-                    if self.secret:
-                        yield TextDelta((" " if released else "") + NO_SECRETS_LINE)
-                        released = True
-                    elif self.paused and (self._remember_ask or self.claims_dropped):
+                    if self.paused and (self._remember_ask or self.claims_dropped):
                         yield TextDelta((" " if released else "") + PAUSED_LINE)
                         released = True
                 yield ev
@@ -506,6 +508,10 @@ class Agent:
         return {"role": "tool", "tool_call_id": call.id, "name": call.name, "content": content}
 
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
+        if self.secret:
+            yield TextDelta(NO_SECRETS_REPLY)
+            yield Done(usage=Usage(), stop_reason="end_turn", model=self.provider.model, content=[])
+            return
         schemas = self.executor.registry.schemas() if self.executor else []
         msgs: list[Message] = list(history)
         usage = Usage()
