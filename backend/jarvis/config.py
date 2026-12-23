@@ -242,10 +242,10 @@ class WebToolsConfig(BaseModel):
     step_cap_s: float = Field(default=8.0, gt=0, le=60)
     data_domains: dict[str, list[str]] = Field(
         default_factory=lambda: {
-            "weather": ["holiday-weather.com", "accuweather.com", "timeanddate.com"],
+            "weather": ["holiday-weather.com", "accuweather.com"],
             "price": ["xe.com", "coinmarketcap.com"],
             "score": ["espn.in", "espn.com", "bbc.com"],
-            "time": ["railyatri.in", "timeanddate.com", "flightaware.com"],
+            "time": ["railyatri.in"],
         }
     )
     # "Latest" queries: news from the last month, newest first; results older than this

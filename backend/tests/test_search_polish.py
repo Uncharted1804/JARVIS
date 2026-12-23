@@ -354,3 +354,24 @@ async def test_site_results_about_something_else_are_dropped() -> None:
     )
     r = await tool.run(tool.params(query="PlayStation 5 Pro price in India"), TurnContext("s"))
     assert "coinmarketcap" not in r.content and "gives the figure" in r.content
+
+
+async def test_unread_site_results_dont_push_the_main_results_out() -> None:
+    rows = [
+        {"title": f"Pune news {i}", "url": f"https://s{i}.test/{i}", "snippet": "Pune today."}
+        for i in range(1, 6)
+    ]
+    site = [
+        {"title": f"Pune forecast {i}", "url": f"https://www.accuweather.com/{i}", "snippet": ""}
+        for i in range(1, 4)
+    ]
+    reader = FakeReader({})  # nothing readable
+    tool = WebSearchTool(
+        SiteSearch(rows, site),
+        reader=reader,
+        read_pages=2,
+        data_domains={"weather": ["accuweather.com"]},
+    )
+    r = await tool.run(tool.params(query="weather in Pune this month"), TurnContext("s"))
+    assert "accuweather" not in r.content
+    assert all(f"Pune news {i}" in r.content for i in range(1, 6))

@@ -522,6 +522,7 @@ class WebSearchTool:
             if self.extra_reads and (not pages or not has(intent)):
                 budget = min(self.extra_budget_s, self.step_cap_s - (self._now() - t0))
                 t1 = self._now()
+                more: list[dict[str, str]] = []
                 if budget > 0 and sites is not None:
                     # The site-limited search has been running since the start; its
                     # results go first among the extra reads (they're data-rich sites).
@@ -534,10 +535,12 @@ class WebSearchTool:
                         if r["url"] not in seen
                         and mentions(f"{r.get('title', '')} {r.get('url', '')}", subjects)
                     ]
-                    rows = more + rows
                     budget -= self._now() - t1
                 if budget > 0:
-                    await self._read_more(rows, pages, spare, failed, intent, budget, timing)
+                    await self._read_more(more + rows, pages, spare, failed, intent, budget, timing)
+                # A site result is shown only if its page was read: its snippet rarely
+                # holds the figure, and it must not push the main results out of the list.
+                rows = rows + [r for r in more if r["url"] in pages]
             missing = not has(intent)
         if sites is not None and not sites.done():
             sites.cancel()

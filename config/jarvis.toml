@@ -57,10 +57,10 @@ step_cap_s = 8
 recent_days = 30            # "latest ..." questions: news from the last month, newest first
 
 [tools.web.data_domains]
-weather = ["holiday-weather.com", "accuweather.com", "timeanddate.com"]
+weather = ["holiday-weather.com", "accuweather.com"]
 price = ["xe.com", "coinmarketcap.com"]
 score = ["espn.in", "espn.com", "bbc.com"]
-time = ["railyatri.in", "timeanddate.com", "flightaware.com"]
+time = ["railyatri.in"]
 
 [memory]
 # Sessions and long-term memory in %LOCALAPPDATA%\JARVIS\memory.db (ADR-0010).
