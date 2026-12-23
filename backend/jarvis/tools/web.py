@@ -172,6 +172,18 @@ class DdgsSearch:
         parts = dict([p async for p in self.search_parts(query, max_results)])
         return interleave([parts[i] for i in sorted(parts)], max_results)
 
+    async def search_sites(
+        self, query: str, domains: tuple[str, ...], max_results: int
+    ) -> list[dict[str, str]]:
+        """A web search limited to these sites (for a needs-data query); [] on failure."""
+        q = f"{query} " + " OR ".join(f"site:{d}" for d in domains)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(self._query, "text", q, max_results), self.timeout_s
+            )
+        except (SearchError, TimeoutError):
+            return []
+
 
 def _row_date(row: dict[str, str]) -> dt.date | None:
     try:
@@ -397,6 +409,15 @@ class WebSearchTool:
         rows = self._order(interleave([parts[i] for i in sorted(parts)], total), recent)
         return rows, pages, failed
 
+    async def _site_rows(
+        self, task: asyncio.Task[list[dict[str, str]]], budget_s: float
+    ) -> list[dict[str, str]]:
+        """The site-limited search's results, waiting at most budget_s for them."""
+        done, _ = await asyncio.wait({task}, timeout=max(0.0, budget_s))
+        if not done or task.cancelled() or task.exception() is not None:
+            return []
+        return task.result()
+
     def _preferred(self, url: str, intent: str) -> bool:
         host = _domain(url).lower()
         return any(host == d or host.endswith("." + d) for d in self.data_domains.get(intent, ()))
@@ -459,11 +480,22 @@ class WebSearchTool:
         intent = needs_data(args.query)
         recent = is_recent(args.query)
         t0 = self._now()
+        # A needs-data query also searches its data-rich sites, in parallel; the results
+        # are used only if the main search's pages and snippets lack the figure.
+        sites: asyncio.Task[list[dict[str, str]]] | None = None
+        site_search = getattr(self.provider, "search_sites", None)
+        domains = self.data_domains.get(intent or "", ())
+        if intent is not None and self.extra_reads and domains and site_search is not None:
+            sites = asyncio.ensure_future(site_search(args.query, domains, self.extra_reads + 2))
         try:
             rows, pages, failed = await self._search_and_read(args, timing, recent)
         except SearchError as e:
+            if sites is not None:
+                sites.cancel()
             return ToolResult.fail(f"web search unavailable: {e}. Tell the user.", summary)
         if not rows:
+            if sites is not None:
+                sites.cancel()
             return ToolResult(
                 content="No results.",
                 summary=summary,
@@ -479,16 +511,26 @@ class WebSearchTool:
 
         def has(intent: str) -> bool:
             return any(has_figure(p.text, intent) for p in pages.values()) or any(
-                has_figure(r.get("snippet", ""), intent) for r in rows
+                has_figure(f"{r.get('title', '')}. {r.get('snippet', '')}", intent) for r in rows
             )
 
         missing = False
         if intent is not None:
             if self.extra_reads and (not pages or not has(intent)):
                 budget = min(self.extra_budget_s, self.step_cap_s - (self._now() - t0))
+                t1 = self._now()
+                if budget > 0 and sites is not None:
+                    # The site-limited search has been running since the start; its
+                    # results go first among the extra reads (they're data-rich sites).
+                    more = await self._site_rows(sites, budget)
+                    seen = {r["url"] for r in rows}
+                    rows = [r for r in more if r["url"] not in seen] + rows
+                    budget -= self._now() - t1
                 if budget > 0:
                     await self._read_more(rows, pages, spare, failed, intent, budget, timing)
             missing = not has(intent)
+        if sites is not None and not sites.done():
+            sites.cancel()
         # Pages read come first (best-ranked first; for a needs-data query, pages with the
         # figure first), then snippets. Per-page text shrinks when more than read_pages
         # were read, so the total stays about the same.

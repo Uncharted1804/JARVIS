@@ -275,3 +275,47 @@ async def test_extra_reads_skipped_when_the_step_cap_is_spent() -> None:
     r = await tool.run(tool.params(query="Pune weather January"), TurnContext("s"))
     assert "extra_reads" not in r.timing and r.summary.endswith("(read 2 pages)")
     assert "None of these gives the figure asked for." in r.content
+
+
+class SiteSearch(FakeSearch):
+    """A provider whose site-limited search returns a data-rich page."""
+
+    def __init__(self, rows, site_rows) -> None:
+        super().__init__(rows)
+        self.site_rows = site_rows
+        self.site_calls: list[tuple[str, tuple[str, ...]]] = []
+
+    async def search_sites(self, query, domains, max_results):
+        self.site_calls.append((query, tuple(domains)))
+        return self.site_rows
+
+
+async def test_the_site_search_supplies_the_figure_when_the_main_one_lacks_it() -> None:
+    rows = _weather_rows(2)
+    xe = {"title": "USD to INR", "url": "https://www.xe.com/usd-inr", "snippet": "Convert"}
+    reader = FakeReader(
+        {
+            "https://s1.test/1": "Rupee news.",
+            "https://s2.test/2": "Dollar news.",
+            "https://www.xe.com/usd-inr": "1.00 USD = 92.86 INR",
+        }
+    )
+    search = SiteSearch(rows, [xe])
+    tool = WebSearchTool(
+        search, reader=reader, read_pages=2, data_domains={"price": ["xe.com", "x-rates.com"]}
+    )
+    r = await tool.run(tool.params(query="USD to INR exchange rate"), TurnContext("s"))
+    assert search.site_calls == [("USD to INR exchange rate", ("xe.com", "x-rates.com"))]
+    assert "92.86 INR" in r.content and r.content.index("92.86") < r.content.index("Rupee news")
+    assert "gives the figure" not in r.content
+    assert "https://www.xe.com/usd-inr" in [s.url for s in r.sources]
+
+
+async def test_the_site_search_is_unused_when_the_figure_is_already_there() -> None:
+    rows = _weather_rows(2)
+    xe = {"title": "USD to INR", "url": "https://www.xe.com/usd-inr", "snippet": "Convert"}
+    reader = FakeReader({"https://s1.test/1": "1 USD = 92.86 INR today.", "https://s2.test/2": "x"})
+    search = SiteSearch(rows, [xe])
+    tool = WebSearchTool(search, reader=reader, read_pages=2, data_domains={"price": ["xe.com"]})
+    r = await tool.run(tool.params(query="USD to INR exchange rate"), TurnContext("s"))
+    assert "xe.com" not in r.content and "xe.com/usd-inr" not in reader.asked
