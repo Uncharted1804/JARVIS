@@ -152,6 +152,8 @@ def create_app(
         provider = make_provider(settings)
     paid = provider.paid  # cost meter + daily cap only for a paid provider (ADR-0005)
     audit = AuditLog(settings.audit.dir, log_content=settings.audit.log_content)
+    if getattr(provider, "name", "") == "ollama" and hasattr(provider, "audit"):
+        provider.audit = audit  # brain.load_retry (counts only)
     # Sessions and memories on disk (ADR-0010); off: in-memory sessions, no memory.
     mcfg = settings.memory
     db = Database(mcfg.resolved_db_path()) if mcfg.enabled else None

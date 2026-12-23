@@ -81,6 +81,7 @@ class ProviderHealth:
     reachable: bool | None
     model_present: bool | None
     credential_present: bool | None = None
+    load_error: str | None = None  # the model failed to load (Ollama, ADR-0009 addendum)
 
     def as_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -91,6 +92,8 @@ class ProviderHealth:
         }
         if self.credential_present is not None:
             d["credential_present"] = self.credential_present
+        if self.load_error is not None:
+            d["load_error"] = self.load_error
         return d
 
 

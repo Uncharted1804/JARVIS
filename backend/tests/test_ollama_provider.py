@@ -431,3 +431,97 @@ async def test_think_override_per_turn_and_thinking_text_is_dropped() -> None:
     ]
     assert seen["body"]["think"] is True
     assert [e.text for e in events if isinstance(e, TextDelta)] == ["Answer."]
+
+
+# ---- model-load retry (Phase 3a.1) ---------------------------------------------------------
+
+CUDA = {
+    "error": "llama runner process has terminated: CUDA error: shared object initialization failed"
+}
+
+
+class _Audit:
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def write(self, event: str, **fields) -> None:
+        self.events.append((event, fields))
+
+
+def _sleeps() -> tuple[list[float], object]:
+    waits: list[float] = []
+
+    async def sleep(s: float) -> None:
+        waits.append(s)
+
+    return waits, sleep
+
+
+async def test_load_error_is_retried_once_after_2_s_and_then_streams() -> None:
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(500, json=CUDA)
+        return httpx.Response(
+            200, headers={"content-type": "application/x-ndjson"}, content=_ndjson(_chunks(["Hi."]))
+        )
+
+    waits, sleep = _sleeps()
+    audit = _Audit()
+    p = _provider(handler, sleep=sleep, audit=audit)
+    events = await _collect(p)
+    assert calls["n"] == 2 and waits == [2.0]
+    assert [e.text for e in events if isinstance(e, TextDelta)] == ["Hi."]
+    assert isinstance(events[-1], Done) and p.load_error is None
+    assert audit.events == [
+        ("brain.load_retry", {"model": "qwen3:8b", "attempts": 2, "ok": True, "wait_ms": 2000})
+    ]
+
+
+async def test_load_error_twice_gives_the_error_and_sets_the_health_banner() -> None:
+    calls = {"n": 0}
+
+    def handler(request):
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen3:8b", "model": "qwen3:8b"}]})
+        calls["n"] += 1
+        return httpx.Response(500, json=CUDA)
+
+    waits, sleep = _sleeps()
+    audit = _Audit()
+    p = _provider(handler, sleep=sleep, audit=audit)
+    events = await _collect(p)
+    assert calls["n"] == 2 and waits == [2.0]
+    assert len(events) == 1 and isinstance(events[0], Error)
+    assert events[0] == map_exception(ollama.ResponseError(CUDA["error"], 500), "qwen3:8b")
+    assert audit.events[-1][1]["ok"] is False
+    h = (await p.health()).as_dict()
+    assert h["load_error"].startswith("Ollama couldn't load the model on the GPU")
+
+
+async def test_no_retry_after_tokens_were_sent() -> None:
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        body = _ndjson(_chunks(["Partial "])[:1]) + (json.dumps(CUDA) + "\n").encode()
+        return httpx.Response(200, headers={"content-type": "application/x-ndjson"}, content=body)
+
+    waits, sleep = _sleeps()
+    events = await _collect(_provider(handler, sleep=sleep))
+    assert calls["n"] == 1 and waits == []
+    assert isinstance(events[0], TextDelta) and isinstance(events[-1], Error)
+
+
+async def test_other_errors_are_not_retried() -> None:
+    calls = {"n": 0}
+
+    def handler(request):
+        calls["n"] += 1
+        return httpx.Response(500, json={"error": "something else broke"})
+
+    waits, sleep = _sleeps()
+    err = await _single_error(handler, sleep=sleep)
+    assert calls["n"] == 1 and waits == [] and err.code == "llm_error"

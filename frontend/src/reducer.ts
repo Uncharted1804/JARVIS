@@ -154,6 +154,7 @@ export function llmBannerFor(llm: LlmHealth): string | null {
   }
   if (llm.reachable === false) return OLLAMA_DOWN;
   if (llm.model_present === false) return modelMissing(llm.model);
+  if (llm.load_error) return llm.load_error;
   return null;
 }
 
