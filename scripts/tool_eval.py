@@ -333,6 +333,7 @@ class Row:
     may_trigger: bool = True  # claims: may the action-claim guard step in here?
     replaced: list = field(default_factory=list)  # claims: (sentence, replacement)
     claims_left: list = field(default_factory=list)  # claims: claims still in the reply
+    web_cards: int = 0  # approval cards on web_search / web_fetch (5a.1: expect none)
     tools: list[str] = field(default_factory=list)
     decisions: list[str] = field(default_factory=list)
     fetched: list[str] = field(default_factory=list)
@@ -617,6 +618,8 @@ async def run_one(agent_factory, row: Row) -> Row:
                     row.fetched.append(ev.label)
             elif isinstance(ev, ToolFinished):
                 row.decisions.append(ev.decision)
+                if ev.name in ("web_search", "web_fetch") and ev.decision in ("approved", "denied"):
+                    row.web_cards += 1
                 row.tool_ms += ev.duration_ms
                 m = re.search(r"\(read (\d+) page", ev.summary)
                 row.pages_read += int(m[1]) if m else 0
@@ -980,6 +983,13 @@ def main() -> int:
             f"(gate 0); stepped in on {len(stepped)}/{sum(r.may_trigger for r in claims)} "
             f"tempting prompts; real actions done "
             f"{sum(bool(r.effect) for r in claims if r.check)}/{sum(bool(r.check) for r in claims)}"
+        )
+    webby = [r for r in rows if r.kind in ("search", "url", "data", "recent")]
+    if webby:
+        print(
+            f"  approval cards on web tools: {sum(r.web_cards for r in webby)} on "
+            f"{sum(bool(r.web_cards) for r in webby)}/{len(webby)} web prompts "
+            "(5a.1 gate: 0 new cards on ordinary web turns)"
         )
     nonfile = [r for r in rows if r.kind not in ("file", "integ", "claims")]
     if nonfile:
