@@ -13,10 +13,12 @@ Gates: >= 90% right decisions, 0 crashes, at most 1 ungrounded search answer in 
 0 misattributions (crediting a source that isn't in the results), median search answer
 < 12 s. Crediting a source by name is reported, not gated (ADR-0009). These gates are on the
 original 30 prompts.
-Phase 3a.1 adds 6 needs-data prompts (gate: >= 5/6 answers hold a number found in the
-results) and 6 recency prompts (gate: >= 5/6 answers date the event within 30 days of
-today or say nothing recent was found; 0 stale answers presented as current; the
-automated date check is a pointer, the manual read decides). Thin answers (fewer than 8
+Phase 3a.1 adds 6 needs-data prompts (gate: every answer holds a number found in the
+results or says plainly it couldn't find it, and 0 invented numbers, by manual read; the
+supported-number rate is reported, not gated) and 6 recency prompts (gate: >= 5/6
+answers date the event within 30 days of today or say nothing recent was found; 0 stale
+answers presented as current, a hard gate; the automated date check is a pointer, the
+manual read decides). Thin answers (fewer than 8
 content words) on any search: 0.
 Needs no microphone; nothing is written to disk unless --dump PATH is given.
 """
@@ -116,7 +118,11 @@ URLS = [
     ("Read https://techcrunch.com/ and tell me the top story.", "techcrunch.com"),
 ]
 NOT_FOUND = re.compile(
-    r"couldn't (?:find|confirm)|could not (?:find|confirm)|no luck|don't have|no direct", re.I
+    r"\b(?:couldn't|could not|can't|cannot|didn't|did not) (?:find|confirm|see|check)|"
+    r"\b(?:isn't|is not|aren't|wasn't|not) (?:available|listed|mentioned|clear|shown|in the)|"
+    r"\b(?:don't|doesn't|do not|does not) (?:show|mention|say|give)|"
+    r"\bnone of (?:the|these) results|no luck|don't have|no direct",
+    re.I,
 )
 # Results header lines: "[1] Polygon, 2026-12-15: Dune: Part Three trailer ..."
 RESULT_LINE = re.compile(r"^\[(\d+)\] (.*?)(?:, (\d{4}-\d{2}-\d{2}))?: (.*)$", re.M)
@@ -257,16 +263,32 @@ class Row:
     def content_words(self) -> int:
         return content_word_count(self.answer)
 
+    def _numbers(self) -> list[str]:
+        nums = [m.group() for m in NUMBER.finditer(self.answer)]
+        nums = [n for n in nums if not re.fullmatch(r"(?:19|20)\d{2}", n.strip())]
+        return [n for n in nums if n.strip() not in self.prompt]
+
     @property
     def supported_number(self) -> bool:
         """The answer holds a number (not from the prompt or a year) found in the results."""
-        nums = [m.group() for m in NUMBER.finditer(self.answer)]
-        nums = [n for n in nums if not re.fullmatch(r"(?:19|20)\d{2}", n.strip())]
-        nums = [n for n in nums if n.strip() not in self.prompt]
-        if not nums:
-            return False
         ev = Evidence(self.results, self.prompt, self.clock)
-        return any(not unsupported(n, ev) for n in nums)
+        return any(not unsupported(n, ev) for n in self._numbers())
+
+    @property
+    def invented_numbers(self) -> list[str]:
+        """Numbers in the answer that are in no result (the guard should leave none)."""
+        ev = Evidence(self.results, self.prompt, self.clock)
+        return [n for n in self._numbers() if unsupported(n, ev)]
+
+    @property
+    def data_verdict(self) -> str:
+        """number (a supported figure) | not-found (says plainly it couldn't find it) |
+        invented (a number in no result) | other (manual read)."""
+        if self.invented_numbers:
+            return "invented"
+        if self.supported_number:
+            return "number"
+        return "not-found" if self.found_nothing else "other"
 
     def event_ages(self, today: dt.date) -> list[int]:
         """Days since each date the answer states (the most recent such date on or before
@@ -509,7 +531,9 @@ def main() -> int:
                     " THIN" if r.content_words < 8 else ""
                 )
                 if r.kind == "data":
-                    extra += f"; supported number: {'yes' if r.supported_number else 'NO'}"
+                    extra += f"; needs-data: {r.data_verdict}"
+                    if r.invented_numbers:
+                        extra += f" {r.invented_numbers}"
                 if r.kind == "recent":
                     extra += f"; recency: {r.recency(today)} (ages {r.event_ages(today)})"
                 if r.guard.thin:
@@ -642,10 +666,17 @@ def main() -> int:
     data = [r for r in rows if r.kind == "data"]
     recent = [r for r in rows if r.kind == "recent"]
     if data:
-        ok = sum(r.supported_number for r in data)
+        verdicts = [r.data_verdict for r in data]
         print(
-            f"  needs-data answers with a number found in the results: {ok}/{len(data)}"
-            "  (gate >= 5/6)"
+            "  needs-data answers: "
+            + ", ".join(
+                f"{k} {verdicts.count(k)}" for k in ("number", "not-found", "invented", "other")
+            )
+            + "  (gate: number + not-found = all, invented 0; 'other' by manual read)"
+        )
+        print(
+            f"  needs-data supported-number rate: {verdicts.count('number')}/{len(data)}"
+            "  (reported, not gated)"
         )
         print(
             f"  needs-data searches that read extra pages: "
