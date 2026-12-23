@@ -52,7 +52,11 @@ def test_needs_data(query: str, intent: str | None) -> None:
         ("Arsenal beat Spurs 2-1", "score", True),
         ("A thrilling match in Pune", "score", False),
         ("Departs at 16:55 from CSMT", "time", True),
-        ("Launch set for 28 December", "time", True),
+        ("Launch set for 28 December", "time", False),  # a date isn't a clock time
+        ("Deccan Queen, Pune Intercity cancelled till July 17", "time", False),
+        ("leaves at 7.15 am", "time", True),
+        ("The 12124 departs PUNE JN at 07:15.", "time", True),
+        ("doors open at 7 pm", "time", True),
         ("Launch coming soon", "time", False),
     ],
 )

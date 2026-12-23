@@ -70,10 +70,11 @@ _FIGURE = {
     "score": re.compile(
         r"\b\d{1,3}\s?[-\u2013/]\s?\d{1,3}\b|\b\d+\s+(?:runs|wickets|goals|points)\b"
     ),
+    # A clock time ("07:15", "7.15 am", "7 pm"), not a date: "July 17" in a news
+    # headline isn't a departure time.
     "time": re.compile(
-        r"\b\d{1,2}[:.]\d{2}\b|\b\d{1,2}\s?(?:am|pm)\b|\b\d{4}-\d{2}-\d{2}\b"
-        r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)"
-        r"|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}\b",
+        r"\b(?:[01]?\d|2[0-3])[:.][0-5]\d(?:\s?[ap]\.?m\.?)?(?![\d:]|\.\d)"
+        r"|\b(?:1[0-2]|0?[1-9])\s?[ap]\.?m\b\.?",
         re.I,
     ),
     "count": re.compile(r"\d"),
@@ -140,6 +141,18 @@ def mentions(text: str, subjects: tuple[str, ...]) -> bool:
     if not subjects:
         return True
     return bool(re.search(r"\b(?:" + "|".join(re.escape(w) for w in subjects) + ")", text, re.I))
+
+
+_SEARCH_ASK = re.compile(
+    r"\b(?:search|look\s+(?:it\s+|that\s+)?up|check|google|find\s+out)\b", re.I
+)
+
+
+def search_intent(text: str) -> bool:
+    """Is the user's message likely to need a web search (a needs-data or recency
+    question, or an explicit "search / look up / check")? Decides the early spoken
+    filler only; the model still decides whether to search."""
+    return bool(needs_data(text) or is_recent(text) or _SEARCH_ASK.search(text))
 
 
 def is_recent(query: str) -> bool:
