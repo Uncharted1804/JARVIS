@@ -103,6 +103,22 @@ background job asks the local model (think off) for 2–4 dated sentences. It ne
 runs while a reply streams or the voice is busy, and a new chat turn cancels it.
 `memory.episodes` switches it off.
 
+**Private sessions (Phase 5a.1).** JARVIS's replies can quote a file, and episodes are
+recalled in later sessions that never had file tools. So a session marked
+`private_data` (any MCP tool ran, ADR-0011) gets an episode built from the user's
+messages only, with a note telling the model the replies were left out on purpose. Both
+paths do this: the idle `tick` and `on_delete`. The audit marks the job `user_only`.
+Ordinary sessions still summarise both sides. What was checked for other paths:
+- The extractor sees only the user's message (≤ 2000 characters) and the live memory
+  list, never JARVIS's replies or tool results, so it can't store file text.
+- `memory_save` isn't offered to the chat model. As a precaution it declares
+  `level_when_private = L2`, so a later save path in a private session asks first.
+- Text the user pastes into their own message is theirs: it can be remembered like
+  anything else they say.
+Tested with a file holding a unique marker that a reply quotes: the marker reaches
+neither the episode prompt nor the `memories` table, on either path
+(`tests/test_hardening.py`).
+
 ## Eval results (qwen3:8b, think off, 29 cases)
 
 Gates: explicit saves ≥ 5/6, spurious ≤ 1/5, recall ≥ 5/6, don't-know 2/2,
@@ -146,6 +162,8 @@ and don't-know are judged by required terms plus a manual read of every answer.
 - On other turns the model's wording can still mislead without claiming a save.
 - Recall puts every live note in every prompt, about 600 tokens at most.
 - No encryption at rest (SECURITY.md; SUGGESTIONS S20).
+- A private session's episode loses what JARVIS did in it (it knows only what the
+  user asked), so recall of such a chat is thinner.
 
 ## Consequences
 - Memory decisions no longer depend on the chat model's tool calling, and the
