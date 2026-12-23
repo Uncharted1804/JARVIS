@@ -428,7 +428,9 @@ def create_app(
         # it had enough turns that no summary covers yet.
         if episodes is not None and repo is not None:
             msgs = await repo.messages(sid)
-            await episodes.on_delete(sid, msgs, s.user_turns, s.summarized_turns)
+            await episodes.on_delete(
+                sid, msgs, s.user_turns, s.summarized_turns, private=s.private_data
+            )
         store.delete(sid)
         audit.write("session.deleted", session_id=sid)
 
