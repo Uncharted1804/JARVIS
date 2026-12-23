@@ -640,6 +640,7 @@ def test_a_file_turn_gets_the_mcp_tools_and_others_dont_start_it(
     assert srv["status"] == "running" and srv["pid"]
     turn = [e for e in _audit(settings) if e.get("event") == "mcp.turn"]
     assert turn and turn[-1]["exposed"] == 2
+    assert "JARVIS-Files folder" in (p.context_seen[1] or "")
 
 
 def test_the_tool_budget_caps_what_a_turn_offers(make_client, settings, box: Path) -> None:

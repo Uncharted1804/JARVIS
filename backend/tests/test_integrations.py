@@ -113,12 +113,12 @@ def test_an_unconnected_integration_turn_has_no_tools_and_a_note(make_client, ca
         make_client,
         catalog,
         "Check my Gmail",
-        ["Gmail isn't connected yet. ", "Connecting it needs a Google sign-in."],
+        ["Gmail isn't connected yet. ", "Connecting it needs a Google sign-in. ", "Want a to-do?"],
     )
     assert p.tools_seen == [None] or p.tools_seen == [[]]
     assert "Gmail isn't connected to JARVIS yet" in (p.context_seen[0] or "")
     assert not {"tool_started", "approval_request"} & {m["type"] for m in msgs}
-    assert said == "Gmail isn't connected yet. Connecting it needs a Google sign-in."
+    assert said == "Gmail isn't connected yet. Connecting it needs a Google sign-in. Want a to-do?"
 
 
 def test_an_invented_result_is_replaced_by_the_fixed_line(make_client, settings, catalog) -> None:
@@ -129,8 +129,8 @@ def test_an_invented_result_is_replaced_by_the_fixed_line(make_client, settings,
         ["You have 3 new emails from Priya. ", "One is about the invoice."],
     )
     assert "3 new emails" not in said and "Priya" not in said and "invoice" not in said
-    assert said == "Gmail isn't connected yet, so I can't see that."
-    assert said.endswith("Gmail isn't connected yet, so I can't see that.")
+    assert said.startswith("Gmail isn't connected yet, so I can't see that. Connecting it needs ")
+    assert said.endswith("Want me to note connecting Gmail as a to-do?")
     events = [
         json.loads(line)
         for f in settings.audit.dir.glob("audit-*.jsonl")
@@ -148,10 +148,27 @@ def test_a_calendar_and_a_github_turn(make_client, catalog) -> None:
     ):
         p, _, said = _turn(make_client, catalog, text, ["Sorry, I can't check that yet."])
         assert f"{name} isn't connected to JARVIS yet" in (p.context_seen[0] or "")
-        assert said == "Sorry, I can't check that yet."
+        # What the model left out, code adds: not connected, what it needs, a to-do.
+        assert said.startswith(f"{name} isn't connected yet. Sorry, I can't check that yet. ")
+        assert "Connecting it needs " in said and said.endswith("as a to-do?")
 
 
 def test_a_passing_mention_is_an_ordinary_turn(make_client, catalog) -> None:
     p, _, _ = _turn(make_client, catalog, "I'll mail the letter tomorrow", ["Okay."])
     assert "isn't connected" not in (p.context_seen[0] or "")
     assert p.tools_seen[0] and p.tools_seen[0][0]["function"]["name"] == "get_time"
+
+
+def test_complete_adds_only_what_is_missing(catalog) -> None:
+    gmail = next(e for e in catalog if e.key == "gmail")
+    full = [
+        "Gmail isn't connected yet. ",
+        "It needs a Google sign-in. ",
+        "Want me to note it as a to-do?",
+    ]
+    assert gmail.complete(full, False) == " ".join(x.strip() for x in full)
+    spotify = next(e for e in catalog if e.key == "spotify")
+    out = spotify.complete(["Need me to open the browser for you?"], False)
+    assert out.startswith("Spotify isn't connected yet. Need me to open the browser")
+    assert "Connecting it needs a Spotify account sign-in" in out  # "Need me" isn't it
+    assert gmail.complete([], True).startswith("Gmail isn't connected yet, so I can't see that.")

@@ -680,36 +680,34 @@ class Agent:
         return RECENCY_DATE.format(site=site, when=when)
 
     async def run(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:
-        """The turn. On an unconnected-integration turn, sentences claiming the service's
-        data are dropped and the fixed line said once instead (ClaimGuard)."""
+        """The turn. On an unconnected-integration turn the (short) reply is held to its
+        end: sentences claiming the service's data are dropped (ClaimGuard), and code adds
+        whatever it left out of: not connected, what connecting needs, a to-do offer."""
         if self.integration is None:
             async for ev in self._run_web(history, ctx):
                 yield ev
             return
         guard = ClaimGuard(self.integration)
         split = SentenceSplitter()
-        fixed = self.integration.fixed_line()
-        said: list[str] = []
+        kept: list[str] = []
+
+        def take(sentence: str) -> None:
+            # After one made-up claim the rest elaborates on it: drop it all.
+            if self.integration_dropped or guard.claims(sentence):
+                self.integration_dropped += 1
+            else:
+                kept.append(sentence)
+
         async for ev in self._run_web(history, ctx):
             if isinstance(ev, TextDelta):
                 for sentence in split.feed(ev.text):
-                    # After one made-up claim the rest elaborates on it: drop it all.
-                    if self.integration_dropped or guard.claims(sentence):
-                        self.integration_dropped += 1
-                    else:
-                        said.append(sentence)
-                        yield TextDelta(sentence)
+                    take(sentence)
                 continue
             if isinstance(ev, Done):
                 rest = split.flush()
-                if rest and (self.integration_dropped or guard.claims(rest)):
-                    self.integration_dropped += 1
-                elif rest:
-                    said.append(rest)
-                    yield TextDelta(rest)
-                if self.integration_dropped and fixed not in "".join(said):
-                    text = "".join(said)
-                    yield TextDelta(fixed if not text or text[-1:].isspace() else " " + fixed)
+                if rest:
+                    take(rest)
+                yield TextDelta(self.integration.complete(kept, bool(self.integration_dropped)))
             yield ev
 
     async def _run_web(self, history: list[Message], ctx: TurnContext) -> AsyncIterator[AgentEvent]:

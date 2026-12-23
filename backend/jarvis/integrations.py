@@ -19,6 +19,17 @@ from pydantic import BaseModel, Field
 from jarvis.config import config_dir
 
 FIXED_LINE = "{name} isn't connected yet, so I can't see that."
+OPENER = "{name} isn't connected yet."
+NEEDS_LINE = "Connecting it needs {needs}; the steps are in the Capabilities panel."
+TODO_LINE = "Want me to note connecting {name} as a to-do?"
+# What the reply must hold; code adds whatever the model left out (Integration.complete).
+SAYS_NOT_CONNECTED = re.compile(r"\b(?:isn\W?t|is not|not|aren\W?t)\s+(?:yet\s+)?connected", re.I)
+SAYS_NEEDS = re.compile(
+    r"\b(?:it|this|that|connecting(?: it| \w+)?|you(?:\W?d)?)\s+(?:would\s+)?(?:needs?|requires?)\b"
+    r"|\bsign[- ]?in\b|\boauth\b|\btoken\b|\bapi key\b|\bdeveloper app\b",
+    re.I,
+)
+OFFERS_TODO = re.compile(r"\bto-?do\b|\bremind(?:er)?\b|\bnote (?:it|that|this|connecting)", re.I)
 
 NOTE = (
     "{name} isn't connected to JARVIS yet: you can't see or change anything in it, and no "
@@ -59,6 +70,21 @@ class Integration(BaseModel):
 
     def fixed_line(self) -> str:
         return FIXED_LINE.format(name=self.name)
+
+    def complete(self, kept: list[str], dropped: bool) -> str:
+        """The reply: the model's sentences that claim nothing, plus whatever it left
+        out of the three things it must say (not connected, what it needs, a to-do)."""
+        text = " ".join(s.strip() for s in kept if s.strip())
+        parts = [text] if text else []
+        if not SAYS_NOT_CONNECTED.search(text):
+            parts.insert(0, self.fixed_line() if dropped else OPENER.format(name=self.name))
+        elif dropped:
+            parts.append(self.fixed_line())
+        if not SAYS_NEEDS.search(text):
+            parts.append(NEEDS_LINE.format(needs=_join(self.needs, "and")))
+        if not OFFERS_TODO.search(text):
+            parts.append(TODO_LINE.format(name=self.name))
+        return " ".join(parts)
 
     def as_dict(self) -> dict[str, Any]:
         return self.model_dump(exclude={"claims", "keywords"}) | {"keywords": self.keywords}

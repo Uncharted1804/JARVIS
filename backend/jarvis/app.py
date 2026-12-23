@@ -24,7 +24,7 @@ from jarvis.brain.factory import make_provider
 from jarvis.brain.provider import Done, Error, LLMProvider, TextDelta
 from jarvis.config import Settings
 from jarvis.cost import CostTracker, response_cost
-from jarvis.integrations import Integration, load_catalog, unconnected_match
+from jarvis.integrations import Integration, load_catalog
 from jarvis.mcp.bridge import McpToolset
 from jarvis.mcp.config import McpConfig, McpConfigError, load_mcp_config, write_override
 from jarvis.mcp.manager import McpManager
@@ -46,12 +46,13 @@ from jarvis.memory.tools import MemoryForgetTool, MemorySearchTool
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
-from jarvis.tools.base import ApprovalRequest, Tool, TurnContext, tool_schema
+from jarvis.tools.base import ApprovalRequest, Tool, TurnContext
 from jarvis.tools.executor import ToolExecutor
 from jarvis.tools.factory import build_tools
-from jarvis.tools.intent import file_intent, search_intent
+from jarvis.tools.intent import search_intent
 from jarvis.tools.permissions import PermissionEngine
 from jarvis.tools.registry import ToolRegistry
+from jarvis.tools.turn import plan_turn
 from jarvis.voice.manager import VoiceManager, build_voice
 
 log = logging.getLogger(__name__)
@@ -649,7 +650,22 @@ def create_app(
         # A question about the user: a fixed note, and the answer is checked against
         # <memory> and this conversation (ADR-0010).
         personal: str | None = None
-        integration = unconnected_match(text, catalog)
+        # Which tools this turn gets (ADR-0011, jarvis.tools.turn): none and a fixed note
+        # for an unconnected integration ("check my Gmail"), the built-ins plus MCP tools
+        # for a file question (within tools.max_exposed). Other turns never touch MCP.
+        plan = await plan_turn(
+            text,
+            catalog=catalog,
+            toolset=toolset,
+            base=registry.schemas(),
+            max_exposed=settings.tools.max_exposed,
+        )
+        integration = plan.integration
+        turn_tools = plan.schemas
+        if plan.note:
+            context = f"{context}\n{plan.note}" if context else plan.note
+        if integration is not None:
+            audit.write("integration.missing", session_id=sid, integration=integration.key)
         if memory is not None and integration is None and asks_about_user(text):
             note = PERSONAL_NOTE.format(user=settings.persona.user_name or "the user")
             context = f"{context}\n{note}" if context else note
@@ -688,23 +704,6 @@ def create_app(
                 group.add(t)
                 t.add_done_callback(group.discard)
 
-        # Which tools this turn gets (ADR-0011): none for an unconnected integration
-        # ("check my Gmail": a fixed note instead), else the built-ins plus MCP tools for
-        # a file question, within tools.max_exposed. Other turns never touch MCP.
-        turn_tools: list[dict[str, Any]] | None = None
-        mcp_ms = 0
-        if integration is not None:
-            context = f"{context}\n{integration.note()}" if context else integration.note()
-            audit.write("integration.missing", session_id=sid, integration=integration.key)
-        else:
-            t_mcp = time.monotonic()
-            groups = file_intent(text)
-            extra = await toolset.for_turn(groups) if groups else []
-            if extra:
-                base = registry.schemas()
-                room = max(0, settings.tools.max_exposed - len(base))
-                turn_tools = base + [tool_schema(t) for t in extra[:room]]
-            mcp_ms = int((time.monotonic() - t_mcp) * 1000)
         agent = Agent(
             provider,
             executor if (registry.enabled or turn_tools) else None,
@@ -814,12 +813,13 @@ def create_app(
                             integration=integration.key,
                             dropped=agent.integration_dropped,
                         )
-                    if turn_tools is not None or mcp_ms:
+                    if plan.mcp_tools:  # counts and names only
                         audit.write(
                             "mcp.turn",
                             session_id=sid,
-                            exposed=len(turn_tools or []),
-                            select_ms=mcp_ms,
+                            exposed=len(plan.mcp_tools),
+                            tools=plan.mcp_tools,
+                            select_ms=round(plan.select_ms, 1),
                         )
                     if agent.tool_text_reprompted:  # counts only, never the text
                         audit.write(
