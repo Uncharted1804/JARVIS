@@ -19,6 +19,11 @@ class Level(StrEnum):
     L3 = "L3"  # restricted: always refused in Phase 3a
 
 
+class ArgumentRefused(ValueError):
+    """A tool's guard refused the arguments before the call (e.g. a path outside the
+    sandbox). The message is for the model and the user; it never echoes the path."""
+
+
 @dataclass(frozen=True)
 class Source:
     title: str
