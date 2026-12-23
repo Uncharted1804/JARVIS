@@ -893,7 +893,7 @@ def create_app(
                 await _cancelled(conn, s, "".join(parts))
             # For the next turn (Phase 5a.1): what really worked, and whether files were used.
             s.actions_done |= agent.action_claims.done - {"web"}
-            s.last_turn_files = used_files
+            s.last_turn_files = used_files or bool(plan.mcp_tools)  # used, or offered
             s.busy = False
             s.task = None
 

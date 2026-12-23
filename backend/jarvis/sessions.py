@@ -90,8 +90,8 @@ class Session:
     # approval until a new session (ADR-0011). Stored, so it survives a restart.
     private_data: bool = False
     # Phase 5a.1, in memory only: the kinds of action that worked in this session (for
-    # truthful "earlier I created …"), and whether the last turn used file tools (a
-    # "go ahead" then gets them again).
+    # truthful "earlier I created …"), and whether the last turn used or was offered
+    # file tools (a "go ahead" then gets them again).
     actions_done: set[str] = field(default_factory=set)
     last_turn_files: bool = False
     busy: bool = False

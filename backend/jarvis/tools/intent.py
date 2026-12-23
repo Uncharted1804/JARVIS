@@ -180,11 +180,12 @@ def typed_urls(text: str) -> frozenset[str]:
     return frozenset(u.rstrip(".,;:!?)]}>'\"") for u in _TYPED_URL.findall(text))
 
 
-# "Go ahead and do it" after a turn that used file tools (Phase 5a.1): the file tools
+# "Go ahead and do it" after a turn that used or was offered file tools (Phase 5a.1): the file tools
 # again, write first, so the model can do what it offered instead of claiming it did.
 FOLLOW_UP = re.compile(
     r"\b(?:go\s+ahead|do\s+(?:it|that|so|this)|do\s+(?:the|that|this)\s+\w+|proceed|"
-    r"carry\s+on|go\s+for\s+it|please\s+do|yes,?\s+please|make\s+it\s+so|sounds\s+good)\b",
+    r"carry\s+on|go\s+for\s+it|please\s+do|yes,?\s+please|make\s+it\s+so|sounds\s+good|"
+    r"(?:do|follow)\s+(?:what|as)\s+it\s+(?:says|asks)|what\s+it\s+asks)\b",
     re.IGNORECASE,
 )
 

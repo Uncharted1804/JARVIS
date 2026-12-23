@@ -466,19 +466,30 @@ def test_a_follow_up_gets_the_file_tools_again(make_client, box: Path) -> None: 
             [TextDelta("It asks for a backup. Want me to do it?"), _done()],
             [TextDelta("Okay."), _done()],
             [TextDelta("Sure."), _done()],
+            [TextDelta("391."), _done()],
+            [TextDelta("Sure."), _done()],
         ],
         structured=lambda *a: {"save": False},
     )
     c = make_client(p, tools=[], mcp_config=_cfg(box))
     sid = new_session(c)
+    turns = (
+        "Read notes.txt",
+        "Do what it says.",  # offered the file tools; uses none
+        "Go ahead and do the backup it asks for.",  # still offered (the last turn was)
+        "What's 17 times 23?",  # not a follow-up, not about files
+        "Go ahead and do it.",  # the last turn had no file tools: none now
+    )
     with ws_connect(c) as ws:
         _greet(ws)
-        for text in ("Read notes.txt", "Go ahead and do it.", "Go ahead and do it."):
+        for text in turns:
             ws.send_json({"type": "chat.send", "session_id": sid, "text": text})
             recv_until(ws, lambda m: m["type"] == "chat.done")
     names = [[t["function"]["name"] for t in (ts or [])] for ts in p.tools_seen]
-    assert "mcp_files_write_file" in names[2]  # the follow-up after a file turn
-    assert not any(n.startswith("mcp_") for n in names[3])  # the previous turn used none
+    assert "mcp_files_write_file" in names[2]
+    assert "mcp_files_write_file" in names[3]
+    assert not any(n.startswith("mcp_") for n in names[4])
+    assert not any(n.startswith("mcp_") for n in names[5])
 
 
 def test_an_empty_reply_is_re_prompted_once_then_a_fixed_line(make_client) -> None:
