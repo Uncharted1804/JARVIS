@@ -50,6 +50,9 @@ from jarvis.voice.wake import (
 log = logging.getLogger(__name__)
 
 LEVEL_HZ = 12
+# Said while a web search or page read runs (search_filler), in turn; never the same one
+# twice in a row.
+FILLERS = ("Let me check.", "One sec.", "Looking that up.", "Give me a moment.")
 GPU_WARM_EVERY_S = 1.0  # keep-warm interval while listening (see FasterWhisperSTT.keep_warm)
 NO_SPEECH = "Didn't catch that. Hold the mic button (or Space) while you speak."
 MIC_BLOCKED = (
@@ -192,6 +195,8 @@ class VoiceManager:
         self._hotkeys_factory = hotkeys_factory
         self.hotkeys: Any | None = None
         self._ack = ack_tone()
+        self._fillers: dict[str, tuple[np.ndarray, int]] = {}  # text -> cached audio
+        self._filler_next = 0
 
     # ---- status ------------------------------------------------------------------------
 
@@ -250,6 +255,34 @@ class VoiceManager:
                 await comp.load()
             except Exception as e:
                 log.warning("%s warm-up failed: %s", name, e)
+        await self.prepare_fillers()
+
+    async def prepare_fillers(self) -> None:
+        """Synthesise the search fillers once, so they play with no TTS delay."""
+        if not self.cfg.search_filler or self._fillers:
+            return
+        for text in FILLERS:
+            try:
+                self._fillers[text] = await self.tts.synthesize(text)
+            except Exception as e:
+                log.warning("filler synthesis failed: %s", e)
+                return
+
+    @property
+    def filler_ready(self) -> bool:
+        return self.cfg.search_filler and len(self._fillers) == len(FILLERS)
+
+    def next_filler(self) -> str:
+        """The next filler in turn (so never the same one twice in a row)."""
+        text = FILLERS[self._filler_next % len(FILLERS)]
+        self._filler_next += 1
+        return text
+
+    async def speak_filler(self, text: str) -> None:
+        samples, sr = self._fillers[text]
+        await self.speaker.play_cached(samples, sr, text)
+        if self.audit:
+            self.audit.write("voice.filler", session_id=self.speaker.session_id, chars=len(text))
 
     async def _error(self, send: Send, session_id: str | None, code: str, msg: str) -> None:
         await send({"type": "voice.error", "session_id": session_id, "code": code, "message": msg})

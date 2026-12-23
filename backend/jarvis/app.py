@@ -524,11 +524,33 @@ def create_app(
         conn: _Connection, s: Session, text: str, mark: float | None, hands_free: bool = False
     ) -> None:
         sid = s.id
+        received = time.monotonic()
         parts: list[str] = []
         finished = False
         # Voice mode: speak the reply as it streams (sentence by sentence).
         speak = (conn.voice_mode == "voice" or hands_free) and voice.enabled
         speaking = False
+        # Search filler ("One sec."): a task waiting to speak while a web tool runs.
+        filler: asyncio.Task[None] | None = None
+        filler_fired = False
+        filler_used = False
+
+        async def _filler() -> None:
+            nonlocal speaking, filler_fired
+            vc = voice.cfg
+            wait = max(
+                vc.filler_delay_ms / 1000,
+                received + vc.filler_min_step_ms / 1000 - time.monotonic(),
+            )
+            await asyncio.sleep(wait)
+            if parts:
+                return
+            filler_fired = True
+            if not speaking:
+                speaking = await voice.speak_begin(conn, conn.send, sid, mark)
+            if speaking and voice.speaker.owner is conn:
+                await voice.speak_filler(voice.next_filler())
+
         store.add_user(s, text)
         audit.write(
             "chat.request",
@@ -617,6 +639,15 @@ def create_app(
         try:
             async for ev in gen:
                 if isinstance(ev, ToolStarted):
+                    if (
+                        speak
+                        and not parts
+                        and not filler_used
+                        and ev.name in ("web_search", "web_fetch")
+                        and voice.filler_ready
+                    ):
+                        filler_used = True
+                        filler = asyncio.create_task(_filler())
                     await conn.send(
                         {
                             "type": "tool_started",
@@ -629,6 +660,8 @@ def create_app(
                     await conn.send({"type": "state", "state": "executing", "session_id": sid})
                     continue
                 if isinstance(ev, ToolFinished):
+                    if filler is not None and not filler_fired:
+                        filler.cancel()  # the tool finished first: no filler
                     await conn.send(
                         {
                             "type": "tool_finished",
@@ -646,7 +679,9 @@ def create_app(
                 if isinstance(ev, TextDelta):
                     if not parts:
                         await conn.send({"type": "state", "state": "speaking", "session_id": sid})
-                        if speak:
+                        if filler is not None and filler_fired:
+                            await asyncio.wait({filler})  # let it finish queueing its audio
+                        if speak and not speaking:
                             speaking = await voice.speak_begin(conn, conn.send, sid, mark)
                     parts.append(ev.text)
                     await conn.send({"type": "chat.delta", "session_id": sid, "text": ev.text})
@@ -713,6 +748,8 @@ def create_app(
         except asyncio.CancelledError:
             pass
         finally:
+            if filler is not None and not filler.done():
+                filler.cancel()
             # Close the provider stream now (not at GC) so generation stops promptly.
             with contextlib.suppress(Exception):
                 await gen.aclose()  # type: ignore[attr-defined]

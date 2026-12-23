@@ -418,6 +418,14 @@ class Speaker:
             self.note("first_chunk")
             self._text_q.put_nowait((self.gen, sentence))
 
+    async def play_cached(self, samples: np.ndarray, sr: int, text: str) -> None:
+        """Queue audio synthesised earlier (a filler): it plays with no TTS delay, and
+        stop() cuts it like any speech."""
+        self.note("first_chunk")
+        self.note("first_synth")
+        self._chars += len(text)
+        await self._audio_q.put((self.gen, (samples, sr, text)))
+
     def end(self) -> None:
         for sentence in self._chunker.flush():
             self.note("first_chunk")

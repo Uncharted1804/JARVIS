@@ -149,6 +149,13 @@ class VoiceConfig(BaseModel):
     tts: TTSConfig = Field(default_factory=TTSConfig)
     wake: WakeConfig = Field(default_factory=WakeConfig)
     hotkeys: HotkeyConfig = Field(default_factory=HotkeyConfig)
+    # Spoken filler ("One sec.") while a web search or page read runs and nothing has been
+    # said yet (voice replies only). It starts filler_delay_ms after the tool starts, and
+    # never before filler_min_step_ms after the message arrived; a tool that finishes
+    # first cancels it. The fillers are synthesised once at startup.
+    search_filler: bool = True
+    filler_delay_ms: int = Field(default=300, ge=0, le=5000)
+    filler_min_step_ms: int = Field(default=700, ge=0, le=10_000)
 
     @field_validator("models_dir")
     @classmethod
