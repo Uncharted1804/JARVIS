@@ -1,11 +1,16 @@
 //! The app's own settings: `%LOCALAPPDATA%\JARVIS\desktop.json` (ADR-0012). Missing
 //! fields take their defaults; a missing file is the defaults. The app writes it back
-//! only to remember choices (full screen or window, autostart set up).
+//! only to remember choices (full screen or window, autostart set up), and then only the
+//! fields that differ from the defaults, so a later default reaches existing installs.
+//! A UTF-8 byte-order mark (Notepad can save one) is accepted.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub const BRIDGE_PORT: u16 = 8765;
+pub const DEFAULT_HOTKEY: &str = "Ctrl+Alt+Shift+J";
+/// Tried when the configured summon hotkey can't be registered.
+pub const FALLBACK_HOTKEY: &str = "Ctrl+Alt+Shift+Space";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -24,7 +29,8 @@ pub struct DesktopConfig {
     pub repo_root: PathBuf,
     /// Full path to uv.exe; empty: found on PATH or in the standard install folders.
     pub uv_path: Option<PathBuf>,
-    /// Shows and focuses JARVIS from any app (Tauri global-shortcut syntax).
+    /// Shows and focuses JARVIS from any app (Tauri global-shortcut syntax). If it can't
+    /// be registered (another app holds it), Ctrl+Alt+Shift+Space is tried instead.
     pub summon_hotkey: String,
     /// Start in the tray (no window) when launched at sign-in.
     pub start_hidden_at_sign_in: bool,
@@ -32,10 +38,9 @@ pub struct DesktopConfig {
     pub fullscreen: bool,
     /// Where the orb sits while the main window is hidden.
     pub orb_corner: Corner,
-    /// WebView2 GPU acceleration. Off by default: the GPU process alone is ~115 MB more
-    /// private memory, the difference between ~155 MB and ~270 MB with the window
-    /// hidden (gate 250 MB). Off costs CPU while the HUD is visible (measured 61% vs
-    /// 38% of one core, idle, full screen). Takes effect at the next start.
+    /// WebView2 GPU acceleration. On by default: off saves ~115 MB of private memory
+    /// (the GPU process) but costs CPU while the HUD is visible; the owner chose the CPU
+    /// (ADR-0012). Takes effect at the next start.
     pub webview_gpu: bool,
     /// Autostart was switched on after the first launch (the tray can turn it off).
     pub autostart_set_up: bool,
@@ -48,11 +53,11 @@ impl Default for DesktopConfig {
         Self {
             repo_root: default_repo_root(),
             uv_path: None,
-            summon_hotkey: "Ctrl+Alt+Space".into(),
+            summon_hotkey: DEFAULT_HOTKEY.into(),
             start_hidden_at_sign_in: false,
             fullscreen: true,
             orb_corner: Corner::BottomRight,
-            webview_gpu: false,
+            webview_gpu: true,
             autostart_set_up: false,
             tray_notice_shown: false,
         }
@@ -86,6 +91,7 @@ pub fn token_path() -> PathBuf {
 
 impl DesktopConfig {
     pub fn parse(text: &str) -> Result<Self, String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
         let cfg: Self = serde_json::from_str(text).map_err(|e| format!("desktop.json: {e}"))?;
         cfg.validate()?;
         Ok(cfg)
@@ -114,10 +120,23 @@ impl DesktopConfig {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let text =
+            serde_json::to_string_pretty(&self.non_defaults()).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
         std::fs::write(&tmp, text)?;
         std::fs::rename(tmp, path)
+    }
+
+    /// The fields that differ from the defaults (what `save` writes).
+    pub fn non_defaults(&self) -> serde_json::Map<String, serde_json::Value> {
+        let mine = serde_json::to_value(self).unwrap_or_default();
+        let base = serde_json::to_value(Self::default()).unwrap_or_default();
+        match (mine, base) {
+            (serde_json::Value::Object(m), serde_json::Value::Object(b)) => {
+                m.into_iter().filter(|(k, v)| b.get(k) != Some(v)).collect()
+            }
+            _ => serde_json::Map::new(),
+        }
     }
 
     /// The repo looks like JARVIS: `backend/jarvis` and `pyproject.toml` are there.
@@ -144,10 +163,10 @@ mod tests {
     fn empty_object_is_the_defaults() {
         let cfg = DesktopConfig::parse("{}").unwrap();
         assert_eq!(cfg, DesktopConfig::default());
-        assert_eq!(cfg.summon_hotkey, "Ctrl+Alt+Space");
+        assert_eq!(cfg.summon_hotkey, "Ctrl+Alt+Shift+J");
         assert!(cfg.fullscreen);
         assert_eq!(cfg.orb_corner, Corner::BottomRight);
-        assert!(!cfg.webview_gpu);
+        assert!(cfg.webview_gpu);
     }
 
     #[test]
@@ -197,6 +216,28 @@ mod tests {
         };
         cfg.save(&path).unwrap();
         assert_eq!(DesktopConfig::load(&path), (cfg, None));
+        // Only the changed fields are written: a later default reaches this install.
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let keys: Vec<_> = v.as_object().unwrap().keys().cloned().collect();
+        assert_eq!(keys, ["autostart_set_up", "fullscreen"]);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_utf8_bom_is_accepted() {
+        // Notepad can save UTF-8 with a byte-order mark.
+        let dir = std::env::temp_dir().join(format!("jarvis-cfg-bom-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("desktop.json");
+        std::fs::write(
+            &path,
+            b"\xEF\xBB\xBF{\"summon_hotkey\": \"Ctrl+Shift+F12\"}\r\n",
+        )
+        .unwrap();
+        let (cfg, err) = DesktopConfig::load(&path);
+        assert!(err.is_none(), "{err:?}");
+        assert_eq!(cfg.summon_hotkey, "Ctrl+Shift+F12");
         std::fs::remove_dir_all(dir).ok();
     }
 

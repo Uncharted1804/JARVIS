@@ -68,6 +68,8 @@ struct AppState {
     cfg: Mutex<DesktopConfig>,
     face: Mutex<Face>,
     quitting: AtomicBool,
+    /// The summon hotkey that registered (the configured one or the fallback).
+    summon: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -157,7 +159,7 @@ fn main_window(app: &AppHandle) -> Option<WebviewWindow> {
 
 fn show_main_now(app: &AppHandle) {
     if let Some(w) = main_window(app) {
-        set_memory_target(&w, false);
+        set_active(&w, true);
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -168,15 +170,17 @@ fn show_main_now(app: &AppHandle) {
 fn hide_main(app: &AppHandle) {
     if let Some(w) = main_window(app) {
         let _ = w.hide();
-        set_memory_target(&w, true);
+        set_active(&w, false);
     }
     update_orb(app);
 }
 
-/// Hidden windows ask WebView2 for its low memory target (Microsoft's documented way to
-/// shrink an inactive WebView); shown ones go back to normal. Nothing is unloaded: the
-/// page keeps running and stays connected.
-fn set_memory_target(w: &WebviewWindow, low: bool) {
+/// A hidden window's WebView is told so: `IsVisible` false (WebView2 then stops drawing
+/// the page: no animation frames, so no CPU for the reactor or the orb's pulse) and the
+/// low memory target (Microsoft's documented way to shrink an inactive WebView). A shown
+/// one goes back to visible and normal. Nothing is unloaded: the page's script keeps
+/// running and its WebSocket stays connected.
+fn set_active(w: &WebviewWindow, active: bool) {
     #[cfg(windows)]
     {
         let _ = w.with_webview(move |wv| {
@@ -185,14 +189,16 @@ fn set_memory_target(w: &WebviewWindow, low: bool) {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL,
             };
             use windows_core::Interface;
-            let level = if low {
-                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
-            } else {
+            let level = if active {
                 COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+            } else {
+                COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW
             };
             // SAFETY: COM calls on the webview's own controller, on its thread.
             unsafe {
-                if let Ok(core) = wv.controller().CoreWebView2() {
+                let controller = wv.controller();
+                let _ = controller.SetIsVisible(active);
+                if let Ok(core) = controller.CoreWebView2() {
                     if let Ok(v19) = core.cast::<ICoreWebView2_19>() {
                         let _ = v19.SetMemoryUsageTargetLevel(level);
                     }
@@ -221,7 +227,7 @@ fn update_orb(app: &AppHandle) {
         .unwrap_or(false);
     let want = hidden && busy;
     if orb.is_visible().unwrap_or(false) != want {
-        set_memory_target(&orb, !want);
+        set_active(&orb, want);
         let _ = if want { orb.show() } else { orb.hide() };
         applog::info(if want { "orb: shown" } else { "orb: hidden" });
     }
@@ -300,8 +306,8 @@ fn open_outside(url: &Url) {
     }
 }
 
-/// WebView2's arguments: wry's defaults, plus `--disable-gpu` unless `webview_gpu` is
-/// set. Every window must get the same ones (they share one WebView2 environment).
+/// WebView2's arguments: wry's defaults, plus `--disable-gpu` if `webview_gpu` is off
+/// (default on). Every window must get the same ones (they share one WebView2 environment).
 pub fn browser_args(gpu: bool) -> String {
     let mut args = String::from("--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection");
     if !gpu {
@@ -360,7 +366,7 @@ fn create_windows(app: &AppHandle, cfg: &DesktopConfig) -> tauri::Result<()> {
     if let Some(p) = orb_position(app, cfg.orb_corner) {
         let _ = orb.set_position(p);
     }
-    set_memory_target(&orb, true);
+    set_active(&orb, false);
     Ok(())
 }
 
@@ -375,10 +381,11 @@ fn notify_once_hidden(app: &AppHandle) {
     st.save_cfg(|c| c.tray_notice_shown = true);
     use tauri_plugin_notification::NotificationExt;
     let hotkey = st
-        .cfg
+        .summon
         .lock()
-        .map(|c| c.summon_hotkey.clone())
-        .unwrap_or_default();
+        .map(|k| k.clone())
+        .unwrap_or_default()
+        .unwrap_or_else(|| "the summon hotkey".into());
     let _ = app
         .notification()
         .builder()
@@ -473,13 +480,27 @@ fn build_tray(app: &AppHandle, tooltip: &str) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Register the summon hotkey. A failure goes to the tray tooltip and the log.
-fn register_hotkey(app: &AppHandle, spec: &str) -> Result<String, String> {
+/// Register one shortcut.
+fn register_one(app: &AppHandle, spec: &str) -> Result<String, String> {
     let shortcut = hotkey::parse(spec)?;
     app.global_shortcut()
         .register(shortcut)
         .map_err(|e| format!("{spec} couldn't be registered ({e}); another app may use it"))?;
     Ok(spec.to_string())
+}
+
+/// Register the summon hotkey: the configured one, else the fallback. Both failing goes
+/// to the tray tooltip and the log.
+fn register_hotkey(app: &AppHandle, spec: &str) -> Result<String, String> {
+    match register_one(app, spec) {
+        Ok(k) => Ok(k),
+        Err(e) if !spec.eq_ignore_ascii_case(config::FALLBACK_HOTKEY) => {
+            applog::warn(format!("hotkey: {e}; trying {}", config::FALLBACK_HOTKEY));
+            register_one(app, config::FALLBACK_HOTKEY)
+                .map_err(|e2| format!("{e}; the fallback {e2}"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// The self-test (`--self-test`): the Bridge starts, the Face connects, the window hides
@@ -564,6 +585,7 @@ pub fn run() {
             state: "idle".into(),
         }),
         quitting: AtomicBool::new(false),
+        summon: Mutex::new(None),
     });
 
     let app = tauri::Builder::default()
@@ -606,6 +628,9 @@ pub fn run() {
 
             let tooltip = match register_hotkey(&handle, &cfg.summon_hotkey) {
                 Ok(k) => {
+                    if let Ok(mut s) = state.summon.lock() {
+                        *s = Some(k.clone());
+                    }
                     applog::info(format!(
                         "hotkey: summon {k} registered (global-shortcut plugin); \
                          Ctrl+Alt+J/K/M stay with the Bridge (pynput)"
@@ -693,12 +718,14 @@ mod tests {
     }
 
     #[test]
-    fn gpu_off_by_default_keeps_wrys_defaults() {
+    fn gpu_on_by_default_keeps_wrys_defaults() {
+        let gpu = DesktopConfig::default().webview_gpu;
+        assert!(gpu);
         assert_eq!(
-            browser_args(false),
-            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-gpu"
+            browser_args(gpu),
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"
         );
-        assert!(!browser_args(true).contains("disable-gpu"));
+        assert!(browser_args(false).ends_with(" --disable-gpu"));
     }
 
     #[test]

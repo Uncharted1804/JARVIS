@@ -1,5 +1,7 @@
-//! The summon hotkey (default Ctrl+Alt+Space, global-shortcut plugin). The Bridge's pynput
-//! listener owns Ctrl+Alt+J (talk), K and M, so those are refused here.
+//! The summon hotkey (default Ctrl+Alt+Shift+J, then Ctrl+Alt+Shift+Space if another app
+//! holds it; global-shortcut plugin). The Bridge's pynput listener owns Ctrl+Alt+J (talk),
+//! K and M, so those are refused here. It matches exact modifiers, so Ctrl+Alt+Shift+J
+//! doesn't also start push-to-talk.
 
 use tauri_plugin_global_shortcut::Shortcut;
 
@@ -32,6 +34,8 @@ mod tests {
 
     #[test]
     fn the_default_parses() {
+        assert!(parse(crate::config::DEFAULT_HOTKEY).is_ok());
+        assert!(parse(crate::config::FALLBACK_HOTKEY).is_ok());
         assert!(parse("Ctrl+Alt+Space").is_ok());
         assert!(parse("ctrl+shift+j").is_ok());
     }
