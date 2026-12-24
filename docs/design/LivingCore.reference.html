@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>JARVIS living core</title>
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Saira:wght@200;300;400;500;600&family=Saira+Condensed:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#02050B}
+a{color:#8FEBFF}a:hover{color:#FFFFFF}
+.k{margin:0;font:500 15px 'Saira Condensed',sans-serif;letter-spacing:.16em;text-transform:uppercase;color:#9DB6C9}
+.shell{display:grid;grid-template-columns:minmax(280px,380px) minmax(0,1fr) minmax(280px,380px);column-gap:32px;flex:1;min-height:0}
+.nav a{padding:12px 4px;color:#B9CDDC;text-decoration:none;border-bottom:2px solid transparent}.nav a:hover{color:#FFF;border-color:currentColor}
+.act{transition:background .2s,color .2s}.act:hover{filter:brightness(1.15)}
+input::placeholder{color:#A9C0D1;opacity:1}
+button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid #FFFFFF;outline-offset:3px}
+@media (max-width:1100px){.shell{grid-template-columns:minmax(0,1fr);row-gap:32px}.mid{order:-1}.core{min-height:92vw}.lbl{margin-top:44px !important}}
+</style>
+</helmet>
+<div ref="{{rootRef}}" style="position: relative; min-height: 100vh; box-sizing: border-box; overflow: hidden; display: flex; flex-direction: column; padding: clamp(16px, 2.4vh, 28px) clamp(20px, 2.5vw, 48px) clamp(18px, 2.6vh, 32px); background: #02050B; color: #EAF6FF; font-family: Saira, sans-serif; font-size: 17px; line-height: 1.5;">
+  <canvas ref="{{canvasRef}}" role="img" aria-label="JARVIS core, {{label}}. Memory 79 percent of the 90 percent limit. Graphics memory 6.2 of 8 gigabytes." style="position: absolute; left: 0; top: 0; width: 100%; height: 100%;"></canvas>
+
+  <header style="position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 32px;">
+    <div style="font: 500 22px Saira, sans-serif; letter-spacing: .42em; color: #FFFFFF;">JARVIS</div>
+    <nav class="nav" aria-label="Sections" style="display: flex; flex-wrap: wrap; gap: 28px; font-size: 17px;">
+      <a href="#">Memory</a><a href="#">Capabilities</a><a href="#">Settings</a>
+    </nav>
+  </header>
+
+  <main class="shell" style="position: relative; margin-top: 12px;">
+    <div style="display: flex; flex-direction: column; justify-content: space-between; gap: 40px; min-width: 0;">
+      <div>
+        <div style="font: 200 clamp(64px, 9vh, 96px)/1 Saira, sans-serif; letter-spacing: -.02em; font-variant-numeric: tabular-nums;">{{clock}}</div>
+        <div style="margin-top: 8px; font-size: 20px; color: #C9DCEA;">{{date}}</div>
+        <h1 style="margin: clamp(12px, 2vh, 28px) 0 0; font: 300 clamp(24px, 2.8vh, 30px)/1.25 Saira, sans-serif;">Good evening.</h1>
+      </div>
+
+      <section style="display: flex; flex-direction: column; gap: 14px;">
+        <h2 class="k">Right now</h2>
+        <sc-for list="{{steps}}" as="s" hint-placeholder-count="4">
+          <div style="display: flex; align-items: baseline; gap: 14px; opacity: {{s.o}};"><span style="flex: none; width: 10px; height: 10px; border-radius: 50%; border: 2px solid {{s.c}}; background: {{s.f}}; box-shadow: 0 0 14px {{s.f}};"></span><span style="flex: 1;">{{s.t}}</span><span style="font: 500 17px 'Saira Condensed', sans-serif; color: #9DB6C9; font-variant-numeric: tabular-nums;">{{s.n}}</span></div>
+        </sc-for>
+      </section>
+
+      <section style="display: flex; flex-direction: column; gap: 4px;">
+        <div style="display: flex; justify-content: space-between; align-items: center;"><h2 class="k">Chats</h2><button type="button" class="act" style="height: 44px; padding: 0 4px; border: 0; background: transparent; color: {{accent}}; font: 500 17px Saira, sans-serif; cursor: pointer;">New chat</button></div>
+        <a href="#" style="padding: 10px 0; color: #FFFFFF; text-decoration: none; border-bottom: 1px solid rgba(157,182,201,.22);">Tidy up Downloads</a>
+        <a href="#" style="padding: 10px 0; color: #B9CDDC; text-decoration: none; border-bottom: 1px solid rgba(157,182,201,.22);">Latest F1 results</a>
+        <a href="#" style="padding: 10px 0; color: #B9CDDC; text-decoration: none;">Lists and tuples in Python</a>
+      </section>
+    </div>
+
+    <div class="mid" style="display: flex; flex-direction: column; align-items: center; min-width: 0;">
+      <div ref="{{coreRef}}" class="core" style="flex: 1; width: 100%; min-height: 340px;"></div>
+      <div class="lbl" style="margin-top: 4px; font: 500 22px Saira, sans-serif; letter-spacing: .34em; text-indent: .34em; text-transform: uppercase; color: {{accent}};">{{label}}</div>
+      <p aria-live="polite" style="margin: 6px 0 14px; min-height: 2.7em; max-width: 760px; text-align: center; text-wrap: balance; font: 300 clamp(23px, 2.8vh, 30px)/1.35 Saira, sans-serif; color: #FFFFFF;">{{caption}}</p>
+      <sc-if value="{{asking}}" hint-placeholder-val="{{false}}">
+        <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 14px;">
+          <button type="button" class="act" onClick="{{approve}}" style="height: 60px; padding: 0 40px; border: 0; border-radius: 30px; background: {{accent}}; color: #1A0E00; font: 600 19px Saira, sans-serif; cursor: pointer;">Move the files</button>
+          <button type="button" class="act" onClick="{{deny}}" style="height: 60px; padding: 0 32px; border: 1px solid rgba(234,246,255,.45); border-radius: 30px; background: rgba(2,5,11,.6); color: #FFFFFF; font: 500 19px Saira, sans-serif; cursor: pointer;">Don’t move them</button>
+        </div>
+      </sc-if>
+      <sc-if value="{{notAsking}}" hint-placeholder-val="{{true}}">
+        <button type="button" class="act" onClick="{{talk}}" style="height: 60px; padding: 0 36px; display: flex; align-items: center; gap: 14px; border: 1px solid {{accent}}; border-radius: 30px; background: {{tint}}; color: #FFFFFF; font: 500 19px Saira, sans-serif; cursor: pointer; box-shadow: 0 0 40px {{tint}};"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><rect x="9" y="3" width="6" height="12" rx="3"></rect><path d="M5 11a7 7 0 0 0 14 0M12 18v3"></path></svg>{{action}}</button>
+      </sc-if>
+      <div style="display: flex; flex-wrap: wrap; justify-content: center; gap: 6px 28px; margin-top: 18px; font-size: 16px; color: #A9C0D1;">
+        <span>Hold Ctrl+Alt+J anywhere to talk</span>
+        <button type="button" role="switch" aria-checked="{{mic}}" onClick="{{toggleMic}}" style="padding: 0; border: 0; background: transparent; font: inherit; color: {{micColor}}; cursor: pointer;">{{micText}}</button>
+      </div>
+    </div>
+
+    <div style="display: flex; flex-direction: column; justify-content: flex-end; gap: 22px; min-width: 0;">
+      <div style="display: flex; flex-direction: column; gap: 22px;">
+        <p style="margin: 0; align-self: flex-end; max-width: 88%; text-align: right; font-size: 18px; color: #A9C0D1;">Who won the last Grand Prix?</p>
+        <div><p style="margin: 0; font-size: 20px; line-height: 1.5; color: #DCEBF7;">Here’s the result, checked against two sources. Want the full standings too?</p><div style="display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; font-size: 16px;"><a href="#">formula1.com</a><a href="#">bbc.com</a></div></div>
+        <p style="margin: 0; align-self: flex-end; max-width: 88%; text-align: right; font-size: 18px; color: #A9C0D1;">No. Tidy up my Downloads folder.</p>
+        <p style="margin: 0; font-size: 20px; line-height: 1.5; color: #FFFFFF;">{{reply}}</p>
+      </div>
+      <form style="display: flex; align-items: center; gap: 10px; border-bottom: 2px solid {{accent}}; background: linear-gradient(0deg, {{tint}}, rgba(2,5,11,0));"><label for="msg" style="position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0);">Message JARVIS</label><input id="msg" type="text" placeholder="Type to JARVIS" style="flex: 1; min-width: 0; height: 56px; padding: 0 4px; border: 0; background: transparent; color: #FFFFFF; font: 400 19px Saira, sans-serif;"><button type="button" class="act" style="height: 44px; padding: 0 12px; border: 0; background: transparent; color: {{accent}}; font: 600 18px Saira, sans-serif; cursor: pointer;">Send</button></form>
+      <div style="display: flex; justify-content: space-between; gap: 16px; font-size: 16px; color: #A9C0D1;"><span>Everything runs on this laptop</span><span>qwen3:8b</span></div>
+    </div>
+  </main>
+</div>
+</x-dc>
+<script type="text/x-dc" data-dc-script data-props='{"show":{"editor":"enum","options":["Standing by","Listening","Thinking","Working","Needs you","Speaking"],"default":"Standing by"},"$preview":{"width":1536,"height":864}}'>
+class Component extends DCLogic {
+  constructor(p) {
+    super(p);
+    this.state = { s: null, mic: false, now: new Date() };
+    this.timers = [];
+    this.rootRef = (el) => { this.root = el; };
+    this.canvasRef = (el) => { this.cv = el; };
+    this.coreRef = (el) => { this.core = el; };
+    this.col = null; this.en = 0.25;
+    let q = 11; const rnd = () => { q = (q * 9301 + 49297) % 233280; return q / 233280; };
+    this.pts = Array.from({ length: 3000 }, (_, i) => { const y = 1 - (i / 2999) * 2, r = Math.sqrt(1 - y * y), a = i * 2.399963; return [Math.cos(a) * r, y, Math.sin(a) * r, rnd()]; });
+    this.dust = Array.from({ length: 130 }, () => [rnd(), rnd(), rnd()]);
+  }
+  key() { return this.state.s ?? { 'Listening': 'listening', 'Thinking': 'thinking', 'Working': 'working', 'Needs you': 'asking', 'Speaking': 'speaking' }[this.props.show] ?? 'idle'; }
+  componentDidMount() {
+    this.mq = window.matchMedia('(prefers-reduced-motion: reduce)');
+    this.loop = (t) => { this.draw(t / 1000); this.raf = this.mq.matches ? 0 : requestAnimationFrame(this.loop); };
+    this.onMq = () => { cancelAnimationFrame(this.raf); this.raf = requestAnimationFrame(this.loop); };
+    this.mq.addEventListener('change', this.onMq);
+    window.addEventListener('resize', this.onMq);
+    this.raf = requestAnimationFrame(this.loop);
+    this.tick = setInterval(() => this.setState({ now: new Date() }), 15000);
+  }
+  componentDidUpdate() { if (this.mq && this.mq.matches) { this.col = null; this.draw(2); } }
+  componentWillUnmount() { cancelAnimationFrame(this.raf); clearInterval(this.tick); this.timers.forEach(clearTimeout); window.removeEventListener('resize', this.onMq); if (this.mq) this.mq.removeEventListener('change', this.onMq); }
+  play(list) { this.timers.forEach(clearTimeout); this.timers = list.map(([ms, s]) => setTimeout(() => this.setState({ s }), ms)); }
+  look() {
+    return { idle: [[79, 227, 255], 0.25], listening: [[84, 255, 176], 0.8], thinking: [[160, 140, 255], 0.6], working: [[255, 178, 84], 0.7], asking: [[255, 178, 84], 0.35], speaking: [[120, 214, 255], 1] }[this.key()];
+  }
+  draw(t) {
+    const cv = this.cv, core = this.core, root = this.root; if (!cv || !core || !root) return;
+    const W = root.clientWidth, H = root.clientHeight, d = Math.min(window.devicePixelRatio || 1, 1.5);
+    if (cv.width !== Math.round(W * d) || cv.height !== Math.round(H * d)) { cv.width = Math.round(W * d); cv.height = Math.round(H * d); }
+    const g = cv.getContext('2d'); g.setTransform(d, 0, 0, d, 0, 0); g.globalCompositeOperation = 'source-over'; g.clearRect(0, 0, W, H);
+    const rr = root.getBoundingClientRect(), k = rr.width / W || 1, b = core.getBoundingClientRect();
+    const cx = (b.left - rr.left + b.width / 2) / k, cy = (b.top - rr.top + b.height / 2) / k, S = Math.min(b.width, b.height) / k;
+    const [tc, te] = this.look(), key = this.key();
+    if (!this.col) { this.col = tc.slice(); this.en = te; }
+    this.col = this.col.map((v, i) => v + (tc[i] - v) * 0.07); this.en += (te - this.en) * 0.06;
+    const [R, G, B] = this.col.map(Math.round), E = this.en, c = (a) => `rgba(${R},${G},${B},${a})`;
+    const talk = key === 'listening' || key === 'speaking';
+    const lvl = talk ? 0.35 + 0.65 * Math.abs(Math.sin(t * 5.1) * Math.sin(t * 2.3 + 1)) : 0.12 + 0.05 * Math.sin(t * 1.4);
+    let gr = g.createRadialGradient(cx, cy, 0, cx, cy, S * 1.25);
+    gr.addColorStop(0, c(0.42 + E * 0.16)); gr.addColorStop(0.3, c(0.2)); gr.addColorStop(0.6, c(0.07)); gr.addColorStop(1, c(0)); g.fillStyle = gr; g.fillRect(0, 0, W, H);
+    for (const [gx, gy, gs, gc] of [[-0.62, -0.25, 1, '40,70,255'], [0.66, 0.3, 1.05, '120,50,240']]) { const x = cx + gx * S, y = cy + gy * S; gr = g.createRadialGradient(x, y, 0, x, y, S * gs); gr.addColorStop(0, `rgba(${gc},.26)`); gr.addColorStop(1, `rgba(${gc},0)`); g.fillStyle = gr; g.fillRect(0, 0, W, H); }
+    g.globalCompositeOperation = 'lighter';
+    for (const p of this.dust) { if (W > 1100 && Math.abs(p[0] * W - cx) > W * 0.27) continue; const y = (p[1] - t * 0.006 * (0.4 + p[2]) + 10) % 1; g.fillStyle = c(0.12 + p[2] * 0.35); g.beginPath(); g.arc(p[0] * W, y * H, 0.6 + p[2] * 1.3, 0, 7); g.fill(); }
+    gr = g.createRadialGradient(cx, cy, 0, cx, cy, S * (0.17 + lvl * 0.07));
+    gr.addColorStop(0, 'rgba(255,255,255,.95)'); gr.addColorStop(0.22, c(0.75)); gr.addColorStop(1, c(0)); g.fillStyle = gr; g.beginPath(); g.arc(cx, cy, S * 0.3, 0, 7); g.fill();
+    const spin = t * (key === 'thinking' || key === 'working' ? 0.75 : 0.22), ca = Math.cos(spin), sa = Math.sin(spin), ct = Math.cos(0.42), st = Math.sin(0.42), R0 = S * 0.27;
+    for (const p of this.pts) {
+      const wob = 1 + E * 0.09 * Math.sin(p[0] * 5 + t * 2.6) * Math.cos(p[1] * 6 - t * 1.9) + lvl * 0.1 * Math.sin(p[2] * 9 + t * 6) + (p[3] > 0.93 ? 0.16 * p[3] : 0);
+      const x = (p[0] * ca + p[2] * sa) * wob, z0 = (p[2] * ca - p[0] * sa) * wob, y = (p[1] * ct * wob - z0 * st), z = z0 * ct + p[1] * st * wob;
+      const q = (z + 1.2) / 2.4, s = 0.9 + q * 2.1;
+      g.fillStyle = p[3] > 0.86 && q > 0.45 ? `rgba(255,255,255,${0.35 + q * 0.6})` : c(0.22 + q * q * 0.78);
+      g.fillRect(cx + x * R0 * (1 + z * 0.12), cy + y * R0 * (1 + z * 0.12), s, s);
+    }
+    g.lineCap = 'round';
+    for (let i = 0; i < 180; i++) {
+      const a = i / 180 * Math.PI * 2 - Math.PI / 2, m = Math.min(i, 180 - i);
+      const n = Math.abs(Math.sin(m * 0.37 + t * 4) * Math.sin(m * 0.11 - t * 2.1)), l = S * (0.004 + n * lvl * 0.055), r = S * 0.335;
+      g.strokeStyle = c(0.3 + n * 0.6); g.lineWidth = 2; g.beginPath(); g.moveTo(cx + Math.cos(a) * r, cy + Math.sin(a) * r); g.lineTo(cx + Math.cos(a) * (r + l), cy + Math.sin(a) * (r + l)); g.stroke();
+    }
+    const arc = (r, a0, a1, w, st2) => { g.strokeStyle = st2; g.lineWidth = w; g.beginPath(); g.arc(cx, cy, S * r, a0, a1); g.stroke(); };
+    g.lineCap = 'butt';
+    for (const [o, l] of [[0, 1.1], [2.2, 0.5], [3.6, 1.5]]) arc(0.405, o - spin * 0.6, o + l - spin * 0.6, S * 0.011, c(0.32));
+    for (const [o, l] of [[0.4, 0.7], [2.9, 1.9]]) arc(0.42, o + spin * 0.9, o + l + spin * 0.9, 2, c(0.85));
+    const A0 = Math.PI * 0.75, SW = Math.PI * 1.5, N = 150;
+    for (let i = 0; i <= N; i++) {
+      const f = i / N, a = A0 + SW * f, lit = f <= 0.79, over = f > 0.9, big = i % 15 === 0, r1 = S * 0.446, r2 = S * (big ? 0.474 : 0.466);
+      g.strokeStyle = lit ? c(0.95) : over ? 'rgba(255,120,96,.6)' : c(0.24); g.lineWidth = lit ? 2.4 : 1.6;
+      g.beginPath(); g.moveTo(cx + Math.cos(a) * r1, cy + Math.sin(a) * r1); g.lineTo(cx + Math.cos(a) * r2, cy + Math.sin(a) * r2); g.stroke();
+    }
+    arc(0.488, A0, A0 + SW, 1, c(0.25)); arc(0.488, A0, A0 + SW * 0.775, 3, c(0.8));
+    for (const [rx, ry, tilt, sp, gold] of [[0.47, 0.13, -0.32, 0.9, 1], [0.44, 0.16, 0.42, -0.7, 0]]) {
+      const h = t * sp * (1 + E), co = Math.cos(tilt), si = Math.sin(tilt); let lx = 0, ly = 0;
+      for (let i = 0; i < 70; i++) { const a = h - Math.sign(sp) * i * 0.026, x = Math.cos(a) * rx * S, y = Math.sin(a) * ry * S, f = 1 - i / 70; g.fillStyle = gold ? `rgba(255,190,96,${f * 0.8})` : c(f * 0.8); const px = cx + x * co - y * si, py = cy + x * si + y * co; g.strokeStyle = g.fillStyle; g.lineCap = 'round'; if (i) { g.lineWidth = 0.6 + f * f * 4; g.beginPath(); g.moveTo(lx, ly); g.lineTo(px, py); g.stroke(); } else { g.fillStyle = '#FFFFFF'; g.beginPath(); g.arc(px, py, 3.6, 0, 7); g.fill(); } lx = px; ly = py; }
+    }
+    g.globalCompositeOperation = 'source-over'; g.textBaseline = 'middle';
+    const y1 = cy + Math.sin(A0) * S * 0.46 + 44, xl = cx + Math.cos(A0) * S * 0.46, xr = cx - Math.cos(A0) * S * 0.46;
+    const put = (x, al, big, small) => { g.textAlign = al; g.fillStyle = '#FFFFFF'; g.font = "300 30px Saira, sans-serif"; g.fillText(big, x, y1); g.fillStyle = '#A9C0D1'; g.font = "400 16px Saira, sans-serif"; g.fillText(small, x, y1 + 27); };
+    put(xl, 'center', '79%', 'Memory, limit 90'); put(xr, 'center', '6.2 GB', 'Graphics, of 8');
+  }
+  renderVals() {
+    const s = this.key(), [rgb] = this.look(), accent = `rgb(${rgb.join(',')})`, now = this.state.now;
+    const at = { idle: 4, listening: 0, thinking: 1, working: 2, asking: 2, speaking: 3 }[s];
+    const steps = [['Heard you', '0.3 s'], ['Looked in Downloads', '0.4 s'], [s === 'asking' ? 'Waiting for your OK' : 'Sorting 38 files', at > 2 ? '2.1 s' : ''], ['Telling you about it', '']]
+      .map(([t, n], i) => ({ t, n: i < at ? n : '', c: i <= at ? accent : '#5E7488', f: i <= at ? accent : 'transparent', o: i > at ? 0.6 : 1 }));
+    const done = 'Done. All 38 files are in Documents, sorted by type.';
+    return {
+      rootRef: this.rootRef, canvasRef: this.canvasRef, coreRef: this.coreRef, accent, tint: `rgba(${rgb.join(',')},.16)`,
+      clock: now.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' }),
+      date: now.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long' }),
+      label: { idle: 'Standing by', listening: 'Listening', thinking: 'Thinking', working: 'Working', asking: 'Needs you', speaking: 'Speaking' }[s],
+      caption: { idle: 'Anything else tonight?', listening: '“Tidy up my Downloads folder…”', thinking: 'Working out what’s in there.', working: 'Moving 38 files. 12 done so far.', asking: 'Move 38 files from Downloads to Documents? Nothing has moved yet.', speaking: done }[s],
+      reply: s === 'idle' || s === 'speaking' ? done : s === 'asking' ? 'I’ve sorted out where everything goes. Shall I move them?' : 'On it…',
+      steps, asking: s === 'asking', notAsking: s !== 'asking',
+      action: s === 'idle' ? 'Talk to JARVIS' : s === 'listening' ? 'Listening' : 'Stop',
+      talk: () => { if (s !== 'idle') { this.play([]); this.setState({ s: 'idle' }); return; } this.setState({ s: 'listening' }); this.play([[3200, 'thinking'], [5800, 'asking']]); },
+      approve: () => { this.setState({ s: 'working' }); this.play([[3600, 'speaking'], [8200, 'idle']]); },
+      deny: () => { this.play([]); this.setState({ s: 'idle' }); },
+      mic: this.state.mic, toggleMic: () => this.setState({ mic: !this.state.mic }),
+      micText: this.state.mic ? 'Mic on: listening for “Hey JARVIS”' : '“Hey JARVIS” is off', micColor: this.state.mic ? '#FF9C8A' : '#A9C0D1'
+    };
+  }
+}
+</script>
+</body>
+</html>
