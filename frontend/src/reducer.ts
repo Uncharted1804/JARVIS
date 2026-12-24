@@ -300,6 +300,8 @@ function reduceServer(state: AppState, msg: ServerMessage): AppState {
     }
     case "memory.paused":
       return { ...state, memoryPaused: msg.paused, memoryRev: state.memoryRev + 1 };
+    case "system_notice":
+      return { ...state, banner: msg.message };
     case "state":
       return {
         ...state,

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef } from "react";
-import { BRIDGE_HTTP, BRIDGE_WS, TOKEN } from "./config";
+import { bridge } from "./config";
+import { onTrayMute, reportConnected, reportState } from "./desktop";
 import type { CapabilitiesApi } from "./components/CapabilitiesPanel";
 import type {
   Capabilities,
@@ -12,9 +13,10 @@ import type {
   VoiceMode,
 } from "./protocol";
 import { parseServerMessage } from "./protocol";
-import { initialState, reducer } from "./reducer";
+import { initialState, reactorView, reducer } from "./reducer";
 
-const authHeaders = { Authorization: `Bearer ${TOKEN}` };
+// Read at call time: the desktop app sets the token at boot (config.ts).
+const authHeaders = (): Record<string, string> => ({ Authorization: `Bearer ${bridge.token}` });
 const HEALTH_POLL_MS = 15_000;
 const MODE_KEY = "jarvis.voiceMode";
 
@@ -38,9 +40,9 @@ export class ApiError extends Error {
 }
 
 async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(`${BRIDGE_HTTP}${path}`, {
+  const res = await fetch(`${bridge.http}${path}`, {
     ...init,
-    headers: { ...authHeaders, "Content-Type": "application/json", ...(init.headers ?? {}) },
+    headers: { ...authHeaders(), "Content-Type": "application/json", ...(init.headers ?? {}) },
   });
   if (!res.ok) {
     let detail: string | null = null;
@@ -87,7 +89,7 @@ export function useBridge() {
 
   const refreshHealth = useCallback(async () => {
     try {
-      const r = await fetch(`${BRIDGE_HTTP}/health`);
+      const r = await fetch(`${bridge.http}/health`);
       const h = (await r.json()) as Health;
       dispatch(h.voice ? { kind: "health", llm: h.llm, voice: h.voice } : { kind: "health", llm: h.llm });
     } catch {
@@ -111,11 +113,11 @@ export function useBridge() {
       if (stopped) return;
       dispatch({ kind: "conn", conn: "connecting" });
       // The token goes in the first message, never the URL (logs and proxies keep URLs).
-      const ws = new WebSocket(`${BRIDGE_WS}/ws`);
+      const ws = new WebSocket(`${bridge.ws}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
-        ws.send(JSON.stringify({ type: "auth", token: TOKEN }));
+        ws.send(JSON.stringify({ type: "auth", token: bridge.token }));
         attempt = 0;
         dispatch({ kind: "conn", conn: "open" });
         // The Bridge speaks replies only in voice mode; tell it ours on every connect.
@@ -127,10 +129,12 @@ export function useBridge() {
       };
       ws.onmessage = (ev: MessageEvent<string>) => {
         const msg = parseServerMessage(ev.data);
+        if (msg?.type === "hello") reportConnected(true); // authorised and greeted
         if (msg) dispatch({ kind: "server", msg });
       };
       ws.onclose = (ev) => {
         if (wsRef.current === ws) wsRef.current = null;
+        reportConnected(false);
         if (stopped) return;
         if (ev.code === 4401 || ev.code === 4403) {
           dispatch({ kind: "conn", conn: "unauthorized" });
@@ -241,7 +245,7 @@ export function useBridge() {
         await api<void>(`/memories/${id}`, { method: "DELETE" }); // memory.deleted follows on the WS
       },
       exportAll: async () => {
-        const res = await fetch(`${BRIDGE_HTTP}/memories/export`, { headers: authHeaders });
+        const res = await fetch(`${bridge.http}/memories/export`, { headers: authHeaders() });
         if (!res.ok) throw new ApiError("export failed", res.status, null);
         const url = URL.createObjectURL(await res.blob());
         const a = document.createElement("a");
@@ -301,6 +305,16 @@ export function useBridge() {
     [sendRaw, refreshHealth],
   );
 
+  // Desktop app: the orb follows the reactor; the tray's "Mute mic" flips hands-free.
+  const view = reactorView(state);
+  useEffect(() => reportState(view), [view]);
+  const alwaysOnRef = useRef(state.alwaysOn);
+  alwaysOnRef.current = state.alwaysOn;
+  useEffect(() => {
+    const off = onTrayMute(() => setListening(!alwaysOnRef.current));
+    return () => void off?.then((f) => f());
+  }, [setListening]);
+
   const answerApproval = useCallback(
     (id: string, approve: boolean) => {
       sendRaw({ type: "approval_response", id, approve });
@@ -338,6 +352,6 @@ export function useBridge() {
     setMode,
     setListening,
     answerApproval,
-    hasToken: TOKEN.length > 0,
+    hasToken: bridge.token.length > 0,
   };
 }

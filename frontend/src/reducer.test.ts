@@ -415,3 +415,18 @@ describe("source links", () => {
     expect(secondsLeft(a, 99_000)).toBe(0);
   });
 });
+
+describe("desktop app (Phase 5c)", () => {
+  it("shows the Bridge's system notice as a banner", () => {
+    const raw = JSON.stringify({
+      v: 1,
+      type: "system_notice",
+      code: "memory_unload",
+      message: "Freed memory by unloading the model. The next reply will be a bit slower.",
+    });
+    const msg = parseServerMessage(raw);
+    expect(msg?.type).toBe("system_notice");
+    const s = server(withSession(), msg!);
+    expect(s.banner).toBe("Freed memory by unloading the model. The next reply will be a bit slower.");
+  });
+});
