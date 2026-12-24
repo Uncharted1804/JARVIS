@@ -115,7 +115,8 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
     `POST /api/sessions` (optional `{title}`) → 201 + summary,
     `DELETE /api/sessions/{id}` → 204 / 404. All need `Authorization: Bearer <token>`.
   - CORS allows only the configured UI origins.
-- WebSocket `/ws?token=…`. Bad/missing token → close `4401`; missing or
+- WebSocket `/ws`; the first message is `{"type": "auth", "token": …}` (within 5 s;
+  never in the URL, Phase 5c). Bad/missing token → close `4401`; missing or
   non-allowlisted `Origin` → close `4403` (the socket is accepted first so the
   client sees the code). Every server message carries `"v": 1`.
   - client → server (validated with pydantic; text capped at `max_input_chars`):

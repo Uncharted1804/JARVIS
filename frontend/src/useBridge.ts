@@ -110,10 +110,12 @@ export function useBridge() {
     const connect = () => {
       if (stopped) return;
       dispatch({ kind: "conn", conn: "connecting" });
-      const ws = new WebSocket(`${BRIDGE_WS}/ws?token=${encodeURIComponent(TOKEN)}`);
+      // The token goes in the first message, never the URL (logs and proxies keep URLs).
+      const ws = new WebSocket(`${BRIDGE_WS}/ws`);
       wsRef.current = ws;
 
       ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "auth", token: TOKEN }));
         attempt = 0;
         dispatch({ kind: "conn", conn: "open" });
         // The Bridge speaks replies only in voice mode; tell it ours on every connect.

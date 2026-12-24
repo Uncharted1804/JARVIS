@@ -226,7 +226,9 @@ export type ClientMessage =
   // The session this Face shows: hands-free and hotkey turns go there.
   | { type: "session.focus"; session_id: string }
   // Answer to an approval_request from this connection (other ids are ignored).
-  | { type: "approval_response"; id: string; approve: boolean };
+  | { type: "approval_response"; id: string; approve: boolean }
+  // The first message on every connection: the Bridge closes with 4401 otherwise.
+  | { type: "auth"; token: string };
 
 const SERVER_TYPES = new Set([
   "hello",

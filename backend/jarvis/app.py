@@ -59,6 +59,9 @@ log = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 CLOSE_UNAUTHORIZED = 4401
+# The WebSocket's first message must be {"type": "auth", "token": ...} within this long
+# (Phase 5c: the token is never in the URL, where proxies, logs and history keep it).
+AUTH_TIMEOUT_S = 5.0
 CLOSE_FORBIDDEN_ORIGIN = 4403
 
 
@@ -439,14 +442,22 @@ def create_app(
     @app.websocket("/ws")
     async def ws_endpoint(ws: WebSocket) -> None:
         origin = ws.headers.get("origin")
-        supplied = ws.query_params.get("token")
         # Accept first so the client receives the application close code.
         await ws.accept()
-        if not token_matches(token, supplied):
-            await ws.close(code=CLOSE_UNAUTHORIZED, reason="unauthorized")
-            return
         if not origin_allowed(origin, settings.allowed_origins):
             await ws.close(code=CLOSE_FORBIDDEN_ORIGIN, reason="origin not allowed")
+            return
+        supplied: str | None = None
+        try:
+            first = json.loads(await asyncio.wait_for(ws.receive_text(), AUTH_TIMEOUT_S))
+            if isinstance(first, dict) and first.get("type") == "auth":
+                value = first.get("token")
+                supplied = value if isinstance(value, str) else None
+        except (TimeoutError, ValueError, KeyError, WebSocketDisconnect):
+            supplied = None
+        if not token_matches(token, supplied):
+            with contextlib.suppress(Exception):
+                await ws.close(code=CLOSE_UNAUTHORIZED, reason="unauthorized")
             return
 
         conn = _Connection(ws)

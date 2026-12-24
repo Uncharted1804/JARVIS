@@ -9,6 +9,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from jarvis.brain.provider import Error, Usage
 from tests.conftest import (
+    ORIGIN,
     TOKEN,
     FakeProvider,
     auth,
@@ -129,6 +130,41 @@ def test_ws_rejects_bad_token(make_client, token) -> None:
     with ws_connect(c, token=token) as ws, pytest.raises(WebSocketDisconnect) as exc:
         ws.receive_json()
     assert exc.value.code == 4401
+
+
+@pytest.mark.parametrize(
+    "first",
+    [
+        {"type": "chat.send", "session_id": "x", "text": "hi", "token": TOKEN},  # not auth
+        {"type": "auth"},  # no token
+        {"type": "auth", "token": 12345},  # not a string
+        "not json",
+    ],
+)
+def test_ws_first_message_must_be_auth(make_client, first) -> None:
+    c = make_client()
+    with c.websocket_connect("/ws", headers={"origin": ORIGIN}) as ws:
+        if isinstance(first, str):
+            ws.send_text(first)
+        else:
+            ws.send_json(first)
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()
+    assert exc.value.code == 4401
+
+
+def test_ws_token_in_the_url_is_not_accepted(make_client) -> None:
+    c = make_client()
+    with c.websocket_connect(f"/ws?token={TOKEN}", headers={"origin": ORIGIN}) as ws:
+        with pytest.raises(WebSocketDisconnect) as exc:
+            ws.receive_json()  # nothing sent: refused after the auth timeout
+    assert exc.value.code == 4401
+
+
+def test_ws_right_token_as_first_message_connects(make_client) -> None:
+    c = make_client()
+    with ws_connect(c) as ws:
+        assert ws.receive_json()["type"] == "hello"
 
 
 @pytest.mark.parametrize("origin", [None, "http://evil.example", "http://localhost:3000"])

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import threading
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -10,6 +11,7 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 
+import jarvis.app
 from jarvis.app import create_app
 from jarvis.brain.provider import BrainEvent, Done, Message, ProviderHealth, TextDelta, Usage
 from jarvis.config import AuditConfig, MemoryConfig, Settings, VoiceConfig
@@ -411,10 +413,15 @@ def new_session(client: TestClient) -> str:
     return r.json()["id"]
 
 
+@contextlib.contextmanager
 def ws_connect(client: TestClient, token: str | None = TOKEN, origin: str | None = ORIGIN):
-    url = "/ws" if token is None else f"/ws?token={token}"
+    """The Face's handshake: connect, then the token as the first message (Phase 5c).
+    token=None sends nothing (the Bridge then closes with 4401 after AUTH_TIMEOUT_S)."""
     headers = {"origin": origin} if origin else {}
-    return client.websocket_connect(url, headers=headers)
+    with client.websocket_connect("/ws", headers=headers) as ws:
+        if token is not None:
+            ws.send_json({"type": "auth", "token": token})
+        yield ws
 
 
 def recv_until(ws, predicate, limit: int = 200) -> list[dict]:
@@ -425,3 +432,9 @@ def recv_until(ws, predicate, limit: int = 200) -> list[dict]:
         if predicate(m):
             return out
     raise AssertionError(f"condition not met; got {out}")
+
+
+@pytest.fixture(autouse=True)
+def _short_ws_auth_timeout(monkeypatch) -> None:
+    """A Face that never sends its token is refused after this long (5 s in the app)."""
+    monkeypatch.setattr(jarvis.app, "AUTH_TIMEOUT_S", 0.5)
