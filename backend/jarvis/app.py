@@ -277,6 +277,8 @@ def create_app(
             unload_pct=sysc.memory_unload_pct,
             check_s=sysc.memory_check_s,
             cooldown_s=sysc.memory_unload_cooldown_s,
+            startup_grace_s=sysc.memory_startup_grace_s,
+            sustain_checks=sysc.memory_sustain_checks,
         )
 
     episodes: EpisodeWriter | None = None
@@ -324,7 +326,7 @@ def create_app(
         if repo is not None:
             background.append(asyncio.create_task(_prune_forever()))
         if guard is not None:
-            background.append(asyncio.create_task(guard.run_forever()))
+            background.append(asyncio.create_task(guard.run_forever(list(warming))))
         yield
         for s in store.list():
             if s.task and not s.task.done():

@@ -8,6 +8,11 @@ Ollama's documented API (an empty generate request with keep_alive 0), tells the
 (`system_notice`) and audits `system.memory_unload` (numbers only). It then waits at
 least `cooldown_s` before unloading again. Ollama's settings and environment are never
 touched; the next reply loads the model again.
+
+Start-up (5c follow-up): loading the model, Whisper and Kokoro pushes committed memory
+past 97 % for a moment on a 16 GB laptop, so the guard ignores that peak. It is armed
+only once the Bridge's warm-up finishes, waits `startup_grace_s` after that, and unloads
+only when `sustain_checks` checks in a row are above the threshold.
 """
 
 from __future__ import annotations
@@ -74,6 +79,8 @@ class MemoryGuard:
         unload_pct: float = 85.0,
         check_s: float = 15.0,
         cooldown_s: float = 300.0,
+        startup_grace_s: float = 120.0,
+        sustain_checks: int = 3,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self.read = read
@@ -84,14 +91,40 @@ class MemoryGuard:
         self.unload_pct = unload_pct
         self.check_s = check_s
         self.cooldown_s = cooldown_s
+        self.startup_grace_s = startup_grace_s
+        self.sustain_checks = max(1, sustain_checks)
         self.clock = clock
         self.last_unload: float | None = None
         self.unloads = 0
+        self.armed_at: float | None = None  # set when the warm-up has finished
+        self.streak = 0  # checks in a row above the threshold
+
+    def arm(self) -> None:
+        """The warm-up finished: start the grace period."""
+        self.armed_at = self.clock()
+        self.streak = 0
+        pct = self.read()
+        log.info(
+            "memory guard: armed (committed %s %%, grace %.0f s, %d checks in a row)",
+            f"{pct:.1f}" if pct is not None else "?",
+            self.startup_grace_s,
+            self.sustain_checks,
+        )
+
+    def in_grace(self) -> bool:
+        return self.armed_at is None or self.clock() - self.armed_at < self.startup_grace_s
 
     async def tick(self) -> bool:
         """One check. True if it unloaded the model."""
         pct = self.read()
+        if self.in_grace():  # warm-up not finished, or the grace period after it
+            self.streak = 0
+            return False
         if pct is None or pct <= self.unload_pct:
+            self.streak = 0
+            return False
+        self.streak += 1
+        if self.streak < self.sustain_checks:  # a short spike is not low memory
             return False
         if self.busy():  # never mid-reply: the next check tries again
             return False
@@ -105,6 +138,7 @@ class MemoryGuard:
             return False
         self.last_unload = now
         self.unloads += 1
+        self.streak = 0
         after = self.read()
         self.audit.write(
             "system.memory_unload",
@@ -116,9 +150,12 @@ class MemoryGuard:
         await self.notify({"type": "system_notice", "code": "memory_unload", "message": NOTICE})
         return True
 
-    async def run_forever(self) -> None:
+    async def run_forever(self, warming: list[asyncio.Task[None]] | None = None) -> None:
+        if warming:  # the warm-up tasks log their own failures
+            await asyncio.gather(*warming, return_exceptions=True)
+        self.arm()
         while True:
-            await asyncio.sleep(self.check_s)  # not at startup: the model is loading
+            await asyncio.sleep(self.check_s)
             try:
                 await self.tick()
             except Exception:

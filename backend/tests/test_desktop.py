@@ -61,7 +61,14 @@ class _Audit:
 class _Rig:
     """A guard with a fake memory reader, a fake Ollama unload and a settable clock."""
 
-    def __init__(self, *readings: float | None, busy: bool = False) -> None:
+    def __init__(
+        self,
+        *readings: float | None,
+        busy: bool = False,
+        grace: float = 0,
+        sustain: int = 1,
+        armed: bool = True,
+    ) -> None:
         self.readings = list(readings)
         self.unloads = 0
         self.notices: list[dict] = []
@@ -89,8 +96,13 @@ class _Rig:
             audit=self.audit,
             unload_pct=85,
             cooldown_s=300,
+            startup_grace_s=grace,
+            sustain_checks=sustain,
             clock=lambda: self.now,
         )
+        if armed:
+            self.readings.insert(0, 50.0)  # arm() logs one reading
+            self.guard.arm()
 
 
 async def test_below_the_threshold_nothing_happens() -> None:
@@ -142,6 +154,72 @@ async def test_an_unload_that_fails_isnt_counted_and_retries() -> None:
     assert await r.guard.tick()  # no cooldown after a failure
 
 
+async def test_a_one_check_spike_does_not_unload() -> None:
+    r = _Rig(97.0, 70.0, 97.0, 97.0, 70.0, sustain=3)
+    for _ in range(5):
+        assert not await r.guard.tick()
+        r.now += 15
+    assert r.unloads == 0
+
+
+async def test_three_checks_in_a_row_unload() -> None:
+    r = _Rig(91.0, 92.0, 93.0, 60.0, sustain=3)
+    assert not await r.guard.tick()  # 91
+    assert not await r.guard.tick()  # 92
+    assert await r.guard.tick()  # 93: third in a row
+    assert r.unloads == 1 and r.guard.streak == 0
+
+
+async def test_a_busy_check_keeps_the_count() -> None:
+    r = _Rig(91.0, 92.0, 93.0, 94.0, sustain=3, busy=True)
+    for _ in range(3):
+        assert not await r.guard.tick()
+    r.busy = False
+    assert await r.guard.tick()  # still above after the reply: unload now
+
+
+async def test_not_before_the_warm_up_finishes() -> None:
+    r = _Rig(98.0, sustain=1, armed=False)
+    for _ in range(10):
+        assert not await r.guard.tick()
+        r.now += 15
+    assert r.unloads == 0
+
+
+async def test_the_grace_period_is_respected() -> None:
+    r = _Rig(98.0, grace=120, sustain=3)
+    for _ in range(8):  # 0..105 s after the warm-up: all inside the grace period
+        assert not await r.guard.tick()
+        r.now += 15
+    assert r.now - r.guard.armed_at == 120
+    assert not await r.guard.tick()  # 120 s: first check that counts
+    r.now += 15
+    assert not await r.guard.tick()
+    r.now += 15
+    assert await r.guard.tick()  # third in a row after the grace period
+    assert r.unloads == 1
+
+
+async def test_run_forever_waits_for_the_warm_up(monkeypatch) -> None:
+    import asyncio
+
+    r = _Rig(98.0, armed=False)
+    r.guard.check_s = 0.01
+    gate = asyncio.Event()
+
+    async def warm() -> None:
+        await gate.wait()
+
+    w = asyncio.create_task(warm())
+    t = asyncio.create_task(r.guard.run_forever([w]))
+    await asyncio.sleep(0.05)
+    assert r.guard.armed_at is None and r.unloads == 0
+    gate.set()
+    await asyncio.sleep(0.05)
+    t.cancel()
+    assert r.guard.armed_at is not None and r.unloads >= 1
+
+
 async def test_no_reading_does_nothing() -> None:
     r = _Rig(None)
     assert not await r.guard.tick()
@@ -173,6 +251,9 @@ def test_the_bridge_sends_the_notice_to_the_face(make_client, settings) -> None:
     c = make_client(p, memory_reader=lambda: 93.0)
     guard = c.app.state.memory_guard
     assert guard is not None and guard.unload_pct == 85
+    assert guard.startup_grace_s == 120 and guard.sustain_checks == 3
+    guard.startup_grace_s, guard.sustain_checks = 0, 1
+    guard.arm()
     with ws_connect(c) as ws:
         recv_until(ws, lambda m: m["type"] == "state")
         assert c.portal.call(guard.tick)

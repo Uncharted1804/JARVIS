@@ -329,6 +329,10 @@ class SystemConfig(BaseModel):
     memory_unload_pct: float = Field(default=85.0, ge=50.0, le=99.0)
     memory_check_s: float = Field(default=15.0, ge=1.0)
     memory_unload_cooldown_s: float = Field(default=300.0, ge=0.0)
+    # The start-up peak (model + Whisper + Kokoro loading) is not low memory: wait this
+    # long after the warm-up finishes, then require this many checks in a row above.
+    memory_startup_grace_s: float = Field(default=120.0, ge=0.0)
+    memory_sustain_checks: int = Field(default=3, ge=1, le=20)
 
 
 class PersonaConfig(BaseModel):
