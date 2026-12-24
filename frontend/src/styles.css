@@ -80,6 +80,8 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .reactor--idle .reactor__core { animation: pulse 3.6s ease-in-out infinite; }
 .reactor--idle .reactor__ring--outer { animation: spin 40s linear infinite; }
 .reactor--idle .reactor__ring--mid { animation: spin 60s linear infinite reverse; }
+/* idle for a while: still (Reactor.tsx SETTLE_MS), so WebView2 stops drawing frames */
+.reactor--settled .reactor__core, .reactor--settled .reactor__ring { animation: none; }
 
 .reactor--thinking .reactor__ring--outer { animation: spin 2.2s linear infinite; }
 .reactor--thinking .reactor__ring--mid { animation: spin 1.4s linear infinite reverse; }
