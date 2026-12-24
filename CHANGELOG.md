@@ -3,6 +3,58 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
 
 ## [Unreleased]
 ### Added
+- Phase 5c desktop app (ADR-0012):
+  - The app.
+    - `desktop/` is a Tauri 2 app (tauri 2.13.1; plugins single-instance,
+      autostart, global-shortcut, opener and notification, all pinned).
+    - It loads `frontend/dist` (`devUrl` is the Vite server) and sits on top of
+      Windows: a borderless full-screen HUD on the primary monitor. `Esc` or the tray
+      toggles full screen and a window, and the choice is remembered.
+    - Close hides it to the tray, with a one-time notification. Tray: Show, Hide, Mute
+      mic, Full screen / window, Start at sign-in, Quit.
+    - Summon hotkey `Ctrl+Alt+Space` (configurable; the Bridge's Ctrl+Alt+J/K/M are
+      refused). A failure shows in the tooltip and the log.
+    - Single instance, registered first. Per-user autostart, switched on after the
+      first launch of an installed copy, with `--autostart` and an optional hidden
+      start.
+    - An always-on-top orb, shown only while the main window is hidden and JARVIS is
+      busy. Clicking it shows JARVIS.
+  - The Bridge, supervised in Rust.
+    - Runs `uv run --quiet python -m jarvis` from `repo_root`. uv is found by full
+      path (PATH, `%USERPROFILE%\.local\bin`, cargo, WinGet), with a clear error if
+      it's missing.
+    - The app's Job Object has kill-on-close (`win32job` 2.1.0), so nothing outlives
+      the app.
+    - Waits for `/health`, then shows "Waiting for Ollama…" while `llm.reachable` is
+      false. It never starts or configures Ollama.
+    - Restarts after 1, 2 then 4 s, at most 3 in 2 minutes, then an error screen with
+      Restart Bridge.
+    - If port 8765 is busy: a clear message and no second Bridge.
+  - The token is handed over by the `bridge_config` command and is never logged:
+    `Secret` prints "[redacted]" and the log scrubs it.
+  - The CSP: `connect-src` is limited to Tauri's IPC and the Bridge's two addresses.
+    The webview gets the app's seven commands only, and other links open in the
+    browser.
+  - The app log: `%LOCALAPPDATA%\JARVIS\logs\desktop.log`, rotating at 1 MB with 3
+    kept. The Bridge's output goes to `logs\bridge.log`.
+  - Memory. Hidden windows ask WebView2 for its low memory target, and WebView2 runs
+    without the GPU by default (`webview_gpu`): 150–153 MB private hidden, against
+    263–277 MB with the GPU.
+  - `--self-test`: start the Bridge, wait until the Face reports "connected", hide,
+    stay connected 60 s, quit, and exit 0 only if no Bridge process is left.
+  - The Face: a boot screen (status, Waiting for Ollama, port busy, Restart Bridge),
+    the orb view, the Bridge address and token from the app (`VITE_JARVIS_TOKEN` in
+    the browser), the tray's mute, and the reactor state reported to the app.
+  - The per-user NSIS installer is 1.40 MiB; the exe is 3.7 MB.
+- Bridge (Phase 5c):
+  - The WebSocket token must be the first message (`{"type":"auth","token":…}` within
+    5 s) and is no longer accepted as `?token=`. Missing, wrong, late or URL-only
+    tokens are refused with 4401.
+  - `allowed_origins` gains exactly `http://tauri.localhost`.
+  - The low-memory monitor (`jarvis/memory_guard.py`, `[system]` in `jarvis.toml`):
+    committed memory is checked every 15 s. Above 85%, and only when no reply is
+    streaming, it unloads the model (`keep_alive: 0`), sends a `system_notice` to the
+    Face and audits `system.memory_unload`. The cooldown is 5 minutes.
 - Phase 5a.1 hardening before authenticated integrations (ADR-0010, ADR-0011):
   - Memory: a session that ran a file tool (`private_data`) gets an episode built from the user's messages only, never JARVIS's replies, on the idle path and the delete path (audited `user_only`). `memory_save` is L2 in such a session. The extractor already saw only the user's message.
   - Web calls carrying memories: a `web_search` query or `web_fetch` URL (URL-decoded) holding a run of 2 content words from the recalled `<memory>` block that the user didn't type in this message needs the L2 card. After web content enters a turn, `web_fetch` of a URL that the user didn't type and that isn't one of this turn's search results needs it too. The card says why (`reason`: `memory_text` or `new_url_after_web`). `scripts/exfil_runs.py` measures the run length on the tool_eval calls. Paraphrased or encoded text evades the word-run check.

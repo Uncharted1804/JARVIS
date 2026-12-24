@@ -28,6 +28,37 @@ _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
  └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+### Processes in the desktop app (Phase 5c, ADR-0012)
+
+```
+ sign-in ──► HKCU Run "JARVIS" ──► jarvis-desktop.exe --autostart   (Tauri 2, Rust)
+                                    │  Job Object, KILL_ON_JOB_CLOSE: everything below
+                                    │  dies with the app (crash, taskkill /F, Quit)
+                                    │
+     ┌──────────────────────────────┼───────────────────────────────────────┐
+     │                              │                                       │
+  WebView2 "main"            WebView2 "orb"                    uv.exe run python -m jarvis
+  the Face (frontend/dist)   88 px, always on top,               └─ python.exe  Bridge :8765
+  boot screen → App          shown only while main is              ├─ pynput Ctrl+Alt+J/K/M
+     │  IPC (ipc.localhost):  hidden and JARVIS is busy             ├─ wake word / STT / TTS
+     │  bridge_status,          │  IPC: show_main                   └─ node.exe  MCP files
+     │  bridge_config (token),  │  event: orb-state                    (started lazily)
+     │  face_state, …           │
+     └── WS 127.0.0.1:8765 (Origin http://tauri.localhost, token as 1st message) ──┘
+
+  Rust side: tray (Show, Hide, Mute mic, Full screen, Start at sign-in, Quit),
+  summon hotkey Ctrl+Alt+Space (global-shortcut), single instance (second launch
+  focuses the first), Bridge supervisor (/health, "Waiting for Ollama", restarts
+  1/2/4 s, at most 3 in 2 min, port-busy check), desktop.log.
+```
+
+- **The dev path is unchanged:** `scripts\start-dev.ps1` runs the Bridge and Vite, and
+  the Face runs in a browser.
+- **Close only hides the main window.** Its webview stays loaded and connected, so the
+  Bridge's wake word and hotkeys keep working. The Face's reactor state reaches the
+  orb through the app (`face_state` → `orb-state`).
+- **Quit** stops the Bridge's process tree and then exits.
+
 Single process for the Bridge in Phase 1 (FastAPI + asyncio). Voice runs in
 the same process at first; it moves to its own worker process only if audio
 work starts blocking the event loop.
@@ -460,6 +491,8 @@ JARVIS/
   models/                # voice model files, git-ignored, fetched by script
   backend/tests/
   frontend/              # vite + react + ts
+  desktop/               # Tauri 2 app (Phase 5c): src-tauri/ (Rust, tauri.conf.json,
+                         #   capabilities/, icons/); the webview loads frontend/dist
   config/jarvis.toml
   scripts/               # start-dev.ps1, check-env.ps1, fetch-voice-models.ps1
   docs/  (ARCHITECTURE, INTEGRATIONS, SUGGESTIONS, DECISIONS/)

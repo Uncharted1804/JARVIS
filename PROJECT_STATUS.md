@@ -3,14 +3,17 @@
 _Last updated: 2026-12-24_
 
 ## Current phase
-Phase 5 is in progress. Phase 5a (MCP foundation, ADR-0011) is merged (PR #9).
-Phase 5a.1 (hardening before authenticated integrations) is **built** on
-`feat/phase5a1-hardening` (pushed, no PR): file text can't reach new sessions through
-episodes, memories and a page's links can't leave through the web tools unasked, and a
-reply can't claim an action no tool did. Next on the roadmap: 5c (desktop app), then
-5b (authenticated integrations, which needs you to sign in).
-- `main` has Phases 0–5a: Phase 3a (PR #6), Phase 4 (PR #7), Phase 3a.1 (PR #8) and
-  Phase 5a (PR #9); Phase 2b earlier (PRs #4 and #5).
+Phase 5c (the desktop app, ADR-0012) is **built** on `feat/phase5c-desktop-app`
+(pushed, no PR).
+- JARVIS runs as a Tauri 2 app on top of Windows. It starts at sign-in, opens the
+  Face full screen and supervises the Bridge.
+- Close hides it to the tray, and "Hey JARVIS" keeps working. An orb shows while it's
+  busy and hidden, and Ctrl+Alt+Space summons it.
+- Every automated check passes. Your sign-out/in checks are listed under "Needs from
+  you".
+- `main` has Phases 0–5a.1: Phase 3a (PR #6), Phase 4 (PR #7), Phase 3a.1 (PR #8),
+  Phase 5a (PR #9) and Phase 5a.1 (PR #10); Phase 2b earlier (PRs #4 and #5).
+- Next on the roadmap: 5b (authenticated integrations, which needs you to sign in).
 
 ## Done (verified)
 - Phase 0: environment audit, architecture, security model, roadmap, ADR-0001..0005.
@@ -209,6 +212,50 @@ reply can't claim an action no tool did. Next on the roadmap: 5c (desktop app), 
   - 696 backend tests (15 skipped: live), ruff clean; 44 Vitest tests, tsc, lint and
     the build clean.
 
+- Phase 5c (2026-12-24, `feat/phase5c-desktop-app`, ADR-0012). Measured on this
+  laptop, release build, with a scratch memory.db and sandbox:
+  - **`--self-test`, 3 runs:** 3/3 exit 0. Each time "Bridge healthy + Face connected"
+    took 3.6 s, the WebSocket stayed connected for 60 s with the window hidden, and
+    after Quit no Bridge process was left (uv, python, conhost). `bridge_config()`
+    works in the release build: the Face connected through the release CSP.
+  - **Cold start** (launch to "Bridge healthy + Face connected"): 3.6 s in each of
+    the three release runs, and 6.0 s on the very first (debug) launch. The disk
+    cache was warm; no reboot was tried. The model warm-up finishes after that, in
+    the background.
+  - **`taskkill /F` mid-self-test**, with the MCP filesystem server running (one file
+    question): no repo python, uv or filesystem node, and no WebView2, was left;
+    port 8765 was free. Debug and release.
+  - **Second launch:** the log shows "second launch: focusing this instance", the new
+    process exits 0 in 138 ms, and one instance stays running.
+  - **Memory, window hidden** (app + WebView2, Bridge not counted): 150–153 MB
+    private, 101–109 MB working set (gate 250 MB).
+    - With the WebView2 GPU on it was 263–277 MB, which fails the gate, so the GPU is
+      off by default (`webview_gpu`).
+    - With the HUD visible, idle and full screen, CPU is 61% of one core with the GPU
+      off and 38% with it on.
+  - **Hidden 10 minutes** (Kokoro "Hey JARVIS" fixture fed to the real Bridge, no
+    mic): 5/5 wakes after 10 minutes hidden reached the orb in 11–17 ms (gate
+    200 ms), and 3/3 at the start in 15–66 ms. No WebSocket drop. Run twice: before
+    and after the GPU and memory-target change.
+    - One earlier 20 s trial was different. The Bridge detected wakes 3–8 but the
+      hidden Face reported no state change. It didn't reproduce in the next 29 wakes
+      over three runs (see Known issues).
+  - **Supervisor**
+    - Port 8765 taken by a Bridge I started: "Something is already using port 8765",
+      and no second Bridge.
+    - Ollama pointed at a closed port: "Waiting for Ollama…". When a stand-in
+      answered `/api/tags` 15 s later, it turned ready and the Face connected. The
+      real Ollama wasn't touched.
+    - Four kills of the Bridge's server process: restarts after 1, 2 and 4 s, then
+      "stopped 4 times in 2 minutes" and the error screen.
+  - **WebSocket auth on the live Bridge** (start-dev path): the token as the first
+    message gives `hello`. No auth message, a wrong token, or the token only in the
+    URL each give 4401.
+  - **Installer:** per-user NSIS, 1.40 MiB, and the exe is 3.7 MB. The build
+    downloads Tauri's NSIS tools once, hash-checked.
+  - **Tests:** backend 718 passed (15 skipped), frontend 47, Rust 26; ruff, tsc,
+    ESLint and `cargo clippy -D warnings` are clean.
+
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
   the full-precision model, models fetched only by an explicit, hash-checked script.
@@ -230,22 +277,28 @@ reply can't claim an action no tool did. Next on the roadmap: 5c (desktop app), 
   5a.1: memory-word and new-URL checks on web calls; the action-claim guard.
 
 ## Next step
-Review `feat/phase5a1-hardening` and open its PR. Then Phase 5c (desktop app),
-then 5b (authenticated integrations). Do the spoken pass of the Phase 3a acceptance when
+Review `feat/phase5c-desktop-app` and do the sign-out/in checks below, then open its PR.
+Then 5b (authenticated integrations). Do the spoken pass of the Phase 3a acceptance when
 you can. After that: try SearXNG (SUGGESTIONS S19), measured on the 12 new tool_eval
 prompts, because the needs-data supported-number rate (0/6 and 4/6) is limited by what
 ddgs returns.
 
-The 3a follow-ups found during Phase 4 are closed in 3a.1: the Pune page-read
-(needs-data reads), the "sir" supersede (3/3 in memory_eval) and the three timing-flaky
-tests.
-
 ## Needs from you
+- **Desktop app checks (Phase 5c)**, after installing
+  `desktop\src-tauri\target\release\bundle\nsis\JARVIS_0.1.0_x64-setup.exe`:
+  1. Sign out and back in: JARVIS opens full screen and the Face connects.
+  2. Close the window: the tray icon is there, "Hey JARVIS" and Ctrl+Alt+J still work,
+     and the orb shows while it listens or answers.
+  3. The summon hotkey brings JARVIS back. On this laptop **Ctrl+Alt+Space is already
+     taken by another app**, probably Claude's desktop app, which uses it for quick
+     entry. Set another key as `"summon_hotkey"` in `%LOCALAPPDATA%\JARVIS\desktop.json`
+     (for example `"Ctrl+Alt+Shift+J"`), or free that one, then restart JARVIS.
+  4. Quit from the tray: no python, uv or node from the repo is left in Task Manager.
+- Approval to open the Phase 5c PR and merge it.
 - **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
   say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
   the gist" (or type the URL), "open youtube.com" (approve once, deny once), and
   press Stop during a search. The typed pass is done; the spoken pass needs your mic.
-- Approval to open the Phase 5a.1 PR and merge it.
 - **Files in the Face (optional):** the filesystem server is already installed on
   this machine (`scripts\install-mcp.ps1`); `%USERPROFILE%\JARVIS-Files` is created the first time you ask about
   your files. Open the Capabilities panel to see the server and switch it off.
@@ -258,6 +311,21 @@ tests.
   2b tuning recordings. Delete them with `uv run python scripts\wake_spike.py purge`.
 
 ## Known issues
+- **Desktop app**
+  - **Unexplained lost updates.** In one early 20 s hidden-window trial the hidden
+    Face stopped reporting state changes after its second wake, though the Bridge
+    detected every wake. 29 later wakes over three runs, including two 10-minute
+    hidden runs, all reached the orb within 66 ms. If the orb ever stops reacting
+    while JARVIS is hidden, `desktop.log` has the "orb: shown/hidden" lines.
+  - **The memory guard fires at every Bridge start on this laptop.** Committed memory
+    passes 97% while qwen3:8b, Whisper and Kokoro load, so the guard unloads the model
+    right after its warm-up. The first reply after a start then reloads it (a few
+    seconds slower). It's working as designed at `memory_unload_pct = 85`. A higher
+    value, or no warm-up, are options to decide on.
+  - **The installer isn't code-signed**, so SmartScreen asks once (SUGGESTIONS S22).
+  - **`scripts\start-dev.ps1` relies on Ctrl+C.** If its PowerShell window is killed
+    instead, the Bridge and Vite keep running. This predates 5c. The desktop app
+    doesn't have the problem, because of its Job Object.
 - (Claude only) A cancelled request's tokens are billed by the API but not counted in today's cost.
 - qwen3:8b can state wrong facts confidently when it doesn't search. Web answers
   pass the grounding guard, but:
@@ -319,7 +387,7 @@ tests.
   (Windows UIPI; not verified).
 
 ## GitHub status
-- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–5a (PRs #4–#9; #6–#9
-  merged on 2026-12-23).
-- `feat/phase5a1-hardening` is pushed (2026-12-24), with no PR; it branches from
-  `main` after PR #9.
+- Private repo `Uncharted1804/JARVIS`; `main` has Phases 0–5a.1 (PRs #4–#10; #10
+  merged on 2026-12-24).
+- `feat/phase5c-desktop-app` is pushed (2026-12-24), with no PR; it branches from
+  `main` after PR #10.

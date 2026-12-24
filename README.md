@@ -6,8 +6,8 @@ acts through permissioned tools, verifies results, and reports honestly.
 
 > Status: Phases 0–4 and 3a.1 are in `main` (local chat on Ollama, voice with
 > "Hey JARVIS", web tools behind a permission engine, persistent memory). Phase 5a
-> (MCP: files in a sandbox folder, honest replies for unconnected services) is built
-> and in review.
+> (MCP: files in a sandbox folder) is merged; 5a.1 hardening is merged; Phase 5c
+> (the desktop app) is built on `feat/phase5c-desktop-app`.
 > See [PROJECT_STATUS.md](PROJECT_STATUS.md).
 
 ## Docs
@@ -76,10 +76,72 @@ no admin rights and does not change your execution policy; the `-ExecutionPolicy
 Bypass` flag applies to that one invocation only. Options: `-NoBrowser`, `-SkipInstall`.
 
 The UI gets the Bridge's per-launch token through `VITE_JARVIS_TOKEN`, set only
-in the Vite child process. This is a **dev-only** mechanism; packaging (Tauri)
-will replace it.
+in the Vite child process. This is a **dev-only** mechanism. The Face sends the token
+as the WebSocket's first message, never in the URL. The desktop app hands it over
+through a command instead (below).
 
 Run the Bridge alone with `uv run python -m jarvis`.
+
+### 3b. The desktop app (Phase 5c, ADR-0012)
+JARVIS as a Windows app on top of the desktop (not a shell replacement).
+- **It starts at sign-in** and opens the Face full screen. It starts and supervises
+  the Bridge itself.
+- **Close hides it to the tray.** "Hey JARVIS" and Ctrl+Alt+J/K/M keep working. While
+  it listens or answers, a small orb shows in the corner, and clicking it brings
+  JARVIS back.
+- **`Ctrl+Alt+Space`** shows JARVIS from anywhere (configurable).
+- **`Esc` or the tray** switches between full screen and a window.
+- **Quit** (in the tray) stops the Bridge and everything it started.
+
+**Prerequisites:** those above, plus Rust (stable, MSVC) with the Visual Studio C++ build
+tools and the Windows SDK ([Tauri's prerequisites](https://v2.tauri.app/start/prerequisites/)).
+WebView2 is already part of Windows 11.
+
+**Build and install** (per user, no admin):
+```powershell
+cd frontend; npm ci; cd ..\desktop; npm ci
+npm run tauri build        # builds frontend\dist, then the app and the installer
+# installer: desktop\src-tauri\target\release\bundle\nsis\JARVIS_0.1.0_x64-setup.exe
+```
+Run the installer. It installs into `%LOCALAPPDATA%\JARVIS` (per user, beside JARVIS's
+data), and the first launch turns on "Start at sign-in". The installer isn't signed yet, so SmartScreen may
+ask you to confirm ("More info", then "Run anyway").
+- **Update:** build again and run the new installer over the old one. Your settings in
+  `%LOCALAPPDATA%\JARVIS\desktop.json` are kept.
+- **Uninstall:** Settings, then Apps, then JARVIS, then Uninstall. It also removes the
+  sign-in entry. `%LOCALAPPDATA%\JARVIS` (logs, memory.db, settings) is left in place,
+  so delete it yourself if you want it gone.
+
+**Settings** (`%LOCALAPPDATA%\JARVIS\desktop.json`; every field is optional):
+```json
+{
+  "repo_root": "C:\\Users\\you\\Desktop\\JARVIS",
+  "uv_path": null,
+  "summon_hotkey": "Ctrl+Alt+Space",
+  "start_hidden_at_sign_in": false,
+  "fullscreen": true,
+  "orb_corner": "bottom-right",
+  "webview_gpu": false
+}
+```
+- **`repo_root`:** the app runs the Bridge from this checkout with
+  `uv run python -m jarvis`. The default is the folder the app was built from.
+- **`uv_path`:** set it only if uv isn't on PATH or in `%USERPROFILE%\.local\bin`.
+- **`webview_gpu`:** off by default. It keeps the hidden app at ~150 MB private
+  memory instead of ~270 MB, at the cost of some CPU while the HUD is visible.
+- **`summon_hotkey`:** it can't be one of the Bridge's keys. If another app already
+  holds it, the tray tooltip says so, and you pick another key here.
+
+**Problems:**
+- The app's log is `%LOCALAPPDATA%\JARVIS\logs\desktop.log`, and the Bridge's output
+  is `logs\bridge.log` beside it.
+- If port 8765 is busy (usually `start-dev.ps1` is running), the app says so and
+  starts no second Bridge. Stop the other one, then press Restart Bridge.
+- If Ollama isn't up yet, the app shows "Waiting for Ollama…" until it is. It never
+  starts Ollama itself.
+
+**Dev:** `cd desktop; npm run tauri dev` runs the app against the Vite dev server.
+The browser path (`start-dev.ps1`) keeps working.
 
 ### 4. Voice (push-to-talk)
 Download the voice models once (~800 MB, from pinned official URLs, verified
