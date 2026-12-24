@@ -76,7 +76,7 @@ class MemoryGuard:
         busy: Callable[[], bool],
         notify: Callable[[dict[str, Any]], Awaitable[None]],
         audit: Any,
-        unload_pct: float = 85.0,
+        unload_pct: float = 90.0,
         check_s: float = 15.0,
         cooldown_s: float = 300.0,
         startup_grace_s: float = 120.0,

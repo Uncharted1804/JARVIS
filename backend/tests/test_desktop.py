@@ -250,7 +250,7 @@ def test_the_bridge_sends_the_notice_to_the_face(make_client, settings) -> None:
     p = _Unloading()
     c = make_client(p, memory_reader=lambda: 93.0)
     guard = c.app.state.memory_guard
-    assert guard is not None and guard.unload_pct == 85
+    assert guard is not None and guard.unload_pct == 90
     assert guard.startup_grace_s == 120 and guard.sustain_checks == 3
     guard.startup_grace_s, guard.sustain_checks = 0, 1
     guard.arm()

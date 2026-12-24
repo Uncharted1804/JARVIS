@@ -370,8 +370,8 @@ ddgs returns.
     laptop.** It no longer fires on the start-up peak, but with qwen3:8b, Whisper
     and Kokoro resident, committed memory idles at ~97% (79.6% without the model).
     So after the grace period and three checks it unloads, and the next reply
-    reloads the model (a few seconds slower). `memory_unload_pct` stays 85 until
-    you decide.
+    reloads the model (a few seconds slower). `memory_unload_pct` is now 90 (raised
+    2026-12-24 after the owner asked about 90); the model stays loaded only if the laptop rests below 90% with it.
   - **The reactor animates for 20 s after each change, then settles.** While it
     animates (and while JARVIS is busy) the HUD costs ~20–35% of a core.
   - **The wake tone delays "Listening" by ~1.3 s.** In the fixture runs the Bridge

@@ -18,7 +18,7 @@ max_history_messages = 40   # user+assistant messages kept per session
 # The start-up peak is ignored: armed when the warm-up finishes, then a grace period,
 # then only after this many checks in a row above the threshold.
 memory_guard = true
-memory_unload_pct = 85
+memory_unload_pct = 90
 memory_check_s = 15
 memory_unload_cooldown_s = 300
 memory_startup_grace_s = 120

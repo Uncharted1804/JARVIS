@@ -198,7 +198,7 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
 ### The low-memory monitor (in the Bridge)
 - Every 15 s the Bridge reads committed memory against the commit limit
   (`GetPerformanceInfo`).
-- Above `system.memory_unload_pct` (85), and only when no reply is streaming, it
+- Above `system.memory_unload_pct` (90; was 85), and only when no reply is streaming, it
   unloads the model with Ollama's documented `keep_alive: 0`.
 - Not on the start-up peak (review follow-up). Loading the model, Whisper and Kokoro
   takes committed memory past 97% for a moment, so the guard is armed only when the
@@ -208,8 +208,10 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
   97.1% (peak 99.9% during warm-up); at rest with qwen3:8b loaded it stayed at
   96.9–97.2%, so it unloaded once at +150 s (after the grace period and three
   checks); 79.6% after. With the model, Whisper and Kokoro all resident this laptop
-  idles above 85%, so the model is unloaded ~2.5 minutes after every start. The
-  threshold was left at 85 for the owner to decide.
+  idles above 85%, so the model is unloaded ~2.5 minutes after every start. Raised to 90
+  on 2026-12-24 after the owner asked about 90: it leaves about 3 GB of commit headroom, and the model stays
+  loaded only if the laptop rests below 90% with it, which needs about 2 GB freed
+  (fewer Chrome tabs, a restart). Not above 90.
 - It then tells the Face ("Freed memory by unloading the model…") and audits
   `system.memory_unload` (numbers only).
 - The cooldown is 5 minutes. It never changes Ollama's settings.

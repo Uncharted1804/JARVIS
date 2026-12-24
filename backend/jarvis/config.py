@@ -326,7 +326,7 @@ class SystemConfig(BaseModel):
     of the commit limit, and only between replies, the Bridge unloads the Ollama model."""
 
     memory_guard: bool = True
-    memory_unload_pct: float = Field(default=85.0, ge=50.0, le=99.0)
+    memory_unload_pct: float = Field(default=90.0, ge=50.0, le=99.0)
     memory_check_s: float = Field(default=15.0, ge=1.0)
     memory_unload_cooldown_s: float = Field(default=300.0, ge=0.0)
     # The start-up peak (model + Whisper + Kokoro loading) is not low memory: wait this

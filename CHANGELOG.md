@@ -61,7 +61,7 @@ Format: Keep a Changelog. Versions follow SemVer once code exists.
     tokens are refused with 4401.
   - `allowed_origins` gains exactly `http://tauri.localhost`.
   - The low-memory monitor (`jarvis/memory_guard.py`, `[system]` in `jarvis.toml`):
-    committed memory is checked every 15 s. Above 85%, and only when no reply is
+    committed memory is checked every 15 s. Above 90%, and only when no reply is
     streaming, it unloads the model (`keep_alive: 0`), sends a `system_notice` to the
     Face and audits `system.memory_unload`. The cooldown is 5 minutes. It is armed
     only after the warm-up, waits `memory_startup_grace_s` (120 s), and needs
