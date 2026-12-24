@@ -80,6 +80,8 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .reactor--idle .reactor__core { animation: pulse 3.6s ease-in-out infinite; }
 .reactor--idle .reactor__ring--outer { animation: spin 40s linear infinite; }
 .reactor--idle .reactor__ring--mid { animation: spin 60s linear infinite reverse; }
+/* idle for a while: still (Reactor.tsx SETTLE_MS), so WebView2 stops drawing frames */
+.reactor--settled .reactor__core, .reactor--settled .reactor__ring { animation: none; }
 
 .reactor--thinking .reactor__ring--outer { animation: spin 2.2s linear infinite; }
 .reactor--thinking .reactor__ring--mid { animation: spin 1.4s linear infinite reverse; }
@@ -272,3 +274,41 @@ button:disabled { cursor: not-allowed; opacity: 0.45; }
 .caps__list code { font-size: 12px; }
 .caps__hidden { opacity: 0.5; }
 .caps__ann { font-size: 11px; color: var(--muted); }
+
+/* ---- desktop app (Phase 5c, ADR-0012) --------------------------------------------- */
+.boot {
+  min-height: 100vh; display: flex; flex-direction: column; align-items: center;
+  justify-content: center; gap: 18px; background: var(--bg); color: var(--text);
+}
+.boot__orb {
+  width: 96px; height: 96px; border-radius: 50%;
+  background: radial-gradient(circle, var(--core-hot) 0%, var(--core) 45%, transparent 72%);
+  animation: orb-pulse 1.6s ease-in-out infinite;
+}
+.boot__orb--waiting_ollama { --core: #f0b429; --core-hot: #fff6dc; }
+.boot__orb--failed, .boot__orb--port_busy { --core: var(--red); --core-hot: #ffe1e3; animation: none; }
+.boot__message { color: var(--muted); max-width: 32rem; text-align: center; }
+.boot__retry {
+  background: var(--panel); color: var(--cyan); border: 1px solid var(--cyan-dim);
+  border-radius: 6px; padding: 8px 16px; cursor: pointer;
+}
+
+body.orb-page { background: transparent; overflow: hidden; }
+body.orb-page #root { background: transparent; }
+.orb {
+  /* The reactor's colour classes (reactor--listening …) set --core / --core-hot. */
+  width: 100vw; height: 100vh; padding: 0; border: 0; border-radius: 50%;
+  background: transparent; cursor: pointer; display: grid; place-items: center;
+}
+.orb__core {
+  width: 70%; height: 70%; border-radius: 50%;
+  background: radial-gradient(circle, var(--core-hot) 0%, var(--core) 50%, transparent 72%);
+  box-shadow: 0 0 18px var(--core);
+  animation: orb-pulse 1.6s ease-in-out infinite;
+}
+.orb--thinking .orb__core, .orb--transcribing .orb__core, .orb--executing .orb__core {
+  animation-duration: 0.9s;
+}
+.orb--speaking .orb__core { animation: orb-glow 0.6s ease-in-out infinite alternate; }
+@keyframes orb-pulse { 0%, 100% { transform: scale(0.86); opacity: 0.8; } 50% { transform: scale(1); opacity: 1; } }
+@keyframes orb-glow { from { transform: scale(0.92); } to { transform: scale(1.04); filter: brightness(1.3); } }

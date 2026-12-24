@@ -1,0 +1,45 @@
+[package]
+name = "jarvis-desktop"
+version = "0.1.0"
+description = "JARVIS on Windows: the Face in a native window, the Bridge supervised (ADR-0012)"
+edition = "2021"
+publish = false
+
+[lib]
+name = "jarvis_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "=2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "=2.13.1", features = ["tray-icon"] }
+tauri-plugin-single-instance = "=2.5.5"
+tauri-plugin-autostart = "=2.7.0"
+tauri-plugin-global-shortcut = "=2.4.1"
+tauri-plugin-opener = "=2.7.3"
+tauri-plugin-notification = "=2.8.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The Bridge (and so the MCP children it starts) lives in a Job Object with
+# KILL_ON_JOB_CLOSE: it dies with the app, even if the app crashes or is killed.
+win32job = "=2.1.0"
+
+[target.'cfg(windows)'.dependencies]
+# The same versions wry uses: to set WebView2's memory target while a window is hidden.
+webview2-com = "=0.39.1"
+windows-core = "=0.62.2"
+windows-sys = { version = "0.60", features = [
+  "Win32_Foundation",
+  "Win32_System_Diagnostics_ToolHelp",
+  "Win32_System_Threading",
+  "Win32_System_ProcessStatus",
+  "Win32_System_JobObjects",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = "s"
+panic = "abort"
+strip = true

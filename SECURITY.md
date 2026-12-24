@@ -19,10 +19,64 @@
 ### Network surface
 - Bridge binds to `127.0.0.1` only. Never `0.0.0.0`. Remote access is a Phase 8
   design item that requires a separate security review.
-- Per-launch random token required on every WebSocket and non-health HTTP
-  request; compared with `hmac.compare_digest`.
-- WebSocket `Origin` checked against an allowlist (defeats drive-by web pages
-  hitting localhost). CORS disabled except the dev origin.
+- A per-launch random token is required on every WebSocket and on every HTTP
+  request except `/health`. It's compared with `hmac.compare_digest`.
+  - On the WebSocket it must be the **first message** (`{"type":"auth","token":…}`,
+    within 5 s), never `?token=` in the URL, where it would end up in access logs and
+    history. A missing, wrong or late token closes the socket with 4401 (tested).
+- The WebSocket `Origin` is checked against an allowlist, which stops drive-by web
+  pages from reaching localhost. CORS is off except for the dev origin.
+  - The allowlist has the dev origins and exactly one app origin:
+    `http://tauri.localhost`, the desktop app on Windows. Lookalikes are refused,
+    and a test checks each one: `https://tauri.localhost`, other ports, subdomains,
+    `tauri://localhost`.
+
+### Desktop app (Phase 5c, ADR-0012)
+- **What it exposes.** No new listening port. The app is a per-user process that
+  starts the Bridge as a child and talks to it over the same loopback port.
+- **The webview's reach.**
+  - It can call only the app's seven commands (status, config, restart, connected,
+    state, full screen, show), plus event listening. The orb window can call only
+    `show_main`.
+  - There are no fs, shell, http or updater plugins in the webview. `build.rs` lists
+    the commands in an app manifest, so each needs a capability.
+- **CSP.**
+  - `default-src 'self'`;
+  - `connect-src ipc: http://ipc.localhost http://127.0.0.1:8765 ws://127.0.0.1:8765`;
+  - no remote scripts, no `unsafe-eval`, `object-src 'none'`, `frame-src 'none'`.
+- **Navigation.** Only the app's own pages load. Every other link, including
+  `window.open`, opens in the default browser through Rust, and the webview never
+  navigates away.
+- **Devtools.** Off in release builds.
+- **The token.**
+  - It's handed to the webview by the `bridge_config` command, only while the Bridge
+    is healthy. It's never in the build, a URL or the app log.
+  - In Rust it's a `Secret` type that prints "[redacted]". The log also scrubs it
+    from every line, which a test checks.
+- **Child processes.** They live in a kill-on-close Job Object, so a crash or
+  `taskkill /F` leaves no Bridge, uv or MCP server behind (tested).
+- **Programs opened for the owner leave the job** (ADR-0012), so quitting, a crash or
+  Restart Bridge doesn't close the owner's browser.
+  - The job allows breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`; the silent kind is
+    never used). Only two launches ask for it (`CREATE_BREAKAWAY_FROM_JOB`): a link
+    from the Face, and the `open_url` tool. uv, python, node and WebView2 never do.
+  - Both pass the URL as one argument to a short helper (the app's own exe with
+    `--open-url`, or `python -I -c`), never through a shell command line, and both
+    accept only http(s). `open_url` stays L2 (approval each time).
+  - A Bridge restart kills only processes still in the app's job, so a browser
+    started from the Bridge survives it.
+- **The app log.**
+  - It lives at `%LOCALAPPDATA%\JARVIS\logs\desktop.log`, rotating at 1 MB with
+    3 kept.
+  - It records process events, state names and hotkey registration only. It never
+    holds tokens, message text or transcripts.
+- **Autostart.** A per-user `HKCU\...\Run` value `JARVIS`, which the uninstaller
+  removes. Nothing runs elevated.
+- **Installer.** Per-user NSIS. It isn't code-signed yet (see SUGGESTIONS), so
+  SmartScreen warns on first install.
+- **The memory monitor** (in the Bridge) only unloads the model through Ollama's
+  documented API. It never changes Ollama's settings, and its audit line holds
+  numbers only.
 
 ### Permission engine (built in Phase 3, referenced from Phase 1)
 Enforced in code, in the Bridge, *outside* the model. The model can only
@@ -121,6 +175,8 @@ request tools; the engine decides.
   Redirects are followed by hand (at most 3) and each hop is re-checked.
 - Limits: 10 s, 2 MB, text content types only, no cookies, `User-Agent: JARVIS/0.1`.
 - `open_url` (L2) only opens http(s) URLs in the user's own browser, after approval.
+  In the desktop app the browser is started outside the app's Job Object, with the
+  URL as one argument and no shell (see "Desktop app").
 
 ### MCP servers (Phase 5a, ADR-0011)
 Threat model for servers JARVIS runs but didn't write:

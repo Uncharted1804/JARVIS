@@ -19,6 +19,18 @@ interface Props {
 }
 
 const FLASH_MS = 600;
+// Idle this long, the reactor settles: its animations stop until the state changes. Any
+// continuous animation keeps WebView2 drawing 60 frames a second (measured ~14-20 % of
+// a laptop core at full screen, ADR-0012); a settled HUD costs ~2 %.
+export const SETTLE_MS = 20_000;
+
+export function reactorClass(state: ReactorState, offline: boolean, flash: boolean, settled: boolean): string {
+  return (
+    (offline ? "offline" : state) +
+    (flash ? " reactor--wake" : "") +
+    (settled && !offline && state === "idle" && !flash ? " reactor--settled" : "")
+  );
+}
 
 export function Reactor({ state, offline, level = 0, wakeCount = 0 }: Props) {
   const [flash, setFlash] = useState(false);
@@ -28,7 +40,14 @@ export function Reactor({ state, offline, level = 0, wakeCount = 0 }: Props) {
     const id = setTimeout(() => setFlash(false), FLASH_MS);
     return () => clearTimeout(id);
   }, [wakeCount]);
-  const cls = (offline ? "offline" : state) + (flash ? " reactor--wake" : "");
+  const [settled, setSettled] = useState(false);
+  useEffect(() => {
+    setSettled(false);
+    if (offline || state !== "idle") return;
+    const id = setTimeout(() => setSettled(true), SETTLE_MS);
+    return () => clearTimeout(id);
+  }, [state, offline, wakeCount]);
+  const cls = reactorClass(state, offline, flash, settled);
   // RMS of speech is small (~0.02–0.3); a square root makes quiet speech visible.
   const shown = Math.min(1, Math.sqrt(Math.max(0, level)) * 1.6);
   const style = { "--level": shown.toFixed(3) } as CSSProperties;

@@ -205,6 +205,8 @@ export type ServerMessage =
   | { v: 1; type: "voice.wake"; score: number; session_id?: string }
   // Always-listening switch (sent on connect and on every change, by any client).
   | { v: 1; type: "voice.listening_mode"; always_on: boolean }
+  // Something the Bridge did on its own (Phase 5c: memory_unload, the model was unloaded).
+  | { v: 1; type: "system_notice"; code: string; message: string }
   | {
       v: 1;
       type: "voice.error";
@@ -226,7 +228,9 @@ export type ClientMessage =
   // The session this Face shows: hands-free and hotkey turns go there.
   | { type: "session.focus"; session_id: string }
   // Answer to an approval_request from this connection (other ids are ignored).
-  | { type: "approval_response"; id: string; approve: boolean };
+  | { type: "approval_response"; id: string; approve: boolean }
+  // The first message on every connection: the Bridge closes with 4401 otherwise.
+  | { type: "auth"; token: string };
 
 const SERVER_TYPES = new Set([
   "hello",
@@ -248,6 +252,7 @@ const SERVER_TYPES = new Set([
   "memory.not_saved",
   "memory.deleted",
   "memory.paused",
+  "system_notice",
 ]);
 
 /** Parse a raw frame; returns null for anything that isn't a known v1 message. */

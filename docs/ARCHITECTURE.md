@@ -28,6 +28,41 @@ _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
  └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
+### Processes in the desktop app (Phase 5c, ADR-0012)
+
+```
+ sign-in ──► HKCU Run "JARVIS" ──► jarvis-desktop.exe --autostart   (Tauri 2, Rust)
+                                    │  Job Object, KILL_ON_JOB_CLOSE: everything below
+                                    │  dies with the app (crash, taskkill /F, Quit)
+                                    │
+     ┌──────────────────────────────┼───────────────────────────────────────┐
+     │                              │                                       │
+  WebView2 "main"            WebView2 "orb"                    uv.exe run python -m jarvis
+  the Face (frontend/dist)   88 px, always on top,               └─ python.exe  Bridge :8765
+  boot screen → App          shown only while main is              ├─ pynput Ctrl+Alt+J/K/M
+     │  IPC (ipc.localhost):  hidden and JARVIS is busy             ├─ wake word / STT / TTS
+     │  bridge_status,          │  IPC: show_main                   └─ node.exe  MCP files
+     │  bridge_config (token),  │  event: orb-state                    (started lazily)
+     │  face_state, …           │
+     └── WS 127.0.0.1:8765 (Origin http://tauri.localhost, token as 1st message) ──┘
+
+  Rust side: tray (Show, Hide, Mute mic, Full screen, Start at sign-in, Quit),
+  summon hotkey Ctrl+Alt+Shift+J (global-shortcut), single instance (second launch
+  focuses the first), Bridge supervisor (/health, "Waiting for Ollama", restarts
+  1/2/4 s, at most 3 in 2 min, port-busy check), desktop.log.
+```
+
+- **Programs JARVIS opens leave the job.** A link from the Face goes through
+  `jarvis-desktop.exe --open-url <url>`, and the `open_url` tool through a short Python
+  helper, each started with `CREATE_BREAKAWAY_FROM_JOB`, so the browser stays open
+  after Quit, a crash or Restart Bridge (which kills only processes still in the job).
+- **The dev path is unchanged:** `scripts\start-dev.ps1` runs the Bridge and Vite, and
+  the Face runs in a browser.
+- **Close only hides the main window.** Its webview stays loaded and connected, so the
+  Bridge's wake word and hotkeys keep working. The Face's reactor state reaches the
+  orb through the app (`face_state` → `orb-state`).
+- **Quit** stops the Bridge's process tree and then exits.
+
 Single process for the Bridge in Phase 1 (FastAPI + asyncio). Voice runs in
 the same process at first; it moves to its own worker process only if audio
 work starts blocking the event loop.
@@ -115,7 +150,8 @@ cancel) -> AsyncIterator[TextDelta | Done | Error]` and `health()`.
     `POST /api/sessions` (optional `{title}`) → 201 + summary,
     `DELETE /api/sessions/{id}` → 204 / 404. All need `Authorization: Bearer <token>`.
   - CORS allows only the configured UI origins.
-- WebSocket `/ws?token=…`. Bad/missing token → close `4401`; missing or
+- WebSocket `/ws`; the first message is `{"type": "auth", "token": …}` (within 5 s;
+  never in the URL, Phase 5c). Bad/missing token → close `4401`; missing or
   non-allowlisted `Origin` → close `4403` (the socket is accepted first so the
   client sees the code). Every server message carries `"v": 1`.
   - client → server (validated with pydantic; text capped at `max_input_chars`):
@@ -459,6 +495,8 @@ JARVIS/
   models/                # voice model files, git-ignored, fetched by script
   backend/tests/
   frontend/              # vite + react + ts
+  desktop/               # Tauri 2 app (Phase 5c): src-tauri/ (Rust, tauri.conf.json,
+                         #   capabilities/, icons/); the webview loads frontend/dist
   config/jarvis.toml
   scripts/               # start-dev.ps1, check-env.ps1, fetch-voice-models.ps1
   docs/  (ARCHITECTURE, INTEGRATIONS, SUGGESTIONS, DECISIONS/)
