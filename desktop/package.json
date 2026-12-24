@@ -1,0 +1,12 @@
+{
+  "name": "jarvis-desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "JARVIS as a Windows desktop app (Tauri 2, ADR-0012). The webview loads ../frontend.",
+  "scripts": {
+    "tauri": "tauri"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "2.13.1"
+  }
+}
