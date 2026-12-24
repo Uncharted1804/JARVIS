@@ -7,6 +7,7 @@ import datetime as dt
 import http.server
 import ipaddress
 import json
+import sys
 import threading
 from pathlib import Path
 from typing import ClassVar
@@ -517,6 +518,77 @@ def test_open_url_takes_a_bare_domain_as_https() -> None:
     for bad in ["javascript:alert(1)", "file:///C:/x", "ftp://example.com", "not a url at all"]:
         with pytest.raises(ValueError):
             v({"url": bad})
+
+
+def test_open_url_defaults_to_the_breakaway_launch() -> None:
+    from jarvis.tools import web
+
+    assert OpenUrlTool()._open is web.open_in_browser
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_open_in_browser_breaks_away_with_the_url_as_one_argument(monkeypatch) -> None:
+    import subprocess
+
+    from jarvis.tools import web
+
+    calls: list[tuple[list[str], int]] = []
+
+    class P:
+        def __init__(self, argv, creationflags=0, **kw) -> None:
+            calls.append((argv, creationflags))
+            assert "shell" not in kw
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", P)
+    url = 'https://example.com/a?b=1&c="x y"'
+    assert web.open_in_browser(url) is True
+    ((argv, flags),) = calls
+    assert argv[-1] == url and argv[1:4] == ["-I", "-c", web._OPEN_HELPER]
+    assert flags & 0x01000000 and flags & 0x08000000  # breakaway + no window
+    with pytest.raises(ValueError):
+        web.open_in_browser("file:///C:/Windows/System32/calc.exe")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job objects")
+def test_a_job_that_refuses_breakaway_still_opens(monkeypatch) -> None:
+    import subprocess
+
+    from jarvis.tools import web
+
+    flags_seen: list[int] = []
+
+    class P:
+        def __init__(self, argv, creationflags=0, **kw) -> None:
+            flags_seen.append(creationflags)
+            if creationflags & 0x01000000:
+                raise PermissionError(5, "Access is denied")
+
+        def wait(self, timeout=None) -> int:
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", P)
+    assert web.open_in_browser("https://example.com") is True
+    assert flags_seen == [0x01000000 | 0x08000000, 0x08000000]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows")
+def test_the_helper_gets_the_url_exactly(monkeypatch, tmp_path) -> None:
+    # The real helper process, with os.startfile replaced by writing its argument down
+    # (never the owner's browser): quotes, & and spaces arrive as one unchanged argument.
+    from jarvis.tools import web
+
+    out = tmp_path / "url.txt"
+    monkeypatch.setattr(
+        web,
+        "_OPEN_HELPER",
+        f"import sys, pathlib; pathlib.Path({str(out)!r}).write_text(sys.argv[1])",
+    )
+    url = 'https://example.com/a?b=1&c="x y"&d=%20|calc'
+    assert web.open_in_browser(url) is True
+    assert out.read_text() == url
 
 
 # ---- agent loop ----------------------------------------------------------------------------

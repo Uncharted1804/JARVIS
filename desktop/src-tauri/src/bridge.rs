@@ -254,8 +254,7 @@ impl Supervisor {
     /// Stop the Bridge and its children, and wait (up to 10 s) until they're gone.
     pub fn quit(&self) {
         let _ = self.tx.send(Cmd::Quit);
-        let tree = self.tree();
-        procs::kill_tree(&tree);
+        let tree = procs::kill_tree(&self.tree()); // not a program that broke away
         let until = Instant::now() + Duration::from_secs(10);
         while Instant::now() < until && procs::any_alive(&tree) {
             std::thread::sleep(Duration::from_millis(100));
@@ -466,7 +465,7 @@ impl Supervisor {
     fn kill(&self, child: &mut Child) {
         let mut tree = procs::tree_of(child.id());
         tree.extend(self.tree());
-        procs::kill_tree(&tree);
+        let tree = procs::kill_tree(&tree); // not a program that broke away
         let _ = child.kill();
         let _ = child.wait();
         self.clear_ready();
@@ -478,8 +477,8 @@ impl Supervisor {
 
     /// uv exited: its python and node children may still run (holding the port).
     fn kill_leftovers(&self) {
-        let tree = self.tree();
-        if procs::any_alive(&tree) {
+        let tree = procs::in_this_job(&procs::alive(&self.tree(), &procs::snapshot()));
+        if !tree.is_empty() {
             applog::warn("bridge: killing processes left behind by the Bridge");
             procs::kill_tree(&tree);
         }

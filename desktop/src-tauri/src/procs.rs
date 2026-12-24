@@ -8,6 +8,13 @@
 //!
 //! A Bridge restart must not kill the app, so it ends only the Bridge's tree, found with a
 //! Toolhelp32 snapshot (and kept while the Bridge runs, because uv's children outlive uv).
+//!
+//! Programs JARVIS opens for the owner (a browser for a link or the open_url tool) must
+//! not die with it. The job allows breakaway (JOB_OBJECT_LIMIT_BREAKAWAY_OK, never the
+//! silent kind), and only those launches ask for it (CREATE_BREAKAWAY_FROM_JOB): uv,
+//! python, node and WebView2 never do, so they stay in the job. Killing the Bridge's tree
+//! skips any process that is no longer in this job, so a browser started from the
+//! Bridge (its descendant by parent pid) survives Restart Bridge too.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -22,9 +29,74 @@ pub struct Proc {
 pub fn job_for_this_app() -> Result<win32job::Job, String> {
     let mut info = win32job::ExtendedLimitInfo::new();
     info.limit_kill_on_job_close();
+    info.limit_breakaway_ok(); // only for launches that ask: see spawn_outside_job
     let job = win32job::Job::create_with_limit_info(&info).map_err(|e| e.to_string())?;
     job.assign_current_process().map_err(|e| e.to_string())?;
+    let _ = APP_JOB.set(job.handle());
     Ok(job)
+}
+
+/// The app's job handle (valid for the app's life: `run` keeps the job).
+static APP_JOB: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
+
+/// Start a program the owner keeps (a browser) outside this app's job, so quitting,
+/// a crash or `taskkill /F` doesn't end it. If breakaway is refused (an outer job that
+/// doesn't allow it), it starts in the job instead, with a warning.
+#[cfg(windows)]
+pub fn spawn_outside_job(cmd: &mut std::process::Command) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
+    cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+    match cmd.spawn() {
+        Ok(c) => Ok(c),
+        Err(e) => {
+            crate::applog::warn(format!(
+                "breakaway refused ({e}); starting it in the app's job"
+            ));
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+        }
+    }
+}
+
+/// The ones still in this app's job (all of them if the app has no job: then a
+/// broken-away process can't be told apart, and the old rule applies). The app's own
+/// job handle is used, not "any job": the app may itself run inside an outer job.
+#[cfg(windows)]
+pub fn in_this_job(procs: &[Proc]) -> Vec<Proc> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    let Some(&job) = APP_JOB.get() else {
+        return procs.to_vec();
+    };
+    let in_job = |h| {
+        let mut r = 0;
+        // SAFETY: a valid process handle and the app's job handle (kept open by `run`).
+        let ok = unsafe { IsProcessInJob(h, job as _, &mut r) };
+        (ok != 0).then_some(r != 0)
+    };
+    procs
+        .iter()
+        .filter(|p| {
+            // SAFETY: a handle opened for this pid only, closed right after.
+            unsafe {
+                let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+                if h.is_null() {
+                    return true; // can't tell: treat as ours (it's in the Bridge's tree)
+                }
+                let mine = in_job(h) != Some(false);
+                CloseHandle(h);
+                mine
+            }
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(not(windows))]
+pub fn in_this_job(procs: &[Proc]) -> Vec<Proc> {
+    procs.to_vec()
 }
 
 /// pid -> (parent pid, exe name) for every process now.
@@ -111,11 +183,14 @@ pub fn any_alive(procs: &[Proc]) -> bool {
     !procs.is_empty() && !alive(procs, &snapshot()).is_empty()
 }
 
+/// Kill the processes of `procs` that are still running and still in this app's job;
+/// returns those (the ones to wait for). A program that broke away is left alone.
 #[cfg(windows)]
-pub fn kill_tree(procs: &[Proc]) {
+pub fn kill_tree(procs: &[Proc]) -> Vec<Proc> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
-    for p in alive(procs, &snapshot()) {
+    let ours = in_this_job(&alive(procs, &snapshot()));
+    for p in &ours {
         // SAFETY: a handle opened for this pid only, closed right after.
         unsafe {
             let h = OpenProcess(PROCESS_TERMINATE, 0, p.pid);
@@ -125,10 +200,13 @@ pub fn kill_tree(procs: &[Proc]) {
             }
         }
     }
+    ours
 }
 
 #[cfg(not(windows))]
-pub fn kill_tree(_procs: &[Proc]) {}
+pub fn kill_tree(_procs: &[Proc]) -> Vec<Proc> {
+    Vec::new()
+}
 
 #[cfg(test)]
 mod tests {
@@ -193,6 +271,39 @@ mod tests {
         }
         assert!(!any_alive(&tree), "children survived the job");
         let _ = child.wait();
+    }
+
+    #[test]
+    fn a_breakaway_child_leaves_the_job_and_isnt_killed() {
+        // This test process joins the app's job (job_for_this_app; kept until the
+        // process exits). A plain child stays in the job and
+        // kill_tree ends it; a child started with spawn_outside_job is outside the job
+        // and kill_tree leaves it alone. The stand-in is ping, never a browser.
+        std::mem::forget(job_for_this_app().unwrap());
+        let ping = || {
+            let mut c = std::process::Command::new("ping");
+            c.args(["-n", "30", "127.0.0.1"])
+                .stdout(std::process::Stdio::null());
+            c
+        };
+        let mut inside = ping().spawn().unwrap();
+        let mut outside = spawn_outside_job(&mut ping()).unwrap();
+        let both = [tree_of(inside.id()), tree_of(outside.id())].concat();
+        let ours: Vec<u32> = in_this_job(&both).iter().map(|p| p.pid).collect();
+        assert_eq!(
+            ours,
+            vec![inside.id()],
+            "only the plain child is in the job"
+        );
+        let killed = kill_tree(&both);
+        assert_eq!(killed.len(), 1);
+        let _ = inside.wait();
+        assert!(
+            outside.try_wait().unwrap().is_none(),
+            "the breakaway child was killed"
+        );
+        let _ = outside.kill();
+        let _ = outside.wait();
     }
 
     trait RawIsize {

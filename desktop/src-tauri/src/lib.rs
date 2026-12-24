@@ -298,11 +298,62 @@ fn allowed_in_app(url: &Url) -> bool {
     }
 }
 
+/// Open an http(s) link in the default browser, outside the app's job: a helper copy of
+/// this exe (`--open-url <url>`, the URL as one argument, no shell) is started with
+/// CREATE_BREAKAWAY_FROM_JOB and opens it, so the browser it starts outlives JARVIS.
 fn open_outside(url: &Url) {
-    if matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https") {
+        return;
+    }
+    let helper = std::env::current_exe().and_then(|exe| {
+        procs::spawn_outside_job(
+            std::process::Command::new(exe)
+                .arg(OPEN_URL_ARG)
+                .arg(url.as_str())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null()),
+        )
+    });
+    if let Err(e) = helper {
+        applog::warn(format!(
+            "link helper not started ({e}); opening it from the app"
+        ));
         if let Err(e) = tauri_plugin_opener::open_url(url.as_str(), None::<&str>) {
             applog::warn(format!("link not opened: {e}"));
         }
+    }
+}
+
+const OPEN_URL_ARG: &str = "--open-url";
+
+/// The helper mode: `jarvis-desktop.exe --open-url <http(s) url>` opens it and exits,
+/// before any window, plugin or job. Exit code 0 on success, 2 for a refused URL.
+fn open_url_helper(url: &str) -> i32 {
+    match Url::parse(url) {
+        Ok(u) if matches!(u.scheme(), "http" | "https") => {}
+        _ => return 2,
+    }
+    // Debug builds only: a stand-in program instead of the browser, for the
+    // "survives quit" test (never the owner's browser).
+    if cfg!(debug_assertions) {
+        if let Ok(standin) = std::env::var("JARVIS_DESKTOP_DEV_OPENER") {
+            // "program|arg|arg": the URL goes last.
+            let mut parts = standin.split('|');
+            let prog = parts.next().unwrap_or_default();
+            return match std::process::Command::new(prog)
+                .args(parts)
+                .arg(url)
+                .spawn()
+            {
+                Ok(_) => 0,
+                Err(_) => 1,
+            };
+        }
+    }
+    match tauri_plugin_opener::open_url(url, None::<&str>) {
+        Ok(()) => 0,
+        Err(_) => 1,
     }
 }
 
@@ -480,6 +531,31 @@ fn build_tray(app: &AppHandle, tooltip: &str) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Debug builds only (the breakaway test): `open-url` (a URL inside) opens it as a link
+/// click would, `restart` is the Restart Bridge button, `quit` the tray's Quit.
+fn dev_triggers(app: AppHandle, dir: std::path::PathBuf) {
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_millis(200));
+        if let Ok(u) = std::fs::read_to_string(dir.join("open-url")) {
+            let _ = std::fs::remove_file(dir.join("open-url"));
+            if let Ok(u) = Url::parse(u.trim()) {
+                applog::info("dev: opening a link");
+                open_outside(&u);
+            }
+        }
+        if std::fs::remove_file(dir.join("restart")).is_ok() {
+            applog::info("dev: restart");
+            if let Some(st) = app.try_state::<Arc<AppState>>() {
+                st.sup.restart();
+            }
+        }
+        if std::fs::remove_file(dir.join("quit")).is_ok() {
+            applog::info("dev: quit");
+            quit(&app);
+        }
+    });
+}
+
 /// Register one shortcut.
 fn register_one(app: &AppHandle, spec: &str) -> Result<String, String> {
     let shortcut = hotkey::parse(spec)?;
@@ -537,7 +613,7 @@ fn self_test(app: AppHandle) {
             std::thread::sleep(Duration::from_millis(250));
         }
         applog::info("self-test: hidden 60 s, WebSocket stayed connected");
-        let tree = st.sup.tree();
+        let tree = procs::in_this_job(&st.sup.tree());
         let names: Vec<&str> = tree.iter().map(|p| p.exe.as_str()).collect();
         applog::info(format!("self-test: Bridge processes {names:?}"));
         st.quitting.store(true, Ordering::SeqCst);
@@ -555,7 +631,11 @@ fn self_test(app: AppHandle) {
 }
 
 pub fn run() {
-    let args = parse_args(std::env::args().skip(1));
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.len() == 2 && argv[0] == OPEN_URL_ARG {
+        std::process::exit(open_url_helper(&argv[1]));
+    }
+    let args = parse_args(argv);
     applog::init(config::app_data_dir().join("logs").join("desktop.log"));
     applog::info(format!(
         "start: v{} pid {} {:?}",
@@ -643,6 +723,13 @@ pub fn run() {
                 }
             };
             build_tray(&handle, &tooltip)?;
+
+            // Debug builds only: the breakaway test drives the app through files.
+            if cfg!(debug_assertions) {
+                if let Some(dir) = std::env::var_os("JARVIS_DESKTOP_DEV_TRIGGER_DIR") {
+                    dev_triggers(handle.clone(), std::path::PathBuf::from(dir));
+                }
+            }
 
             // Autostart: switched on once, after the first launch of an installed copy
             // (never for a build run from the source tree, nor the self-test).

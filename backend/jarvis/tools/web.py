@@ -11,6 +11,8 @@ import asyncio
 import datetime as dt
 import logging
 import re
+import subprocess
+import sys
 import webbrowser
 from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
@@ -818,6 +820,39 @@ class GetTimeTool:
 _BARE_HOST = re.compile(r"^(?:[a-z0-9-]+\.)+[a-z]{2,}(?:/\S*)?$", re.I)
 
 
+# Programs JARVIS opens for the owner must outlive it (ADR-0012). In the desktop app the
+# Bridge is in the app's kill-on-close Job Object, and a browser started from here would
+# join it and die on quit, a crash or Restart Bridge. So a short helper (this Python, the
+# URL as one argument, no shell command line) is started with CREATE_BREAKAWAY_FROM_JOB
+# and opens the URL as webbrowser does on Windows (os.startfile). Without a job
+# (start-dev.ps1) the flag has no effect; a job that refuses breakaway gets the plain
+# launch instead. Never the silent-breakaway kind.
+_CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+_CREATE_NO_WINDOW = 0x08000000
+_OPEN_HELPER = "import os, sys; os.startfile(sys.argv[1])"
+
+
+def open_in_browser(url: str) -> bool:
+    """Open an http(s) URL in the default browser, outside any job JARVIS is in."""
+    if not url.lower().startswith(("http://", "https://")):
+        raise ValueError("only http(s) URLs can be opened")
+    if sys.platform != "win32":
+        return webbrowser.open(url, new=2)
+    argv = [sys.executable, "-I", "-c", _OPEN_HELPER, url]
+    io = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    try:
+        p = subprocess.Popen(  # noqa: S603 - fixed argv, the URL validated above
+            argv, creationflags=_CREATE_BREAKAWAY_FROM_JOB | _CREATE_NO_WINDOW, **io
+        )
+    except OSError as e:  # in a job that doesn't allow breakaway
+        log.warning("open_url: breakaway refused (%s); opening it in the job", type(e).__name__)
+        p = subprocess.Popen(argv, creationflags=_CREATE_NO_WINDOW, **io)  # noqa: S603
+    try:
+        return p.wait(timeout=8) == 0
+    except subprocess.TimeoutExpired:
+        return True  # still opening: not a failure
+
+
 class OpenUrlArgs(BaseModel):
     url: str = Field(min_length=8, max_length=2000, description="The http(s) URL to open.")
 
@@ -846,7 +881,7 @@ class OpenUrlTool:
     timeout_s = 10.0
 
     def __init__(self, opener: Callable[[str], Any] | None = None) -> None:
-        self._open = opener or (lambda url: webbrowser.open(url, new=2))
+        self._open = opener or open_in_browser
 
     def describe(self, args: OpenUrlArgs) -> str:
         return f"Opening {_domain(args.url)}"
