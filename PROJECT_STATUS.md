@@ -8,7 +8,10 @@ Phase 5c (the desktop app, ADR-0012) is **built** on `feat/phase5c-desktop-app`
 - JARVIS runs as a Tauri 2 app on top of Windows. It starts at sign-in, opens the
   Face full screen and supervises the Bridge.
 - Close hides it to the tray, and "Hey JARVIS" keeps working. An orb shows while it's
-  busy and hidden, and Ctrl+Alt+Space summons it.
+  busy and hidden, and Ctrl+Alt+Shift+J summons it.
+- The review follow-up is done on the same branch: memory guard grace period, GPU on,
+  hidden windows stop drawing, the new hotkey, programs JARVIS opens outlive it, the
+  install test, the 30-cycle wake test, and a merge of `main`.
 - Every automated check passes. Your sign-out/in checks are listed under "Needs from
   you".
 - `main` has Phases 0–5a.1: Phase 3a (PR #6), Phase 4 (PR #7), Phase 3a.1 (PR #8),
@@ -227,12 +230,10 @@ Phase 5c (the desktop app, ADR-0012) is **built** on `feat/phase5c-desktop-app`
     port 8765 was free. Debug and release.
   - **Second launch:** the log shows "second launch: focusing this instance", the new
     process exits 0 in 138 ms, and one instance stays running.
-  - **Memory, window hidden** (app + WebView2, Bridge not counted): 150–153 MB
-    private, 101–109 MB working set (gate 250 MB).
-    - With the WebView2 GPU on it was 263–277 MB, which fails the gate, so the GPU is
-      off by default (`webview_gpu`).
-    - With the HUD visible, idle and full screen, CPU is 61% of one core with the GPU
-      off and 38% with it on.
+  - **Memory, window hidden** (app + WebView2, Bridge not counted), first build:
+    150–153 MB private with the GPU off (gate then 250 MB), 263–277 MB with it on;
+    idle full screen cost 61% of one core with the GPU off, 38% with it on. Replaced
+    by the review follow-up below.
   - **Hidden 10 minutes** (Kokoro "Hey JARVIS" fixture fed to the real Bridge, no
     mic): 5/5 wakes after 10 minutes hidden reached the orb in 11–17 ms (gate
     200 ms), and 3/3 at the start in 15–66 ms. No WebSocket drop. Run twice: before
@@ -255,6 +256,54 @@ Phase 5c (the desktop app, ADR-0012) is **built** on `feat/phase5c-desktop-app`
     downloads Tauri's NSIS tools once, hash-checked.
   - **Tests:** backend 718 passed (15 skipped), frontend 47, Rust 26; ruff, tsc,
     ESLint and `cargo clippy -D warnings` are clean.
+- Phase 5c review follow-up (2026-12-24, same branch, ADR-0012):
+  - **Memory guard.** Armed only when the warm-up finishes, then a 120 s grace period
+    (`memory_startup_grace_s`), then 3 checks in a row above 85%
+    (`memory_sustain_checks`). Tests with the fake reader: a one-check spike doesn't
+    unload, 3 in a row do, nothing before the warm-up or inside the grace period.
+    Real Bridge, 3 minutes idle: armed 16 s after start at 97.1% (peak 99.9%); with
+    the model loaded it stayed at 96.9–97.2%, so it unloaded once at +150 s; 79.6%
+    after. **At rest with the model loaded this laptop is above 85%**, so the model
+    is unloaded ~2.5 minutes after every start. The threshold is unchanged (yours to
+    decide).
+  - **GPU on by default; gate 300 MB** (your call: ~25 MB of RAM is worth less than
+    23 points of CPU). Release build, real Bridge, scratch data:
+    - hidden: 229 MB private (gate 300); the GPU process is 104 MB of it, so the GPU
+      costs ~76 MB, not ~25;
+    - idle full screen: 1.2% of one core once the reactor has settled (35.5% before
+      the fixes); hidden: 1.6% (36.3% before).
+    - What was drawing: hiding didn't tell WebView2, so a hidden window kept
+      animating (the orb's pulse, the reactor). Now a hidden window's WebView is set
+      `IsVisible` false (debug build: hidden 33.5% → 3.0%). Visible, any continuous
+      animation keeps WebView2 at 60 frames a second (~14–20% here, even composited;
+      10 fps steps still 14%). So the idle reactor settles after 20 s (23% → 2.7%
+      in the debug build) and animates again on any state change.
+  - **Summon hotkey** `Ctrl+Alt+Shift+J` registers on this laptop (desktop.log);
+    `Ctrl+Alt+Shift+Space` is the fallback, then the tooltip.
+  - **Programs JARVIS opens outlive it.** With a sleeping stand-in (never a
+    browser), from a link (the app's `--open-url` helper) and from `open_url` (the
+    Bridge's helper): both survived Restart Bridge, `taskkill /F` and Quit; every
+    Bridge process died each time, and so did a control child started without
+    breakaway; no WebView2 left; port free. Without a job (the start-dev path) the
+    Bridge's helper opened the stand-in too.
+  - **Install folder.** Tauri 2's NSIS settings have no install-folder option (only
+    the folder page, `/D=` or the previous install's folder), so it stays
+    `%LOCALAPPDATA%\JARVIS`. Real test, with a backup of that folder first: silent
+    install; first launch turned autostart on; the installed copy's self-test passed;
+    reinstall with `/S` and with `/S /UPDATE` kept the Run entry; silent uninstall
+    left a stand-in `memory.db` with the same SHA-256 (there is no real one yet),
+    `desktop.json` and both logs unchanged, and removed the Run entry, the uninstall
+    key and the Start menu shortcut. The folder matches the backup except the logs
+    and the session token; the stand-in and the test's `desktop.json` were removed.
+  - **Hidden-window miss:** 30 cycles of show, hide and a fixture wake landing
+    0.06–1.92 s after the hide: 30/30 reached the orb, 22–33 ms after the Bridge
+    finished handling the wake, 0 disconnects. Not reproduced.
+  - **`desktop.json`** with a UTF-8 BOM loads (test); the app now writes only fields
+    that differ from the defaults.
+  - **Self-test, release, 3 runs:** 3/3 exit 0, 3.2–3.6 s to connected, no Bridge
+    process left.
+  - **Tests:** backend 728 passed (15 skipped), frontend 50, Rust 28; ruff, tsc,
+    ESLint, `cargo fmt` and `cargo clippy -D warnings` clean.
 
 ## Decisions since Phase 1
 - ADR-0006: Whisper `small` on the GPU (CPU fallback), Kokoro on the CPU with
@@ -289,11 +338,10 @@ ddgs returns.
   1. Sign out and back in: JARVIS opens full screen and the Face connects.
   2. Close the window: the tray icon is there, "Hey JARVIS" and Ctrl+Alt+J still work,
      and the orb shows while it listens or answers.
-  3. The summon hotkey brings JARVIS back. On this laptop **Ctrl+Alt+Space is already
-     taken by another app**, probably Claude's desktop app, which uses it for quick
-     entry. Set another key as `"summon_hotkey"` in `%LOCALAPPDATA%\JARVIS\desktop.json`
-     (for example `"Ctrl+Alt+Shift+J"`), or free that one, then restart JARVIS.
+  3. `Ctrl+Alt+Shift+J` brings JARVIS back (it registered on this laptop).
   4. Quit from the tray: no python, uv or node from the repo is left in Task Manager.
+  5. Click a link in a reply (or approve an `open_url`), then quit JARVIS: the browser
+     stays open.
 - Approval to open the Phase 5c PR and merge it.
 - **Spoken acceptance:** in the Face (`scripts\start-dev.ps1`), with voice mode,
   say "any Dune 3 leaks?", "what's 17 times 23?", "read <a news URL> and give me
@@ -314,14 +362,23 @@ ddgs returns.
 - **Desktop app**
   - **Unexplained lost updates.** In one early 20 s hidden-window trial the hidden
     Face stopped reporting state changes after its second wake, though the Bridge
-    detected every wake. 29 later wakes over three runs, including two 10-minute
-    hidden runs, all reached the orb within 66 ms. If the orb ever stops reacting
-    while JARVIS is hidden, `desktop.log` has the "orb: shown/hidden" lines.
-  - **The memory guard fires at every Bridge start on this laptop.** Committed memory
-    passes 97% while qwen3:8b, Whisper and Kokoro load, so the guard unloads the model
-    right after its warm-up. The first reply after a start then reloads it (a few
-    seconds slower). It's working as designed at `memory_unload_pct = 85`. A higher
-    value, or no warm-up, are options to decide on.
+    detected every wake. Not reproduced since: 29 wakes over three runs (two of them
+    10 minutes hidden), then 30/30 show-hide-wake cycles with the wake 0–2 s after
+    the hide. If the orb ever stops reacting while JARVIS is hidden, `desktop.log`
+    has the "orb: shown/hidden" lines.
+  - **The memory guard still unloads ~2.5 minutes after every start on this
+    laptop.** It no longer fires on the start-up peak, but with qwen3:8b, Whisper
+    and Kokoro resident, committed memory idles at ~97% (79.6% without the model).
+    So after the grace period and three checks it unloads, and the next reply
+    reloads the model (a few seconds slower). `memory_unload_pct` stays 85 until
+    you decide.
+  - **The reactor animates for 20 s after each change, then settles.** While it
+    animates (and while JARVIS is busy) the HUD costs ~20–35% of a core.
+  - **The wake tone delays "Listening" by ~1.3 s.** In the fixture runs the Bridge
+    sent the listening state ~1.35 s after it detected the wake, after queueing the
+    acknowledgement tone. This predates 5c and wasn't changed.
+  - **The interactive reinstall page wasn't tested.** The silent reinstall (`/S`,
+    `/S /UPDATE`) was.
   - **The installer isn't code-signed**, so SmartScreen asks once (SUGGESTIONS S22).
   - **`scripts\start-dev.ps1` relies on Ctrl+C.** If its PowerShell window is killed
     instead, the Bridge and Vite keep running. This predates 5c. The desktop app
@@ -391,3 +448,4 @@ ddgs returns.
   merged on 2026-12-24).
 - `feat/phase5c-desktop-app` is pushed (2026-12-24), with no PR; it branches from
   `main` after PR #10.
+  `origin/main` (the 5d roadmap rows) was merged into it on 2026-12-24.

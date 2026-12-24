@@ -22,8 +22,9 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
 - **Memory.**
   - Tauri uses the system WebView2 (already on Windows 11) and a small Rust process.
   - Electron ships its own Chromium and Node, adding a few hundred MB per app.
-  - The gate for this phase is 250 MB private memory with the window hidden, not
-    counting the Bridge.
+  - The gate for this phase is 300 MB private memory with the window hidden, not
+    counting the Bridge. It was 250 MB; it was raised in the review follow-up when the
+    WebView2 GPU went back on (see "Memory and CPU" below).
 - **Smaller attack surface.** The webview gets no Node. It can only call the app's
   own commands (see Capabilities below).
 - **Versions** (pinned exactly; current stable as of 2026-12-24): tauri 2.13.1,
@@ -58,6 +59,27 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
   - A Bridge restart must not kill the app. So it ends only the Bridge's own process
     tree (a Toolhelp32 snapshot, kept while the Bridge runs, because uv's children
     outlive uv).
+- **Programs JARVIS opens are not in the job** (review follow-up).
+  - Without this, a browser started by a link in the Face or by the `open_url` tool
+    joins the job (children inherit it) and dies on quit, on a crash, or on Restart
+    Bridge, unless the browser was already running.
+  - The job allows breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`, never the silent
+    kind), and only those two launches ask for it with `CREATE_BREAKAWAY_FROM_JOB`.
+    uv, python, node and WebView2 never ask, so they stay in the job.
+  - A link: the app starts a copy of itself, `jarvis-desktop.exe --open-url <url>`,
+    with the URL as one argument (no shell command line). That helper runs before any
+    window, plugin or job, checks for http(s), opens the URL and exits.
+  - `open_url` (still L2, http(s) only): the Bridge starts a short Python helper the
+    same way, `python -I -c "os.startfile(sys.argv[1])" <url>`, which opens it as
+    `webbrowser` does on Windows. Without a job (`start-dev.ps1`) the flag has no
+    effect. If a job refuses breakaway, the plain launch is used, with a warning.
+  - Killing the Bridge's tree skips any process that is no longer in the app's own
+    job (`IsProcessInJob` with the job's handle, not "any job": the app may itself
+    run inside an outer job). A browser started from the Bridge is its descendant by
+    parent pid, so without this check Restart Bridge would still kill it.
+  - Tested with a sleeping stand-in, never the owner's browser: stand-ins from both
+    paths survived Restart Bridge, `taskkill /F` and Quit, while every Bridge process
+    died each time, and so did a control child started without breakaway.
 - **Startup.**
   - The app waits for `/health`, then reads the per-launch token file.
   - If `/health` answers `llm.reachable: false`, the Face shows "Waiting for
@@ -89,10 +111,15 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
 - **Tray menu:** Show JARVIS, Hide, Mute mic, Full screen / window, Start at sign-in
   (a checkbox), Quit.
 - **Summon hotkey.**
-  - `Ctrl+Alt+Space` by default, configurable, via the global-shortcut plugin.
+  - `Ctrl+Alt+Shift+J` by default, configurable, via the global-shortcut plugin.
+    (`Ctrl+Alt+Space`, the first default, was held by another app on the development
+    laptop.) The Bridge's push-to-talk matches exact modifiers, so Shift+J doesn't also
+    start talking.
   - The Bridge's three hotkeys are refused as values.
-  - If registering it fails (another app holds it), the failure is shown in the tray
-    tooltip and the log, and the app keeps running.
+  - If the configured key can't be registered (another app holds it),
+    `Ctrl+Alt+Shift+Space` is tried. If that fails too, the failure is shown in the
+    tray tooltip and the log, and the app keeps running. Verified on the development
+    laptop: `Ctrl+Alt+Shift+J` registers.
 - **Single instance.** The plugin is registered first, as its docs require. A second
   launch focuses the first, logs "second launch", and exits.
 - **The orb.**
@@ -130,36 +157,59 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
   feature).
 
 ### Hidden doesn't mean asleep, and costs little
-- WebView2 throttles hidden pages, and Tauri's `background_throttling` option is
-  unsupported on Windows (wry 0.58), so it isn't used. JARVIS doesn't depend on
-  timers while hidden: the WebSocket and the IPC calls are event-driven.
-- **Measured.**
+- Tauri's `background_throttling` option is unsupported on Windows (wry 0.58), so it
+  isn't used, and hiding a Tauri window doesn't tell WebView2. Measured: with the GPU
+  on, the hidden app still used 36% of one core, as much as the visible one.
+- So a hidden window's WebView is told so: `ICoreWebView2Controller::put_IsVisible`
+  false, which stops WebView2 drawing the page (no animation frames), plus the low
+  memory target (`ICoreWebView2_19` `SetMemoryUsageTargetLevel`). A shown window goes
+  back to visible and normal. The page's script keeps running and its WebSocket stays
+  connected; JARVIS doesn't depend on timers while hidden.
+- **Measured wakes.**
   - Setup: a Kokoro "Hey JARVIS" fixture fed to the real Bridge in place of the
     microphone (a scratch launcher; debug builds only accept another entry script).
-    The main window was hidden for 10 minutes.
-  - Result: all 5 wakes reached the orb 11–17 ms after the Bridge handled them
-    (gate 200 ms). The WebSocket never dropped.
-  - One early 20 s trial lost the Face's state changes after its second wake, even
-    though the Bridge detected them. It didn't happen again in the next 29 wakes over
-    three runs. It's recorded in PROJECT_STATUS as unexplained.
-- **Memory.**
-  - A hidden window asks WebView2 for its low memory target (`ICoreWebView2_19`
-    `SetMemoryUsageTargetLevel`), and a shown window goes back to normal. With the
-    window hidden this cut the working set from ~520 MB to ~105 MB, but private
-    memory barely moved.
-  - The GPU process alone was ~137 MB private. So WebView2 runs with `--disable-gpu`
-    by default (`webview_gpu: false` in `desktop.json`).
-  - Result with the window hidden: 150–153 MB private (gate 250 MB), against
-    263–277 MB with the GPU on.
-  - The cost: with the HUD visible, idle and full screen, the app uses 61% of one
-    core instead of 38% (about 1.4% more of the 16 logical CPUs).
-  - Setting `webview_gpu: true` brings the GPU back.
+  - 10 minutes hidden (before the `IsVisible` change): all 5 wakes reached the orb
+    11–17 ms after the Bridge handled them (gate 200 ms), with no WebSocket drop.
+  - The early miss (one 20 s trial lost the Face's state changes after its second
+    wake) was chased in the follow-up with 30 cycles of show, hide, then a wake
+    landing 0.06–1.92 s after the hide, with `IsVisible` in place: 30/30 reached the
+    orb, 22–33 ms after the Bridge finished handling the wake, 0 disconnects. It's
+    not reproduced; it stays under Known issues with that count.
+- **Memory and CPU** (release build, real Bridge, scratch data).
+  - First build: WebView2 ran with `--disable-gpu`, because the GPU process alone is
+    ~115–137 MB private: 150–153 MB hidden against 263–277 MB with the GPU, under
+    the 250 MB gate. But with the HUD visible, idle and full screen, that cost 61%
+    of one core instead of 38%.
+  - Owner's decision (review): about 25 MB of RAM is worth less than 23 points of
+    CPU while idle full screen. So the GPU is on by default (`webview_gpu: true`)
+    and the gate is 300 MB. (Measured after the change, the GPU costs ~76 MB with
+    the window hidden: 229 MB against 150–153 MB.)
+  - What was drawing: any continuous animation keeps WebView2 producing 60 frames a
+    second, which cost ~14–20% of a core here even when composited (a whole-element
+    spin measured 16%; stepping the idle animations down to 10 fps still 14%). With
+    no animation the HUD costs ~2%. The idle reactor's slow spin and pulse were the
+    source, plus the hidden orb's pulse (before `IsVisible`).
+  - The cap: after 20 s idle the reactor settles (its animations stop) until the
+    state changes; nothing changes in how it looks while JARVIS is active.
+  - Result with the GPU on: idle full screen 1.2% of one core once settled (was
+    35.5%); hidden 1.6% (was 36.3%); 229 MB private hidden (gate 300). In the 20 s
+    before it settles, and while JARVIS is busy, it animates as before (~20–35%).
 
 ### The low-memory monitor (in the Bridge)
 - Every 15 s the Bridge reads committed memory against the commit limit
   (`GetPerformanceInfo`).
 - Above `system.memory_unload_pct` (85), and only when no reply is streaming, it
   unloads the model with Ollama's documented `keep_alive: 0`.
+- Not on the start-up peak (review follow-up). Loading the model, Whisper and Kokoro
+  takes committed memory past 97% for a moment, so the guard is armed only when the
+  warm-up finishes, then waits `memory_startup_grace_s` (120 s), and unloads only
+  after `memory_sustain_checks` (3) checks in a row above the threshold.
+- Measured on the real Bridge (16 GB laptop, voice on): armed 16 s after start at
+  97.1% (peak 99.9% during warm-up); at rest with qwen3:8b loaded it stayed at
+  96.9–97.2%, so it unloaded once at +150 s (after the grace period and three
+  checks); 79.6% after. With the model, Whisper and Kokoro all resident this laptop
+  idles above 85%, so the model is unloaded ~2.5 minutes after every start. The
+  threshold was left at 85 for the owner to decide.
 - It then tells the Face ("Freed memory by unloading the model…") and audits
   `system.memory_unload` (numbers only).
 - The cooldown is 5 minutes. It never changes Ollama's settings.
@@ -175,6 +225,12 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
   SUGGESTIONS).
   - It installs into `%LOCALAPPDATA%\JARVIS`, Tauri's per-user default for the
     product name. That's the same folder as the Bridge's data.
+  - Checked in the review follow-up: Tauri 2's NSIS settings (tauri-utils 2.11.1
+    `NsisConfig`) have no install-folder option. The template sets
+    `InstallDir "$LOCALAPPDATA\${PRODUCTNAME}"` for per-user installs; only the
+    folder page, `/D=` or a previous install's folder override it. A custom template
+    or an `$INSTDIR` change in a hook would be editing Tauri's installer, and
+    renaming the product changes what the owner sees, so the layout stays.
   - Uninstalling is still safe for that data. Tauri's uninstaller deletes only the
     files it installed, then runs a non-recursive `RMDir`, so `memory.db`, the logs
     and `desktop.json` stay. Its "delete app data" box removes only
@@ -182,6 +238,15 @@ The laptop has 16 GB of RAM and the local model already pushes committed memory 
   - The uninstaller removes the `HKCU\...\Run` value "JARVIS" itself, except during
     an update, so autostart survives updates. No custom NSIS hook is needed. An
     earlier hook that did the same also ran during updates, so it was removed.
-- **Ctrl+Alt+Space may already be taken.** On the development laptop another app
-  holds it. The app reports this in the tooltip and keeps working, and the owner can
-  pick another key in `desktop.json`.
+  - Tested for real (with a backup of `%LOCALAPPDATA%\JARVIS`): silent install,
+    first launch (autostart on), self-test pass, reinstall over it with `/S` and with
+    `/S /UPDATE` (the Run entry stayed both times), silent uninstall. After it, a
+    stand-in `memory.db` had the same SHA-256, `desktop.json` and both logs were
+    unchanged, and the Run entry, the uninstall key and the Start menu shortcut
+    were gone. The interactive reinstall page wasn't exercised.
+- **A summon hotkey may already be taken.** `Ctrl+Alt+Space` was, on the development
+  laptop, so the default is now `Ctrl+Alt+Shift+J` with `Ctrl+Alt+Shift+Space` as
+  the fallback. The owner can pick another key in `desktop.json`.
+- **`desktop.json` keeps only what differs from the defaults**, so a later default
+  (like the GPU or the hotkey here) reaches an existing install. A UTF-8 byte-order
+  mark, as Notepad can save, is accepted.

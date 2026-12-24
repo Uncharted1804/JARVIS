@@ -47,11 +47,15 @@ _(audit-dependent)_ may change once we see the laptop's hardware and tooling.
      └── WS 127.0.0.1:8765 (Origin http://tauri.localhost, token as 1st message) ──┘
 
   Rust side: tray (Show, Hide, Mute mic, Full screen, Start at sign-in, Quit),
-  summon hotkey Ctrl+Alt+Space (global-shortcut), single instance (second launch
+  summon hotkey Ctrl+Alt+Shift+J (global-shortcut), single instance (second launch
   focuses the first), Bridge supervisor (/health, "Waiting for Ollama", restarts
   1/2/4 s, at most 3 in 2 min, port-busy check), desktop.log.
 ```
 
+- **Programs JARVIS opens leave the job.** A link from the Face goes through
+  `jarvis-desktop.exe --open-url <url>`, and the `open_url` tool through a short Python
+  helper, each started with `CREATE_BREAKAWAY_FROM_JOB`, so the browser stays open
+  after Quit, a crash or Restart Bridge (which kills only processes still in the job).
 - **The dev path is unchanged:** `scripts\start-dev.ps1` runs the Bridge and Vite, and
   the Face runs in a browser.
 - **Close only hides the main window.** Its webview stays loaded and connected, so the

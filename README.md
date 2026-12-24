@@ -89,7 +89,10 @@ JARVIS as a Windows app on top of the desktop (not a shell replacement).
 - **Close hides it to the tray.** "Hey JARVIS" and Ctrl+Alt+J/K/M keep working. While
   it listens or answers, a small orb shows in the corner, and clicking it brings
   JARVIS back.
-- **`Ctrl+Alt+Space`** shows JARVIS from anywhere (configurable).
+- **`Ctrl+Alt+Shift+J`** shows JARVIS from anywhere (configurable; if another app
+  holds it, `Ctrl+Alt+Shift+Space` is used instead).
+- **Links and pages it opens** (from the Face or the `open_url` tool) stay open when you
+  quit JARVIS.
 - **`Esc` or the tray** switches between full screen and a window.
 - **Quit** (in the tray) stops the Bridge and everything it started.
 
@@ -117,20 +120,23 @@ ask you to confirm ("More info", then "Run anyway").
 {
   "repo_root": "C:\\Users\\you\\Desktop\\JARVIS",
   "uv_path": null,
-  "summon_hotkey": "Ctrl+Alt+Space",
+  "summon_hotkey": "Ctrl+Alt+Shift+J",
   "start_hidden_at_sign_in": false,
   "fullscreen": true,
   "orb_corner": "bottom-right",
-  "webview_gpu": false
+  "webview_gpu": true
 }
 ```
 - **`repo_root`:** the app runs the Bridge from this checkout with
   `uv run python -m jarvis`. The default is the folder the app was built from.
 - **`uv_path`:** set it only if uv isn't on PATH or in `%USERPROFILE%\.local\bin`.
-- **`webview_gpu`:** off by default. It keeps the hidden app at ~150 MB private
-  memory instead of ~270 MB, at the cost of some CPU while the HUD is visible.
+- **`webview_gpu`:** on by default (~230 MB private while hidden). Off saves ~75 MB but
+  costs CPU while the HUD is visible.
 - **`summon_hotkey`:** it can't be one of the Bridge's keys. If another app already
-  holds it, the tray tooltip says so, and you pick another key here.
+  holds it, `Ctrl+Alt+Shift+Space` is tried; if that's taken too, the tray tooltip
+  says so, and you pick another key here.
+- The app writes back only the fields you (or it) changed from the defaults. Notepad's
+  "UTF-8 with BOM" is fine.
 
 **Problems:**
 - The app's log is `%LOCALAPPDATA%\JARVIS\logs\desktop.log`, and the Bridge's output

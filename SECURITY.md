@@ -55,6 +55,16 @@
     from every line, which a test checks.
 - **Child processes.** They live in a kill-on-close Job Object, so a crash or
   `taskkill /F` leaves no Bridge, uv or MCP server behind (tested).
+- **Programs opened for the owner leave the job** (ADR-0012), so quitting, a crash or
+  Restart Bridge doesn't close the owner's browser.
+  - The job allows breakaway (`JOB_OBJECT_LIMIT_BREAKAWAY_OK`; the silent kind is
+    never used). Only two launches ask for it (`CREATE_BREAKAWAY_FROM_JOB`): a link
+    from the Face, and the `open_url` tool. uv, python, node and WebView2 never do.
+  - Both pass the URL as one argument to a short helper (the app's own exe with
+    `--open-url`, or `python -I -c`), never through a shell command line, and both
+    accept only http(s). `open_url` stays L2 (approval each time).
+  - A Bridge restart kills only processes still in the app's job, so a browser
+    started from the Bridge survives it.
 - **The app log.**
   - It lives at `%LOCALAPPDATA%\JARVIS\logs\desktop.log`, rotating at 1 MB with
     3 kept.
@@ -165,6 +175,8 @@ request tools; the engine decides.
   Redirects are followed by hand (at most 3) and each hop is re-checked.
 - Limits: 10 s, 2 MB, text content types only, no cookies, `User-Agent: JARVIS/0.1`.
 - `open_url` (L2) only opens http(s) URLs in the user's own browser, after approval.
+  In the desktop app the browser is started outside the app's Job Object, with the
+  URL as one argument and no shell (see "Desktop app").
 
 ### MCP servers (Phase 5a, ADR-0011)
 Threat model for servers JARVIS runs but didn't write:
