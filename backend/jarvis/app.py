@@ -7,7 +7,7 @@ import contextlib
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -43,6 +43,7 @@ from jarvis.memory.service import MemoryService
 from jarvis.memory.sessions import SessionRepo
 from jarvis.memory.store import MemoryStore
 from jarvis.memory.tools import MemoryForgetTool, MemorySearchTool
+from jarvis.memory_guard import MemoryGuard, committed_pct
 from jarvis.security import bearer_token, new_token, origin_allowed, token_matches
 from jarvis.security import write_token_file as _write_token_file
 from jarvis.sessions import Session, SessionStore
@@ -163,6 +164,7 @@ def create_app(
     mcp_config: McpConfig | None = None,
     catalog: list[Integration] | None = None,
     overrides_file: Path | None = None,
+    memory_reader: Callable[[], float | None] | None = None,
 ) -> FastAPI:
     """`memory_tools`: register memory_save/search/forget (default: yes, unless `tools`
     is given, as tests do)."""
@@ -261,6 +263,22 @@ def create_app(
         """A reply streaming or the voice in use: background model work waits."""
         return any(s.busy for s in store.list()) or voice.listening or voice.speaker.speaking
 
+    # Low-memory protection (Phase 5c): unload the model between replies when committed
+    # memory passes system.memory_unload_pct. Only a provider that can unload (Ollama).
+    guard: MemoryGuard | None = None
+    sysc = settings.system
+    if sysc.memory_guard and callable(getattr(provider, "unload", None)):
+        guard = MemoryGuard(
+            read=memory_reader or committed_pct,
+            unload=provider.unload,  # type: ignore[attr-defined]
+            busy=lambda: any(s.busy for s in store.list()),
+            notify=broadcast,
+            audit=audit,
+            unload_pct=sysc.memory_unload_pct,
+            check_s=sysc.memory_check_s,
+            cooldown_s=sysc.memory_unload_cooldown_s,
+        )
+
     episodes: EpisodeWriter | None = None
     if memory is not None and repo is not None:
         episodes = EpisodeWriter(
@@ -305,6 +323,8 @@ def create_app(
             background.append(asyncio.create_task(episodes.run_forever()))
         if repo is not None:
             background.append(asyncio.create_task(_prune_forever()))
+        if guard is not None:
+            background.append(asyncio.create_task(guard.run_forever()))
         yield
         for s in store.list():
             if s.task and not s.task.done():
@@ -323,6 +343,7 @@ def create_app(
 
     app = FastAPI(title="JARVIS Bridge", version=__version__, lifespan=lifespan)
     app.state.settings = settings
+    app.state.memory_guard = guard
     app.state.store = store
     app.state.costs = costs
     app.state.audit = audit

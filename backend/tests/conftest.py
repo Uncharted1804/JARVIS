@@ -376,6 +376,7 @@ def make_client(settings: Settings):
         memory_tools: bool | None = None,
         mcp_config=None,
         catalog=None,
+        memory_reader=None,
         **overrides,
     ) -> TestClient:
         s = settings.model_copy(update=overrides) if overrides else settings
@@ -392,6 +393,9 @@ def make_client(settings: Settings):
             catalog=catalog if catalog is not None else [],
             # Never the real %LOCALAPPDATA%\JARVIS\capabilities.json.
             overrides_file=settings.audit.dir.parent / "capabilities.json",
+            # Never the machine's real committed memory (the guard only runs for a
+            # provider that can unload; FakeProvider can't).
+            memory_reader=memory_reader if memory_reader is not None else (lambda: None),
         )
         c = TestClient(app)
         c.__enter__()

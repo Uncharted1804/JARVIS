@@ -231,6 +231,11 @@ class OllamaProvider:
             self.load_error = None
             return
 
+    async def unload(self) -> None:
+        """Unload the model now (Ollama's documented way: an empty generate request with
+        keep_alive 0). The next request loads it again. Ollama's settings are untouched."""
+        await self._client.generate(model=self.model, keep_alive=0)
+
     async def structured(
         self, system: str, user: str, schema: dict[str, Any], *, num_predict: int = 96
     ) -> dict[str, Any] | None:

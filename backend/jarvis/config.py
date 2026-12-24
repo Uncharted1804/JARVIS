@@ -321,6 +321,16 @@ class MemoryConfig(BaseModel):
         return self.db_path if self.db_path is not None else app_data_dir() / "memory.db"
 
 
+class SystemConfig(BaseModel):
+    """Low-memory protection (Phase 5c, jarvis.memory_guard): above `memory_unload_pct`
+    of the commit limit, and only between replies, the Bridge unloads the Ollama model."""
+
+    memory_guard: bool = True
+    memory_unload_pct: float = Field(default=85.0, ge=50.0, le=99.0)
+    memory_check_s: float = Field(default=15.0, ge=1.0)
+    memory_unload_cooldown_s: float = Field(default=300.0, ge=0.0)
+
+
 class PersonaConfig(BaseModel):
     # Substituted for {user_name} in the system prompt and the style examples.
     user_name: str = Field(default="", max_length=60)
@@ -362,7 +372,11 @@ class Settings(BaseSettings):
     prices: dict[str, ModelPrice] = Field(default_factory=_default_prices)
     daily_spend_cap_usd: float = 5.00
     allowed_origins: list[str] = Field(
-        default_factory=lambda: ["http://localhost:5173", "http://127.0.0.1:5173"]
+        default_factory=lambda: [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "http://tauri.localhost",  # the desktop app (Tauri 2, Windows, ADR-0012)
+        ]
     )
     max_input_chars: int = 20000
     max_history_messages: int = 40
@@ -373,6 +387,7 @@ class Settings(BaseSettings):
     tools: ToolsConfig = Field(default_factory=ToolsConfig)
     permissions: PermissionsConfig = Field(default_factory=PermissionsConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
+    system: SystemConfig = Field(default_factory=SystemConfig)
 
     @field_validator("host")
     @classmethod
